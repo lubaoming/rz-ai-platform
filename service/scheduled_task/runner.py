@@ -115,6 +115,13 @@ async def run_task(task) -> None:
     await run_change_compliance_task(task)
     return
 
+  # 人员信息报告（`personnel__…`）：在册快照 + 证书，服务端循环取档案，不建 agent
+  if (getattr(task, 'template_id', '') or '').startswith('personnel__'):
+    from service.scheduled_task.report.personnel import run_personnel_task
+
+    await run_personnel_task(task)
+    return
+
   # 登记了确定性 spec 的预设（如事件工单）走工作流：取数/统计/出图/排版全平台完成，
   # 只留一次无工具的 LLM 调用来写解读 —— 不再付 agent 那 ~29.5k tokens 的固定开销与多轮 prefill。
   from service.scheduled_task.report import get_report_spec

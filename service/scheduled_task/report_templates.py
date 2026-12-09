@@ -40,6 +40,19 @@ PERIODS: dict[str, dict] = {
 
 # 触发时间（凌晨跑，不影响白天使用）：全国 03:00 起每类 +5 分钟；园区级 04:00 起、各园区散列到 30 个槽位
 _NATIONWIDE_HOUR, _PARK_HOUR, _STEP_MIN = 3, 4, 5
+# 人员信息报告与工单报告错峰独立：时刻与星期只影响 personnel__* 预设。
+# (hour, minute)。周报星期见 _PERSONNEL_WEEKLY_DOW（不改 PERIODS['weekly']['dow']，避免牵动工单周报）。
+# 月报仍用每月 1 日 + 同一时刻表。新增园区未登记时回退 (21, 5)，避免与全国 21:10 同一分钟。
+_PERSONNEL_CLOCK = {
+  '廊坊': (22, 30),
+  '平湖': (22, 35),
+  '惠州': (22, 40),
+  '佛山': (22, 45),
+  '重庆': (22, 50),
+  'nationwide': (22, 55),
+}
+# cron 星期字段：0=周日 … 4=周四（仅人员周报；工单周报仍走 PERIODS['weekly']['dow']=周一）
+_PERSONNEL_WEEKLY_DOW = 5
 _PARK_SLOTS = 30   # 30 × 5 = 150 分钟 → 04:00–06:25
 
 # 工单类型（报告主体）
@@ -76,6 +89,11 @@ TICKETS: tuple[dict, ...] = (
   {'id': 'supplier', 'name': '供应商服务工单', 'capability': 'mgmt.query_supplier_ticket',
    'dims': '**服务类型**（例行维护/故障检修/技术培训/其他）、阶段分布', 'no_time': True,
    'periods': ()},
+  # 人员信息报告：在册人员快照（姓名/部门/专业/职位/司龄/证书），不是工单时间窗。
+  # 证书没有发证日期，环比靠上一份成功快照做差。时刻不走 03:00/04:00 错峰，见 preset_cron。
+  {'id': 'personnel', 'name': '人员信息报告', 'capability': 'mgmt.query_user_list',
+   'dims': '部门持证、专业与证书交叉、相较上一份快照的新登记', 'no_time': True,
+   'periods': ('weekly', 'monthly')},
 )
 _TICKET_BY_ID = {t['id']: t for t in TICKETS}
 # Separate deterministic family; it must not create nationwide/other-park presets.
@@ -158,6 +176,12 @@ def preset_cron(key: str) -> str:
   if ticket_id == 'training':
     from service.scheduled_task.training_report import CRON
     return CRON
+  if ticket_id == 'personnel':
+    hour, minute = _PERSONNEL_CLOCK.get(park, (21, 5))
+    day = PERIODS[period]['day_of_month']
+    if day:
+      return f'{minute} {hour} {day} * *'
+    return f'{minute} {hour} * * {_PERSONNEL_WEEKLY_DOW}'
   t_idx = [t['id'] for t in TICKETS].index(ticket_id)
   if park == _NATIONWIDE:
     minute, hour = t_idx * _STEP_MIN, _NATIONWIDE_HOUR
@@ -176,6 +200,9 @@ def preset_name(ticket_id: str, park: str, period: str, park_name: str = '') -> 
     from service.scheduled_task.training_report import NAME
     return NAME
   space = '全国' if park == _NATIONWIDE else (park_name or f'{park}园区')
+  if ticket_id == 'personnel':
+    # 名称本身已是「人员信息报告」，不能再套工单的「分析报告」后缀
+    return f'人员信息报告 · {space} · {PERIODS[period]["label"]}'
   base = _TICKET_BY_ID[ticket_id]['name']
   # 名称已含「分析」时只补「报告」（变更分析 → 变更分析报告），避免「变更分析分析报告」
   suffix = '报告' if base.endswith('分析') else '分析报告'
@@ -192,7 +219,9 @@ def preset_frequency(key: str) -> str:
   minute, hour = int(cron[0]), int(cron[1])
   day = PERIODS[period]['day_of_month']
   when = f'每月 {day} 日' if day else '每周一'
-  return f'{when} {hour:02d}:{minute:02d}（{"上一个自然周" if period == "weekly" else "上一个自然月"}）'
+  window = '上一个自然周' if period == 'weekly' else '上一个自然月'
+  extra = '；1 日为周一时顺延到周二同一时刻' if _t == 'personnel' and period == 'monthly' else ''
+  return f'{when} {hour:02d}:{minute:02d}（{window}{extra}）'
 
 
 # ==================== prompt 渲染 ====================

@@ -110,11 +110,16 @@ li { margin: 2px 0; }
 .kpi-value { font-size: 16pt; font-weight: 400; color: #134b70; line-height: 1.25; }
 .kpi-sub { font-size: 8pt; color: #8a97a6; }
 
-/* 表格：**只有横向细线**，无竖边框（对齐参考件） */
-table { width: 100%; border-collapse: collapse; font-size: 9.5pt; margin: 8px 0; }
-th { background: #eaf1fa; color: #134b70; font-weight: 600; text-align: left;
+/* 表格：**只有横向细线**，无竖边框（对齐参考件）。
+   table-layout:fixed 让各列按表宽均分，避免长文本列把「专业 / 人数」挤成一字一行。
+   短列因此能一行放下；长文本列在自己的宽度里折行。内容水平、垂直居中。 */
+table { width: 100%; border-collapse: collapse; font-size: 9.5pt; margin: 8px 0;
+        table-layout: fixed; }
+th { background: #eaf1fa; color: #134b70; font-weight: 600; text-align: center;
+     vertical-align: middle;
      padding: 6px 8px; border: none; border-bottom: 1px solid #dbe7f3; }
-td { padding: 6px 8px; border: none; border-bottom: 1px solid #e9f0f8; }
+td { padding: 6px 8px; border: none; border-bottom: 1px solid #e9f0f8;
+     text-align: center; vertical-align: middle; }
 tbody tr:last-child td { border-bottom: none; }
 /* 不折行的单元格（`_table(nowrap_from=…)`）：口径列很长时数值列会被挤成「1.9 小/时」 */
 td.nw { white-space: nowrap; }

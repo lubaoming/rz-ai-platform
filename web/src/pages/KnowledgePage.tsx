@@ -220,6 +220,13 @@ function fmtTime(ts: string) {
   return d.toLocaleDateString('zh-CN');
 }
 
+function fmtSyncedAt(iso: string) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+
 export default function KnowledgePage() {
   const confirm = useConfirm();
   const [uploading, setUploading] = useState<{ current: number; total: number } | null>(null);
@@ -741,7 +748,15 @@ export default function KnowledgePage() {
               <CardTitle>{activeGroupName}</CardTitle>
               <p className="mt-1 text-sm text-muted-foreground">
                 {docs.length} 个文档 · {totalChunks || 0} 个切片
-                {systemGroup ? ' · 每天 01:00 自动同步' : ' · 自动向量化'}
+                {systemGroup && (
+                  <>
+                    {' · 每天 01:00 自动同步'}
+                    {activeMeta?.last_synced_at && (
+                      <> · 上次更新 {fmtSyncedAt(activeMeta.last_synced_at)}</>
+                    )}
+                  </>
+                )}
+                {!systemGroup && ' · 自动向量化'}
               </p>
               {systemGroup && activeMeta?.sync_message && (
                 <p className="mt-1 text-xs text-muted-foreground">{activeMeta.sync_message}</p>

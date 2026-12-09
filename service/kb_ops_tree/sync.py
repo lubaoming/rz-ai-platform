@@ -155,11 +155,16 @@ async def _set_dirs(paths: list[str]) -> None:
 
 
 async def _set_status(status: str, message: str) -> None:
+  from datetime import datetime
+
   from config.mongodb_conn import mongodb_manager
 
+  payload: dict = {'sync_status': status, 'sync_message': message}
+  if status == 'idle':
+    payload['last_synced_at'] = datetime.now().isoformat(timespec='seconds')
   await mongodb_manager.db.knowledge_groups.update_one(
     {'group_id': settings.KB_OPS_TREE_GROUP_ID, 'user_id': 'system'},
-    {'$set': {'sync_status': status, 'sync_message': message}},
+    {'$set': payload},
   )
 
 

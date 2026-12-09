@@ -68,6 +68,7 @@ export interface KbGroup {
   system?: boolean;
   sync_status?: string;
   sync_message?: string;
+  last_synced_at?: string | null;
   dirs?: string[];
 }
 

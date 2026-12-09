@@ -22,6 +22,7 @@ const TICKET_OPTS: Opt[] = [
   { value: 'breakdown', label: '故障工单' }, { value: 'question', label: '问题工单' },
   { value: 'event', label: '事件工单' }, { value: 'threshold', label: '阈值工单' },
   { value: 'training', label: '培训统计' },
+  { value: 'personnel', label: '人员信息报告' },
 ];
 // 空间与园区合并成一个下拉（两者本是同一维度的两级，后端也是两个参数各自过滤）。
 // 值的编码：'' 全部空间 | 'nationwide' 全国 | 'by_park' 各园区（聚合） | 'park:<slug>' 具体园区

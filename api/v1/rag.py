@@ -335,6 +335,7 @@ async def list_groups(request: Request):
             "system": bool(d.get("system")),
             "sync_status": d.get("sync_status") or "",
             "sync_message": d.get("sync_message") or "",
+            "last_synced_at": d.get("last_synced_at") or "",
             "dirs": d.get("dirs") or [],
         }
         for d in docs
