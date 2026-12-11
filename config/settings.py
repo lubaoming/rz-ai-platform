@@ -938,6 +938,21 @@ class Settings(BaseSettings):
   DRILL_AUDIT_WEEKLY_DEPTS: str = ''            # 空 = 复用 DOC_UPDATE_DEPTS 的「公司:部门」清单
   DRILL_AUDIT_WEEKLY_LOOKBACK_DAYS: int = 14    # 回溯窗口：etime 在此区间内的已安排周才审
 
+  # ==================== 供应商服务管理季度合规检查 ====================
+  # 综合管理平台取数：流程管理→供应商服务管理（工单）。检查范围复用文档更新的
+  # 「园区 × 楼宇」清单（DOC_UPDATE_DEPTS），按楼宇归属；人工列「问题是否属实/
+  # 楼内反馈」在页面填写。
+  SUPPLIER_COMPLIANCE_ENABLED: bool = False
+  # 每季度首月 1 日 03:20 跑上一季度；cron 语义与现有定时任务一致
+  SUPPLIER_COMPLIANCE_CRON: str = '20 3 1 1,4,7,10 *'
+  # 只跑指定楼宇的部门 id（逗号分隔）；空 = 文档更新清单里的全部园区楼宇
+  SUPPLIER_COMPLIANCE_DEPTS: str = ''
+  # 附件检查：四个上传位文档交大模型判内容完整性，文件名看不出类别的同时兜底判类别；
+  # 下载/解析/模型失败一律放过（有文件就算交过，不因判断不了报问题）
+  SUPPLIER_COMPLIANCE_LLM_CHECK: bool = True
+  # 扫描件 PDF（无文本层）丢给 MinerU OCR 后再判类别；单份上限（秒），失败放过
+  SUPPLIER_COMPLIANCE_OCR_TIMEOUT: float = 120.0
+
   # ==================== 安防平台集成 ====================
   # 占位注册：暂无接口文档，capabilities 为空元组，client.call 直接抛异常。
   # 接口文档到位后按 mgmt 的接入模式（EndpointSpec 声明式映射）填实即可。

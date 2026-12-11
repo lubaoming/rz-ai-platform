@@ -1102,3 +1102,99 @@ export async function getRunMessages(taskId: string, runId: string): Promise<Mes
 export function artifactDownloadUrl(taskId: string, runId: string, filename: string): string {
   return `/api/v1/scheduled-tasks/${taskId}/runs/${runId}/artifacts/${filename}`;
 }
+
+// ==================== 供应商服务管理季度合规检查 ====================
+
+export interface SupplierComplianceRun {
+  id: string;
+  period: string;
+  status: string;
+  total_issues: number;
+  started_at: string;
+  finished_at: string;
+  /** 已检查楼宇数 / 本次应检查楼宇数（运行中用于进度条） */
+  progress_done?: number;
+  progress_total?: number;
+}
+
+export interface SupplierComplianceOverview {
+  enabled: boolean;
+  running: boolean;
+  runs: SupplierComplianceRun[];
+  latest: SupplierComplianceRun | null;
+}
+
+export interface SupplierComplianceIssue {
+  id: string;
+  run_id: string;
+  building: string;
+  dept_name: string;
+  description: string;
+  ticket_no?: string;
+  closed?: boolean | null;
+  confirmed?: string;
+  feedback?: string;
+}
+
+export async function getSupplierComplianceOverview(): Promise<SupplierComplianceOverview> {
+  const resp = await client.get('/scheduled-tasks/supplier-compliance/overview');
+  return resp.data.data as SupplierComplianceOverview;
+}
+
+/** 可检查的全部楼宇：来自文档更新的园区×楼宇清单，不随批次变化。 */
+export async function getSupplierComplianceDepartments(): Promise<SupplierComplianceBuilding[]> {
+  const resp = await client.get('/scheduled-tasks/supplier-compliance/departments');
+  return resp.data.data as SupplierComplianceBuilding[];
+}
+
+export async function triggerSupplierComplianceRun(body: {
+  period?: string;
+  dept_ids?: string[];
+} = {}): Promise<{ started: boolean; reason?: string }> {
+  const resp = await client.post('/scheduled-tasks/supplier-compliance/run', body);
+  return resp.data.data as { started: boolean; reason?: string };
+}
+
+export interface SupplierComplianceBuilding {
+  dept_id: string;
+  building: string;
+  dept_name: string;
+  company_name: string;
+}
+
+export async function getSupplierComplianceIssues(
+  runId: string, building = '',
+): Promise<{ issues: SupplierComplianceIssue[]; total: number; buildings: SupplierComplianceBuilding[] }> {
+  const resp = await client.get(
+    `/scheduled-tasks/supplier-compliance/runs/${encodeURIComponent(runId)}/issues`,
+    { params: { building } },
+  );
+  return resp.data.data as {
+    issues: SupplierComplianceIssue[]; total: number; buildings: SupplierComplianceBuilding[];
+  };
+}
+
+export async function updateSupplierComplianceIssue(
+  issueId: string, body: { confirmed?: string; feedback?: string },
+): Promise<void> {
+  await client.patch(
+    `/scheduled-tasks/supplier-compliance/issues/${encodeURIComponent(issueId)}`, body,
+  );
+}
+
+/** 导出批次 Excel。后端接口需要鉴权，直接打开链接不带 token 会 401，
+ *  必须走带 token 的请求再触发本地下载。 */
+export async function exportSupplierCompliance(runId: string): Promise<void> {
+  const resp = await client.get(
+    `/scheduled-tasks/supplier-compliance/runs/${encodeURIComponent(runId)}/export`,
+    { responseType: 'blob' },
+  );
+  const url = URL.createObjectURL(resp.data as Blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `供应商服务合规检查_${runId}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

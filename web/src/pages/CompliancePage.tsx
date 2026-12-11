@@ -11,6 +11,7 @@ import { ComplianceMetric, ComplianceTile } from '@/components/compliance-tile';
 import { DocUpdatePanel } from '@/components/doc-update-panel';
 import { DrillAuditPanel } from '@/components/drill-audit-panel';
 import { InfraredQualityPanel } from '@/components/infrared-quality-panel';
+import { SupplierCompliancePanel } from '@/components/supplier-compliance-panel';
 import { RecordsTable } from '@/components/RecordsTable';
 import { FullScreenOverlay } from '@/components/full-screen-overlay';
 import { FilterSelect, type Opt } from '@/components/filter-select';
@@ -797,6 +798,7 @@ export default function CompliancePage() {
         )}
         {hasPermission('ai:infrared_quality') && <InfraredQualityPanel />}
         {hasPermission('ai:drill_audit') && <DrillAuditPanel />}
+        <SupplierCompliancePanel />
       </div>
 
       {/* 看板 portal 到 body；关闭时顺手刷新最近一期，避免汇总卡落后 */}

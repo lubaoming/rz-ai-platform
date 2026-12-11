@@ -1686,3 +1686,115 @@ async def download_artifact(task_id: str, run_id: str, filename: str, request: R
   if path is None:
     raise HTTPException(404, '产物不存在')
   return FileResponse(path, filename=path.name)
+
+
+# ==================== 供应商服务管理季度合规检查 ====================
+# 综合管理平台取数：流程管理→供应商服务管理（工单）。
+# 一行一个问题，按楼宇/部门分组；人工列「问题是否属实/楼内反馈」可编辑保存。
+_supplier_compliance_task: asyncio.Task | None = None
+
+
+@router.get('/supplier-compliance/departments')
+@require_permission('ai:agent')
+async def get_supplier_compliance_departments(request: Request):
+  """可检查的楼宇清单：取文档更新的园区×楼宇，供「检查楼宇」下拉使用。
+
+  与批次里的楼宇清单无关：按楼宇分批检查后，批次只含跑过的楼，
+  下拉必须始终是全部楼宇才能选没跑过的。
+  """
+  from service.supplier_compliance import collect
+
+  rows = await collect.list_departments()
+  return {'ok': True, 'data': [
+    {'dept_id': d['dept_id'], 'dept_name': d['dept_name'],
+     'company_name': d['company_name'], 'building': d['building']}
+    for d in rows
+  ]}
+
+
+@router.get('/supplier-compliance/overview')
+@require_permission('ai:agent')
+async def get_supplier_compliance_overview(request: Request):
+  """看板：开关、是否在跑、历史批次列表与最新批次汇总。"""
+  from config.settings import settings
+  from service.supplier_compliance import service as supplier_service
+
+  if not settings.SUPPLIER_COMPLIANCE_ENABLED:
+    return {'ok': True, 'data': {'enabled': False, 'running': False, 'runs': [], 'latest': None}}
+  data = await supplier_service.overview()
+  running = _supplier_compliance_task is not None and not _supplier_compliance_task.done()
+  return {'ok': True, 'data': {'enabled': True, 'running': running, **data}}
+
+
+@router.post('/supplier-compliance/run')
+@require_permission('ai:agent')
+async def trigger_supplier_compliance_run(request: Request):
+  """后台执行一次季度检查；body 可传 {period: '2026Q4', dept_ids: [...]}。"""
+  global _supplier_compliance_task
+  from config.settings import settings
+  from service.supplier_compliance import service as supplier_service
+
+  if not settings.SUPPLIER_COMPLIANCE_ENABLED:
+    raise HTTPException(400, '供应商合规检查未启用（SUPPLIER_COMPLIANCE_ENABLED=false）')
+  if _supplier_compliance_task is not None and not _supplier_compliance_task.done():
+    return {'ok': True, 'data': {'started': False, 'reason': '已有检查在运行'}}
+
+  body = await request.json() if request.headers.get('content-type', '').startswith('application/json') else {}
+  from service.supplier_compliance.period import finished_period, is_finished
+
+  # 季度没过完不能检查：默认取最近一个已结束的季度，显式传未结束季度直接拒绝
+  period = (body or {}).get('period') or finished_period()
+  if not is_finished(period):
+    raise HTTPException(400, f'{period} 尚未结束，只能检查已结束的季度（当前可检查 {finished_period()}）')
+  # 不传楼宇 = 全部楼宇；内部仍逐栋串行（一次只跑一栋），避免并发压垮模型
+  dept_ids = [str(d) for d in ((body or {}).get('dept_ids') or []) if str(d)]
+
+  _supplier_compliance_task = asyncio.create_task(supplier_service.run_period(period, dept_ids or None))
+  return {'ok': True, 'data': {'started': True}}
+
+
+@router.get('/supplier-compliance/runs/{run_id}/issues')
+@require_permission('ai:agent')
+async def get_supplier_compliance_issues(
+  run_id: str,
+  request: Request,
+  building: str = Query('', description='按楼宇筛选'),
+):
+  from service.supplier_compliance import store
+
+  rows = await store.list_issues(run_id, building or None)
+  buildings = await store.list_buildings(run_id)
+  return {'ok': True, 'data': {'issues': rows, 'total': len(rows), 'buildings': buildings}}
+
+
+@router.patch('/supplier-compliance/issues/{issue_id}')
+@require_permission('ai:agent')
+async def update_supplier_compliance_issue(issue_id: str, request: Request):
+  """保存人工列：confirmed（问题是否属实）、feedback（楼内反馈）。"""
+  from service.supplier_compliance import store
+
+  body = await request.json()
+  updated = await store.update_issue(issue_id, body.get('confirmed'), body.get('feedback'))
+  if not updated:
+    raise HTTPException(404, '问题记录不存在或未变更')
+  return {'ok': True}
+
+
+@router.get('/supplier-compliance/runs/{run_id}/export')
+@require_permission('ai:agent')
+async def export_supplier_compliance(run_id: str, request: Request):
+  """导出检查结果 Excel。"""
+  from fastapi.responses import Response
+  from service.supplier_compliance import store, xlsx
+
+  run = await store.get_run(run_id)
+  if not run:
+    raise HTTPException(404, '批次不存在')
+  table1 = await store.list_issues(run_id)
+  content = xlsx.build_workbook(run.get('period') or run_id, table1)
+  filename = f'supplier_compliance_{run_id}.xlsx'
+  return Response(
+    content,
+    media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+  )

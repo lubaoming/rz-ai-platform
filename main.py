@@ -142,6 +142,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
       logger.warning('应急演练周审查预设初始化失败（不影响启动）: %s', e)
 
+    # 供应商合规检查预设（`supplier_compliance__`，默认关：SUPPLIER_COMPLIANCE_ENABLED=false 时返回空）
+    try:
+      from service.supplier_compliance.presets import ensure_supplier_compliance_presets
+      skeys = await ensure_supplier_compliance_presets()
+      if skeys:
+        logger.info('供应商合规检查预设就绪: %s', skeys)
+    except Exception as e:
+      logger.warning('供应商合规检查预设初始化失败（不影响启动）: %s', e)
+
     # 每日变更统计预设（`change_notice__`，默认关：CHANGE_NOTICE_ENABLED=false 时返回空）
     try:
       from service.scheduled_task.change_notice.presets import ensure_change_notice_presets
