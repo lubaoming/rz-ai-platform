@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
+import re
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, A3, landscape
@@ -20,6 +21,34 @@ BLUE = colors.HexColor('#134b70')
 TINT = colors.HexColor('#e9f3fa')
 LINE = colors.HexColor('#d9e7f0')
 MUTED = colors.HexColor('#71859a')
+
+
+def personnel_department(value):
+    """Display the parent department, without shifts or shift leaders."""
+    park, separator, dept = value.replace(' / ', '/').partition('/')
+    if not separator:
+        dept, park = park, ''
+    if park and dept.startswith(park):
+        dept = dept[len(park):]
+    if '分部' in dept:
+        dept = dept.split('分部', 1)[0] + '分部'
+    else:
+        dept = re.sub(r'[A-DＡ-Ｄ](?:班)?组.*$', '', dept)
+        dept = re.sub(r'(?:常白|供配电|制冷|智能化)组[（(].*$', '', dept)
+    return f'{park}/{dept}' if park else dept
+
+
+def personnel_names(items):
+    groups = {}
+    for item in items:
+        department = personnel_department(item['dept'])
+        names = groups.setdefault(department, {})
+        name = item['name']
+        if item['watch_status'] == '观看状态待核对':
+            name += '（观看状态待核对）'
+        names[item['user_id']] = name
+    return '\n\n'.join(f"（{dept}）\n{'、'.join(names.values())}"
+                         for dept, names in groups.items()) or '—'
 
 
 class TrainingDocument(BaseDocTemplate):
@@ -163,18 +192,15 @@ def render_pdf(snapshot, target: Path, font: str, scope: str):
     expired_unwatched = sum(x['watch_status']=='未观看' for x in expired_pending)
     story += [section('未合格人员清单','training-pending-people',level=1),
               p(f"已到期培训中未合格 {len(expired_pending)} 人次，涉及 {expired_people} 人，其中未观看 {expired_unwatched} 人次。首考与补考按类型分组排列于同一张表。")]
-    # Group by activity ID; each person's own department stays beside their name.
+    # Group names under their parent departments within each training/status cell.
     exceptions = {}
     for item in expired_pending:
         group = exceptions.setdefault(item['activity_id'], {**item, 'unwatched': [], 'unqualified': []})
-        name = f"（{item['dept'].replace(' / ', '/')}）{item['name']}"
-        if item['watch_status'] == '观看状态待核对':
-            name += '（观看状态待核对）'
-        group['unwatched' if item['watch_status'] == '未观看' else 'unqualified'].append(name)
+        group['unwatched' if item['watch_status'] == '未观看' else 'unqualified'].append(item)
     rows = sorted(exceptions.values(), key=lambda x:(x['type']!='首考', x['activity'], x['activity_id']))
     story.append(table(['类型','培训名称','开始时间','结束时间','未观看名单','不合格人员'],
                        [[x['type'],x['activity'],x['start'],x['end'],
-                         '\n'.join(x['unwatched']) or '—','\n'.join(x['unqualified']) or '—'] for x in rows], [30,110,60,60,125,125]))
+                         personnel_names(x['unwatched']),personnel_names(x['unqualified'])] for x in rows], [30,110,60,60,125,125]))
 
     history = a.get('retake_history')
     from .retake_history import compact_unresolved
