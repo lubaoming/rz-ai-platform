@@ -1762,7 +1762,18 @@ async def download_artifact(task_id: str, run_id: str, filename: str, request: R
 # ==================== 供应商服务管理季度合规检查 ====================
 # 综合管理平台取数：流程管理→供应商服务管理（工单）。
 # 一行一个问题，按楼宇/部门分组；人工列「问题是否属实/楼内反馈」可编辑保存。
-_supplier_compliance_task: asyncio.Task | None = None
+# 运行状态放 Redis 锁：生产是 uvicorn --workers 4，进程内 asyncio.Task 只在当前
+# worker 可见，去重与 running 会各算各的；锁被任一 worker 持有即视为运行中。
+_SUPPLIER_RUN_LOCK = 'supplier_compliance:run'
+_SUPPLIER_RUN_TTL = 6 * 3600   # 兜底寿命：整轮检查可能跑数小时，正常由任务结束释放
+_supplier_compliance_task: asyncio.Task | None = None  # 保住任务引用，防被 GC
+
+
+def _supplier_running() -> bool:
+  """跨进程判断是否在跑：Redis 锁存在即运行中。"""
+  from config.redis_conn import redis_manager
+
+  return bool(redis_manager.client.exists(redis_manager.key(_SUPPLIER_RUN_LOCK)))
 
 
 @router.get('/supplier-compliance/departments')
@@ -1793,7 +1804,7 @@ async def get_supplier_compliance_overview(request: Request):
   if not settings.SUPPLIER_COMPLIANCE_ENABLED:
     return {'ok': True, 'data': {'enabled': False, 'running': False, 'runs': [], 'latest': None}}
   data = await supplier_service.overview()
-  running = _supplier_compliance_task is not None and not _supplier_compliance_task.done()
+  running = _supplier_running()
   return {'ok': True, 'data': {'enabled': True, 'running': running, **data}}
 
 
@@ -1803,15 +1814,14 @@ async def trigger_supplier_compliance_run(request: Request):
   """后台执行一次季度检查；body 可传 {period: '2026Q4', dept_ids: [...]}。"""
   global _supplier_compliance_task
   from config.settings import settings
+  from service.channels.leader import LeaderLock
   from service.supplier_compliance import service as supplier_service
+  from service.supplier_compliance.period import finished_period, is_finished
 
   if not settings.SUPPLIER_COMPLIANCE_ENABLED:
     raise HTTPException(400, '供应商合规检查未启用（SUPPLIER_COMPLIANCE_ENABLED=false）')
-  if _supplier_compliance_task is not None and not _supplier_compliance_task.done():
-    return {'ok': True, 'data': {'started': False, 'reason': '已有检查在运行'}}
 
   body = await request.json() if request.headers.get('content-type', '').startswith('application/json') else {}
-  from service.supplier_compliance.period import finished_period, is_finished
 
   # 季度没过完不能检查：默认取最近一个已结束的季度，显式传未结束季度直接拒绝
   period = (body or {}).get('period') or finished_period()
@@ -1820,7 +1830,18 @@ async def trigger_supplier_compliance_run(request: Request):
   # 不传楼宇 = 全部楼宇；内部仍逐栋串行（一次只跑一栋），避免并发压垮模型
   dept_ids = [str(d) for d in ((body or {}).get('dept_ids') or []) if str(d)]
 
-  _supplier_compliance_task = asyncio.create_task(supplier_service.run_period(period, dept_ids or None))
+  # 跨 worker 互斥：抢不到锁说明别的 worker 已经在跑，不能用进程内 Task 判断
+  lock = LeaderLock(_SUPPLIER_RUN_LOCK, ttl=_SUPPLIER_RUN_TTL)
+  if not lock.try_acquire():
+    return {'ok': True, 'data': {'started': False, 'reason': '已有检查在运行'}}
+
+  async def _run() -> None:
+    try:
+      await supplier_service.run_period(period, dept_ids or None)
+    finally:
+      lock.release()
+
+  _supplier_compliance_task = asyncio.create_task(_run())
   return {'ok': True, 'data': {'started': True}}
 
 
