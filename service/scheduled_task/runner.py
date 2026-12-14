@@ -72,6 +72,14 @@ async def run_task(task) -> None:
     await run_compliance_task(task)
     return
 
+  # 供应商服务工单季度合规检查预设（`supplier_compliance__…`）：确定性流水线，
+  # 按 SUPPLIER_COMPLIANCE_DEPTS 指定的楼宇跑上一季度，不建 agent、不调 LLM
+  if (getattr(task, 'template_id', '') or '').startswith('supplier_compliance__'):
+    from service.supplier_compliance.service import run_scheduled
+
+    await run_scheduled()
+    return
+
   # 文档更新检查预设（`doc_update__…`）：确定性快照比对，不建 agent、不调 LLM
   if (getattr(task, 'template_id', '') or '').startswith('doc_update__'):
     from service.doc_update.workflow import run_doc_update_task

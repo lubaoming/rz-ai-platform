@@ -215,7 +215,8 @@ export function SupplierCompliancePanel() {
                     { value: '', label: '全部楼宇' },
                     ...buildings.map((b) => ({
                       value: b.building || b.dept_name,
-                      label: b.building || b.dept_name,
+                      // 检查失败的楼宇单独标注，避免与「真的 0 个问题」混淆
+                      label: `${b.building || b.dept_name}${b.error ? '（失败）' : ''}`,
                     })),
                   ]}
                   onChange={(v) => setBuilding(String(v))}

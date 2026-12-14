@@ -1162,6 +1162,8 @@ export interface SupplierComplianceBuilding {
   building: string;
   dept_name: string;
   company_name: string;
+  /** 该楼宇检查失败的原因（为空表示正常跑完）；页面据此标注「失败」 */
+  error?: string;
 }
 
 export async function getSupplierComplianceIssues(

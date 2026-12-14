@@ -538,6 +538,15 @@ async def _ensure_preset_tasks_inner() -> list[str]:
       exclude += (change_forecast_presets.PREFIX,)
   except Exception:
     pass
+  # 供应商服务工单季度合规检查预设（`supplier_compliance__`）同理：
+  # 它由自己的 ensure 维护，开关打开时必须排除，否则会被 stale 清理误停用。
+  try:
+    from service.supplier_compliance import presets as supplier_presets
+
+    if supplier_presets.enabled():
+      exclude += (supplier_presets.PREFIX,)
+  except Exception:
+    pass
   # 清单为空说明代码侧出了岔子（正常情况下至少有全国 9 条）——此时绝不能当成
   # 「园区全部下线」去清库，否则一次异常就停掉全部预设且不会自愈。
   if not keys:

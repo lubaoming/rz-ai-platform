@@ -45,6 +45,7 @@ async def run_period(period: str | None = None, dept_ids: list[str] | None = Non
           actual = judge.building_of(str((data['tickets'][0] if data['tickets'] else {}
                                           ).get('ticketNo') or ''))
           await store.set_run_building(run_id, dept_id, actual)
+          await store.clear_run_building_error(run_id, dept_id)
           logger.info('供应商合规检查 %s %s/%s 问题数=%d',
                       period, dept.get('company_name'), dept_name, len(issues))
           return len(issues)
@@ -52,6 +53,8 @@ async def run_period(period: str | None = None, dept_ids: list[str] | None = Non
           raise  # 模型整体不可用：整轮检查失败提示，避免附件被静默放过
         except Exception as exc:
           logger.exception('供应商合规检查楼宇失败 %s %s: %s', period, dept_name, exc)
+          # 失败楼宇单独记录原因：不能静默当成「0 个问题」，页面要能看出这栋没跑成
+          await store.set_run_building_error(run_id, dept_id, f'{type(exc).__name__}: {exc}')
           return 0
         finally:
           await store.bump_progress(run_id, dept_id)

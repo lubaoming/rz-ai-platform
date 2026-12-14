@@ -91,6 +91,22 @@ async def set_run_building(run_id: str, dept_id: str, building: str) -> None:
   )
 
 
+async def set_run_building_error(run_id: str, dept_id: str, error: str) -> None:
+  """记录楼宇检查失败原因：页面标出失败楼宇，避免与「真的 0 问题」混为一谈。"""
+  await _runs().update_one(
+    {'_id': run_id, 'buildings.dept_id': dept_id},
+    {'$set': {'buildings.$.error': error[:300]}},
+  )
+
+
+async def clear_run_building_error(run_id: str, dept_id: str) -> None:
+  """楼宇重跑成功后清掉失败标记。"""
+  await _runs().update_one(
+    {'_id': run_id, 'buildings.dept_id': dept_id},
+    {'$unset': {'buildings.$.error': ''}},
+  )
+
+
 async def list_buildings(run_id: str) -> list[dict]:
   """批次检查的全部楼宇清单：优先用批次记录，旧批次按配置清单兜底。"""
   run = await get_run(run_id)
