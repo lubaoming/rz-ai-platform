@@ -4,12 +4,13 @@
 保密协议和安全交底书的每份文档下载正文：先判所属类别（发现传错位置），
 再按正文栏目确定性判断签署项（供应商名称、工程师姓名、联系方式、身份证号、
 交底人员、服务单位、服务人员、时间）有没有漏填。下载/解析/OCR 失败或模型
-给不出结论时，直接报「无法读取，需人工核查」，不静默放过。
+给不出结论时，直接报「无法读取」并写明原因（附件下载失败/文件解析失败/扫描件识别失败/
+模型未给出结论），不静默放过。
 
 有文本层的 PDF/docx 直接读文字。扫描件和图片没有可靠文本层，先交给现场自建的
 MinerU（vlm-engine，对交底书/保密协议的手写字段识别更全）转成 markdown 文字。
-签署项判空时再用 hybrid-engine 复识别一次；两档都空时，最后用视觉模型看一遍
-签署区——实测手写姓名会整栏被 OCR 漏掉（图上明明有字），只靠两档 OCR 会误报。
+签署项判空时，用视觉模型看一遍签署区——实测手写姓名会整栏被 OCR 漏掉
+（图上明明有字），只靠文本会误报。
 """
 import asyncio
 import base64
@@ -56,8 +57,6 @@ _STREAM_TOTAL_TIMEOUT = 300       # httpx 兜底总超时，实际语义由下�
 _FIRST_TOKEN_TIMEOUT = 60         # 文本首 token 上限
 _VISION_FIRST_TOKEN_TIMEOUT = 90  # 视觉首 token 上限（多图 prefill 更慢）
 _CHUNK_IDLE_TIMEOUT = 20          # 相邻 chunk 最大间隔，超了视为卡死
-_OCR_BACKEND = 'vlm-engine'    # 扫描件 OCR 主档位：对交底书/保密协议的手写字段识别更全
-_OCR_BACKUP = 'hybrid-engine'  # 复识别档位：主档位报签署项空白时用它再识别一次，减少漏字误报
 _VISION_MAX_PAGES = 3          # 视觉复核最多看文档末尾几页（签署区通常在文末）
 
 # pypdfium2 非线程安全：多线程同时解析/渲染同一进程会触发原生崩溃（WinError 0xc000001d），
@@ -176,6 +175,11 @@ def _key(item: dict) -> str:
   if file_id:
     return file_id
   return 'name:' + hashlib.sha1(str(item.get('file_name') or '').encode()).hexdigest()
+
+
+def _file_of(item: dict) -> dict:
+  """问题里带的附件：id 供后端换新链接，文件名供页面直接显示。"""
+  return {'id': str(item.get('file_id') or ''), 'name': str(item.get('file_name') or '')}
 
 
 def _kinds_of(value) -> list[str]:
@@ -333,12 +337,13 @@ def _is_scan(file_name: str, text: str) -> bool:
   return file_name.lower().endswith('.pdf') and len(text.strip()) < _SCAN_MIN_TEXT
 
 
-def _ocr_text(file_name: str, data: bytes, backend: str = _OCR_BACKEND) -> str:
+def _ocr_text(file_name: str, data: bytes) -> str:
   """扫描件/图片用 MinerU 转成 markdown 文字。
 
-  走现场自建 Gradio 服务的 hybrid-engine（与网页上传档位一致，手写签名也能
-  识别出文字）。该函数是同步 requests，必须在 `asyncio.to_thread` 里调。
-  图片先转成一页 PDF（MinerU 只接受 PDF）。失败返回空串，由调用方记待核查。
+  走现场自建 Gradio 服务的 vlm-engine（手写签名也能识别出文字），档位由
+  `MINERU_GRADIO_BACKEND` 配置决定。该函数是同步 requests，必须在
+  `asyncio.to_thread` 里调。图片先转成一页 PDF（MinerU 只接受 PDF）。
+  失败返回空串，由调用方记待核查。
   """
   from repository.ingestion.loader import _load_pdf_mineru_gradio
 
@@ -352,8 +357,7 @@ def _ocr_text(file_name: str, data: bytes, backend: str = _OCR_BACKEND) -> str:
       fh.write(data)
     path = fh.name
   try:
-    docs = _load_pdf_mineru_gradio(
-      path, is_ocr=True, backend=backend, describe_images=False)
+    docs = _load_pdf_mineru_gradio(path, is_ocr=True)
     return '\n'.join(d.page_content for d in docs)
   except Exception as exc:
     logger.warning('扫描件 OCR 失败 %s: %s', file_name, exc)
@@ -430,7 +434,7 @@ def _vision_flag(parsed: dict, field: str) -> str:
 
 async def _vision_missing(file_name: str, data: bytes, kinds: list[str],
                           fields: list[str]) -> list[str]:
-  """视觉复核：两档 OCR 都判空的签署项，用视觉模型看签署区是否真的没写。
+  """视觉复核：OCR 判空的签署项，用视觉模型看签署区是否真的没写。
 
   实测手写姓名会被 OCR 整栏漏掉（图上明明有字），只看 OCR 文本会误报缺填。
   让模型只回答「有/无」而不是复述内容：整页缩略时它容易把下一栏的值串过来，
@@ -535,16 +539,19 @@ async def _download_files(items: list[dict]) -> tuple[dict[str, tuple[str, bytes
   return out, failed
 
 
-async def _split_texts(files: dict[str, tuple[str, bytes]]) -> tuple[dict[str, str], list[tuple[str, str, bytes]]]:
-  """按文本层拆分：`(有文字的 {键: 正文}, 需 OCR 的 [(键, 文件名, 原始字节)])`。
+async def _split_texts(files: dict[str, tuple[str, bytes]]
+                       ) -> tuple[dict[str, str], list[tuple[str, str, bytes]], dict[str, str]]:
+  """按文本层拆分：`(有文字的 {键: 正文}, 需 OCR 的 [(键, 文件名, 原始字节)], 解析不出的 {键: 原因})`。
 
   只读文本层不做 OCR；文本层几乎为空的 PDF 和图片交给 MinerU 识别。
+  既不是扫描件、正文也为空的（未知格式或解析失败）在这里记原因。
   """
   if not files:
-    return {}, []
+    return {}, [], {}
   sem = asyncio.Semaphore(_CONCURRENCY)
   texts: dict[str, str] = {}
   scans: list[tuple[str, str, bytes]] = []
+  unreadable: dict[str, str] = {}
 
   async def one(key: str, name: str, data: bytes) -> None:
     async with sem:
@@ -554,9 +561,11 @@ async def _split_texts(files: dict[str, tuple[str, bytes]]) -> tuple[dict[str, s
         scans.append((key, name, data))
       elif text.strip():
         texts[key] = text
+      else:
+        unreadable[key] = '文件解析失败或内容为空'
 
   await asyncio.gather(*(one(k, n, d) for k, (n, d) in files.items()))
-  return texts, scans
+  return texts, scans, unreadable
 
 
 async def _classify(items: list[dict], texts: dict[str, str]) -> dict[str, dict]:
@@ -608,10 +617,12 @@ async def _run(pending: list[dict]) -> list[dict]:
   # 分批送模型，避免单次上下文过长；缓存命中的文件不再下载
   batches = [todo[start:start + _MAX_FILES] for start in range(0, len(todo), _MAX_FILES)]
 
-  async def _judge_batch(batch: list[dict]) -> tuple[dict[str, dict], set[str]]:
+  async def _judge_batch(batch: list[dict]) -> tuple[dict[str, dict], dict[str, str]]:
     files, failed = await _download_files(batch)
-    unreadable = {_key(item) for item in failed}
-    texts, scans = await _split_texts(files)
+    # 原因要落到问题描述里，人工才知道是下载、识别还是模型的问题
+    unreadable: dict[str, str] = {_key(item): '附件下载失败' for item in failed}
+    texts, scans, parse_failed = await _split_texts(files)
+    unreadable.update(parse_failed)
     ocr_sem = asyncio.Semaphore(_OCR_CONCURRENCY)
     # 扫描件/图片没有文本层，用 MinerU OCR 转成文字，再和电子文档一起判
     if scans:
@@ -621,11 +632,9 @@ async def _run(pending: list[dict]) -> list[dict]:
         if text.strip():
           texts[key] = text
         else:
-          unreadable.add(key)
+          unreadable[key] = '扫描件识别失败'
 
       await asyncio.gather(*(ocr_one(k, n, d) for k, n, d in scans))
-    # 下载到了但没有可用文字（既无文本层、OCR 也失败，或未知格式），无法判断内容
-    unreadable.update(k for k in files if k not in texts)
     judged = [item for item in batch if _key(item) in texts]
     verdicts: dict[str, dict] = {}
     if judged:
@@ -636,8 +645,8 @@ async def _run(pending: list[dict]) -> list[dict]:
         logger.warning('附件判断模型调用失败，重试一次: %s', exc)
         verdicts = await _classify(judged, texts)
     # 签署项按正文确定性判定：模型只判类别。
-    # 主档位（vlm）报某栏空白时，再用备用档位（hybrid）复识别一次：两版只要有一版
-    # 明确看到值就不报缺，避免手写被漏识别导致误报（实测同一份交底书单档会漏字）。
+    # 主档位报某栏空白时，直接交视觉模型看签署区——实测手写会被 OCR 整栏漏掉，
+    # 只看文本会误报缺填。
     async def _sign_of(key: str, verdict: dict) -> list[str]:
       kinds = verdict['kinds']
       missing = [f for f, s in _sign_status(texts.get(key) or '', kinds).items()
@@ -648,14 +657,6 @@ async def _run(pending: list[dict]) -> list[dict]:
       suffix = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
       if not data or suffix not in ('pdf', 'jpg', 'jpeg', 'png'):
         return missing
-      async with ocr_sem:
-        text2 = await asyncio.to_thread(_ocr_text, name, data, _OCR_BACKUP)
-      if text2.strip():
-        status2 = _sign_status(text2, kinds)
-        missing = [f for f in missing if status2.get(f) != 'filled']
-      if not missing:
-        return []
-      # 两档 OCR 都判空：手写字段可能整栏漏识别，最后用视觉模型看一遍签署区
       left = await _vision_missing(name, data, kinds, missing)
       if len(left) < len(missing):
         # 视觉复核「放过」的结论置信度低（偶发会把真缺读成有字），不落缓存，
@@ -666,10 +667,12 @@ async def _run(pending: list[dict]) -> list[dict]:
     for key, verdict in verdicts.items():
       verdict['missing'] = await _sign_of(key, verdict)
     # 模型没给出结论（调用失败或返回无法解析）的文件直接报无法读取，不静默放过
-    unreadable.update(_key(item) for item in judged if _key(item) not in verdicts)
+    for item in judged:
+      if _key(item) not in verdicts:
+        unreadable[_key(item)] = '模型未给出结论'
     return verdicts, unreadable
 
-  unreadable: set[str] = set()
+  unreadable: dict[str, str] = {}
   # 第一批串行试跑：模型不可用直接让本轮检查失败，避免静默放过
   rest: list[list[dict]] = []
   if batches:
@@ -678,27 +681,27 @@ async def _run(pending: list[dict]) -> list[dict]:
     except Exception as again:
       raise ModelUnavailable(f'附件判断模型不可用: {again}') from again
     verdicts.update(first)
-    unreadable |= bad
+    unreadable.update(bad)
     rest = batches[1:]
 
   sem = asyncio.Semaphore(_MODEL_CONCURRENCY)
 
-  async def _run_one(batch: list[dict]) -> tuple[dict[str, dict], set[str]]:
+  async def _run_one(batch: list[dict]) -> tuple[dict[str, dict], dict[str, str]]:
     async with sem:
       try:
         return await _judge_batch(batch)
       except Exception as exc:
         # 不再整批重跑（会重复下载/OCR），该批文件直接报无法读取
         logger.warning('附件判断批次失败（报待核查）: %s', exc)
-        return {}, {_key(i) for i in batch}
+        return {}, {_key(i): '附件判断批次失败' for i in batch}
 
   results = await asyncio.gather(*(_run_one(b) for b in rest))
   for got, bad in results:
     verdicts.update(got)
-    unreadable |= bad
+    unreadable.update(bad)
 
   # 只缓存判出四类、且没有签署项缺口的结论：报缺的文件不落库，
-  # 下次重新下载并复识别，避免一次 OCR 漏字把误报长期固化在缓存里；
+  # 避免一次 OCR 漏字把误报长期固化在缓存里；
   # 经过视觉复核才放过的同样不落库（视觉偶发误判不能固化成合格）
   await _save_cache({
     k: v for k, v in verdicts.items()
@@ -707,25 +710,40 @@ async def _run(pending: list[dict]) -> list[dict]:
 
   issues: list[dict] = []
   seen: set[tuple] = set()
+  # 无法读取的附件按「工单 + 上传位 + 原因」合并成一条：一个工单挂了多份附件时
+  # 不刷出多行一样的「无法读取」，描述里写明涉及的文件数
+  unreadable_rows: dict[tuple, dict] = {}
+  for item in pending:
+    reason = unreadable.get(_key(item))
+    if not reason:
+      continue
+    mark = (item.get('ticket_id'), item.get('slot_label'), reason)
+    if mark in unreadable_rows:
+      unreadable_rows[mark]['files'].append(_file_of(item))
+      continue
+    unreadable_rows[mark] = {
+      'dept_id': item.get('dept_id') or '',
+      'dept_name': item.get('dept_name') or '',
+      'building': item.get('building') or '',
+      'ticket_id': item.get('ticket_id') or '',
+      'ticket_no': item.get('ticket_no') or '',
+      # key 带上原因：同一上传位不同原因（下载失败/识别失败）是两行，不能共用一个主键
+      'key': f"attachment_unreadable:{item.get('slot') or item.get('slot_label')}:{reason}",
+      'issue_type': 'attachment_unreadable',
+      'slot_label': item.get('slot_label') or '',
+      'reason': reason,
+      'files': [_file_of(item)],
+    }
+  for row in unreadable_rows.values():
+    files = row['files']
+    slot_label = row.pop('slot_label')
+    reason = row.pop('reason')
+    more = f'，共 {len(files)} 个文件' if len(files) > 1 else ''
+    issues.append({**row, 'description': f'{slot_label}无法读取（{reason}）{more}，需人工核查'})
+
   for item in pending:
     key = _key(item)
-    # 下载/解析/模型失败的文件单独报待核查，不冒充合格也不静默漏检
     if key in unreadable:
-      mark = (item.get('ticket_id'), key, 'unreadable')
-      if mark not in seen:
-        seen.add(mark)
-        issues.append({
-          'dept_id': item.get('dept_id') or '',
-          'dept_name': item.get('dept_name') or '',
-          'building': item.get('building') or '',
-          'ticket_id': item.get('ticket_id') or '',
-          'ticket_no': item.get('ticket_no') or '',
-          'closed': item.get('closed'),
-          'issue_type': 'attachment_unreadable',
-          'description': f"{item.get('slot_label')}无法读取或判断，需人工核查",
-          'confirmed': '',
-          'feedback': '',
-        })
       continue
     verdict = verdicts.get(key)
     if not verdict:
@@ -746,11 +764,10 @@ async def _run(pending: list[dict]) -> list[dict]:
         'building': item.get('building') or '',
         'ticket_id': item.get('ticket_id') or '',
         'ticket_no': item.get('ticket_no') or '',
-        'closed': item.get('closed'),
+        'key': f"attachment_wrong:{item.get('slot') or slot_label}:{other}",
         'issue_type': 'attachment_wrong',
         'description': f"{slot_label}传成{other}",
-        'confirmed': '',
-        'feedback': '',
+        'files': [_file_of(item)],
       })
       continue
     if slot_label in kinds:
@@ -770,11 +787,11 @@ async def _run(pending: list[dict]) -> list[dict]:
           'building': item.get('building') or '',
           'ticket_id': item.get('ticket_id') or '',
           'ticket_no': item.get('ticket_no') or '',
-          'closed': item.get('closed'),
+          # key 带文件：同一上传位可以有多份文件，每份文件的问题是独立一行
+          'key': f"attachment_incomplete:{item.get('slot') or slot_label}:{_key(item)}",
           'issue_type': 'attachment_incomplete',
           'description': f"{slot_label}缺填：{'、'.join(own)}",
-          'confirmed': '',
-          'feedback': '',
+          'files': [_file_of(item)],
         })
   return issues
 

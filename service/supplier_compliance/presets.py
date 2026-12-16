@@ -1,4 +1,4 @@
-"""供应商合规检查的定时任务预设（每季度首月 1 日跑上一季度）。
+"""供应商合规检查的定时任务预设（每季度首月跑上一季，并先重跑上上季收补录）。
 
 **默认关闭**（`SUPPLIER_COMPLIANCE_ENABLED=false`）：不建任务、不跑 cron，
 页面与工具都不出现。预设是独立一族 system 任务（前缀 `supplier_compliance__`），
@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 PREFIX = 'supplier_compliance__'
 KEY = f'{PREFIX}quarterly'
-NAME = '供应商服务管理季度合规检查'
+NAME = '供应商平台资料季度检查'
 
 
 def enabled() -> bool:
@@ -24,7 +24,7 @@ def is_preset_key(key: str) -> bool:
 
 
 def preset_cron(_key: str = KEY) -> str:
-  return settings.SUPPLIER_COMPLIANCE_CRON or '20 3 1 1,4,7,10 *'
+  return settings.SUPPLIER_COMPLIANCE_CRON
 
 
 def render_prompt(_key: str = KEY) -> str:
@@ -54,7 +54,7 @@ async def ensure_supplier_compliance_presets() -> list[str]:
       await repo.ensure_system_task(
         KEY,
         name=NAME,
-        description='供应商服务管理季度合规检查：工单检查，按楼宇分组问题清单',
+        description='供应商平台资料季度检查：工单检查，按楼宇分组问题清单',
         cron_expr=preset_cron(KEY),
         prompt=render_prompt(KEY),
         task_mode='normal',

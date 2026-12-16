@@ -28,11 +28,15 @@ def current_period(now: datetime | None = None) -> str:
 
 def finished_period(now: datetime | None = None) -> str:
   """最近一个已结束的季度（北京时间）：季度未过完不能检查，如 12 月时返回 2026Q3。"""
-  now = now or datetime.now(_TZ)
-  quarter = (now.month - 1) // 3 + 1
+  return prev_period(current_period(now))
+
+
+def prev_period(period: str) -> str:
+  """上一个季度：2026Q1 -> 2025Q4。重跑上一季时用来找它的前一季。"""
+  year, quarter = parse_period(period)
   if quarter == 1:
-    return f'{now.year - 1}Q4'
-  return f'{now.year}Q{quarter - 1}'
+    return f'{year - 1}Q4'
+  return f'{year}Q{quarter - 1}'
 
 
 def is_finished(period: str, now: datetime | None = None) -> bool:

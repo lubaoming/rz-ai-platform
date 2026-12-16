@@ -1759,21 +1759,12 @@ async def download_artifact(task_id: str, run_id: str, filename: str, request: R
   return FileResponse(path, filename=path.name)
 
 
-# ==================== 供应商服务管理季度合规检查 ====================
+# ==================== 供应商平台资料检查 ====================
 # 综合管理平台取数：流程管理→供应商服务管理（工单）。
-# 一行一个问题，按楼宇/部门分组；人工列「问题是否属实/楼内反馈」可编辑保存。
-# 运行状态放 Redis 锁：生产是 uvicorn --workers 4，进程内 asyncio.Task 只在当前
-# worker 可见，去重与 running 会各算各的；锁被任一 worker 持有即视为运行中。
-_SUPPLIER_RUN_LOCK = 'supplier_compliance:run'
-_SUPPLIER_RUN_TTL = 6 * 3600   # 兜底寿命：整轮检查可能跑数小时，正常由任务结束释放
+# 一行一个问题，按楼宇分组；附件类问题只存文件 id，点击时按当前用户身份实时换下载地址。
+# 运行锁由 service.run_period 统一持有（页面触发与定时预设共用），这里只读锁状态，
+# 避免两处各写一套互斥逻辑。
 _supplier_compliance_task: asyncio.Task | None = None  # 保住任务引用，防被 GC
-
-
-def _supplier_running() -> bool:
-  """跨进程判断是否在跑：Redis 锁存在即运行中。"""
-  from config.redis_conn import redis_manager
-
-  return bool(redis_manager.client.exists(redis_manager.key(_SUPPLIER_RUN_LOCK)))
 
 
 @router.get('/supplier-compliance/departments')
@@ -1794,6 +1785,17 @@ async def get_supplier_compliance_departments(request: Request):
   ]}
 
 
+async def _can_view_files(user_id: str) -> bool:
+  """当前用户能否查看附件：附件链接要按本人身份向综合管理平台换取，未绑定 mgmt 账号
+  就换不到，页面直接不给链接（宁可不显示，也不给一个点开就报错的地址）。"""
+  if not user_id:
+    return False
+  from service.auth.user_service import user_service
+
+  user = await user_service.get_by_id(user_id)
+  return bool(user and user.get('mgmt_username') and user.get('mgmt_password_enc'))
+
+
 @router.get('/supplier-compliance/overview')
 @require_permission('ai:supplier_compliance')
 async def get_supplier_compliance_overview(request: Request):
@@ -1802,10 +1804,12 @@ async def get_supplier_compliance_overview(request: Request):
   from service.supplier_compliance import service as supplier_service
 
   if not settings.SUPPLIER_COMPLIANCE_ENABLED:
-    return {'ok': True, 'data': {'enabled': False, 'running': False, 'runs': [], 'latest': None}}
+    return {'ok': True, 'data': {'enabled': False, 'running': False, 'runs': [],
+                                 'latest': None, 'can_view_files': False}}
+  user_id = getattr(request.state, 'user_id', '') or ''
   data = await supplier_service.overview()
-  running = _supplier_running()
-  return {'ok': True, 'data': {'enabled': True, 'running': running, **data}}
+  return {'ok': True, 'data': {'enabled': True, 'running': await supplier_service.running(),
+                               'can_view_files': await _can_view_files(user_id), **data}}
 
 
 @router.post('/supplier-compliance/run')
@@ -1814,7 +1818,6 @@ async def trigger_supplier_compliance_run(request: Request):
   """后台执行一次季度检查；body 可传 {period: '2026Q4', dept_ids: [...]}。"""
   global _supplier_compliance_task
   from config.settings import settings
-  from service.channels.leader import LeaderLock
   from service.supplier_compliance import service as supplier_service
   from service.supplier_compliance.period import finished_period, is_finished
 
@@ -1830,19 +1833,38 @@ async def trigger_supplier_compliance_run(request: Request):
   # 不传楼宇 = 全部楼宇；内部仍逐栋串行（一次只跑一栋），避免并发压垮模型
   dept_ids = [str(d) for d in ((body or {}).get('dept_ids') or []) if str(d)]
 
-  # 跨 worker 互斥：抢不到锁说明别的 worker 已经在跑，不能用进程内 Task 判断
-  lock = LeaderLock(_SUPPLIER_RUN_LOCK, ttl=_SUPPLIER_RUN_TTL)
-  if not lock.try_acquire():
+  # 跨 worker 互斥由 run_period 内部的运行锁保证；这里先查一次，避免白起任务
+  if await supplier_service.running():
     return {'ok': True, 'data': {'started': False, 'reason': '已有检查在运行'}}
-
-  async def _run() -> None:
-    try:
-      await supplier_service.run_period(period, dept_ids or None)
-    finally:
-      lock.release()
-
-  _supplier_compliance_task = asyncio.create_task(_run())
+  # 已绑定综合管理平台账号的按本人身份取数（数据权限按人生效）；未绑定与定时任务走服务账号
+  user_id = getattr(request.state, 'user_id', '') or ''
+  actor = user_id if await _can_view_files(user_id) else None
+  _supplier_compliance_task = asyncio.create_task(
+    supplier_service.run_period(period, dept_ids or None, actor))
   return {'ok': True, 'data': {'started': True}}
+
+
+@router.get('/supplier-compliance/file')
+@require_permission('ai:supplier_compliance')
+async def get_supplier_compliance_file(
+  request: Request,
+  ticket_id: str = Query(..., description='工单 id'),
+  file_id: str = Query(..., description='附件 id'),
+):
+  """换附件下载地址：平台给的是 3 天过期的预签名地址，点击时按当前用户身份实时换一个。"""
+  from service.query.mgmt.http import MgmtError
+  from service.supplier_compliance import collect
+
+  user_id = getattr(request.state, 'user_id', '') or ''
+  try:
+    url = await collect.find_file_url(ticket_id, file_id, user_id or None)
+  except MgmtError as e:
+    raise HTTPException(403, f'无法获取附件（综合管理平台身份不可用）: {e}') from e
+  except Exception as e:
+    raise HTTPException(502, f'附件获取失败: {e}') from e
+  if not url:
+    raise HTTPException(404, '附件已变更或已删除，请重新检查')
+  return {'ok': True, 'data': {'url': url}}
 
 
 @router.get('/supplier-compliance/runs/{run_id}/issues')
@@ -1859,19 +1881,6 @@ async def get_supplier_compliance_issues(
   return {'ok': True, 'data': {'issues': rows, 'total': len(rows), 'buildings': buildings}}
 
 
-@router.patch('/supplier-compliance/issues/{issue_id}')
-@require_permission('ai:supplier_compliance')
-async def update_supplier_compliance_issue(issue_id: str, request: Request):
-  """保存人工列：confirmed（问题是否属实）、feedback（楼内反馈）。"""
-  from service.supplier_compliance import store
-
-  body = await request.json()
-  updated = await store.update_issue(issue_id, body.get('confirmed'), body.get('feedback'))
-  if not updated:
-    raise HTTPException(404, '问题记录不存在或未变更')
-  return {'ok': True}
-
-
 @router.get('/supplier-compliance/runs/{run_id}/export')
 @require_permission('ai:supplier_compliance')
 async def export_supplier_compliance(run_id: str, request: Request):
@@ -1883,7 +1892,9 @@ async def export_supplier_compliance(run_id: str, request: Request):
   if not run:
     raise HTTPException(404, '批次不存在')
   table1 = await store.list_issues(run_id)
-  content = xlsx.build_workbook(run.get('period') or run_id, table1)
+  buildings = await store.list_buildings(run_id)
+  content = xlsx.build_workbook(run.get('period') or run_id, table1,
+                                xlsx.building_labels(buildings))
   filename = f'supplier_compliance_{run_id}.xlsx'
   return Response(
     content,

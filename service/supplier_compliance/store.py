@@ -1,14 +1,14 @@
 """季度快照存储：run 存批次汇总，issues 存一行一个问题。
 
-Mongo 异常只记日志，不让缓存/存储故障阻断检查本身。
+问题按「楼宇 + 工单 + 问题坐标」认行：重跑同一季只更新原行并保留首次发现时间，
+所以能标出补录带来的问题，已修好的问题标成已解决而不是物理删除。
 """
-import logging
-import uuid
+import hashlib
 from datetime import datetime, timezone
 
-from config.mongodb_conn import mongodb_manager
+from pymongo import UpdateOne
 
-logger = logging.getLogger(__name__)
+from config.mongodb_conn import mongodb_manager
 
 RUNS_COLLECTION = 'supplier_compliance_runs'
 ISSUES_COLLECTION = 'supplier_compliance_issues'
@@ -26,32 +26,78 @@ def _now() -> str:
   return datetime.now(timezone.utc).isoformat()
 
 
-async def start_run(period: str, dept_ids: list[str] | None = None) -> str:
+async def start_run(period: str) -> tuple[str, str]:
+  """开一次检查批次，返回 `(run_id, 本轮标识)`。
+
+  `first_started_at` 记这一季第一次检查的时间，与本轮不同即说明是重跑；
+  只有重跑才谈得上补录。重跑不清问题表，否则首次发现时间会丢。
+  """
   run_id = f'{period}'
+  batch = _now()
+  old = await _runs().find_one({'_id': run_id}, {'started_at': 1, 'first_started_at': 1})
+  first = str((old or {}).get('first_started_at') or (old or {}).get('started_at') or batch)
   await _runs().update_one(
     {'_id': run_id},
-    {'$set': {'period': period, 'status': 'running', 'started_at': _now(),
+    {'$set': {'period': period, 'status': 'running', 'started_at': batch,
+              'first_started_at': first,
               'finished_at': '', 'total_issues': 0,
               'progress_done': 0, 'progress_total': 0}},
     upsert=True,
   )
-  # 指定楼宇重跑只清这些楼宇的问题，避免把其他楼宇的结果覆盖掉
-  if dept_ids:
-    await _issues().delete_many({'run_id': run_id, 'dept_id': {'$in': dept_ids}})
-    await _runs().update_one({'_id': run_id}, {'$pull': {'done_dept_ids': {'$in': dept_ids}}})
-  else:
-    await _issues().delete_many({'run_id': run_id})
-    await _runs().update_one({'_id': run_id}, {'$set': {'done_dept_ids': []}})
-  return run_id
+  return run_id, batch
 
 
-async def save_issues(run_id: str, issues: list[dict]) -> None:
+def _issue_id(run_id: str, issue: dict) -> str:
+  """一条问题在本批次里的稳定主键：楼宇 + 工单 + 问题坐标（judge 给的 key）。
+
+  描述会随补填变化（如缺填项从 5 项变 3 项），主键不带描述，重跑时才能认回原行。
+  """
+  raw = '|'.join([str(issue.get('dept_id') or ''), str(issue.get('ticket_id') or ''),
+                  str(issue.get('key') or '')])
+  return f'{run_id}:{hashlib.sha1(raw.encode("utf-8")).hexdigest()}'
+
+
+async def save_issues(run_id: str, issues: list[dict], batch: str) -> None:
+  """写入本轮发现的问题：已有的更新原行（保留 first_seen），新的插入并记首次发现时间。
+
+  楼宇并发写同一批次，主键由问题坐标算出；`last_seen` 记本轮标识，
+  楼宇跑完后由 mark_resolved 把没再出现的问题标成已解决。
+  """
   if not issues:
     return
-  # 楼宇并发写同一批次，主键必须全局唯一，不能用批次内序号
-  docs = [{**issue, 'run_id': run_id, '_id': f'{run_id}:{uuid.uuid4().hex}',
-           'created_at': _now()} for issue in issues]
-  await _issues().insert_many(docs)
+  now = _now()
+  await _issues().bulk_write([
+    UpdateOne({'_id': _issue_id(run_id, issue)}, {
+      '$set': {**issue, 'run_id': run_id, 'last_seen': batch, 'updated_at': now},
+      '$setOnInsert': {'first_seen': batch, 'created_at': now},
+      '$unset': {'resolved_at': ''},
+    }, upsert=True)
+    for issue in issues
+  ])
+
+
+async def mark_resolved(run_id: str, dept_id: str, batch: str) -> None:
+  """某楼宇本轮跑完：本轮没再出现的问题标成已解决（不物理删除，留作历史对比）。
+
+  只有楼宇真正跑完才调用：检查失败的楼宇不能把旧问题全标成已解决。
+  """
+  await _issues().update_many(
+    {'run_id': run_id, 'dept_id': dept_id, 'last_seen': {'$ne': batch},
+     'resolved_at': {'$exists': False}},
+    {'$set': {'resolved_at': _now()}},
+  )
+
+
+async def mark_out_of_scope(run_id: str, dept_ids: list[str]) -> None:
+  """全量检查后，不在本次楼宇清单里的旧问题标成已解决。
+
+  楼宇从配置（文档更新清单）里删掉后就不会再被检查，它的问题不能一直挂在列表里。
+  记录保留：楼宇加回来再跑一次，问题会重新出现。
+  """
+  await _issues().update_many(
+    {'run_id': run_id, 'dept_id': {'$nin': dept_ids}, 'resolved_at': {'$exists': False}},
+    {'$set': {'resolved_at': _now()}},
+  )
 
 
 async def set_run_buildings(run_id: str, buildings: list[dict], merge: bool = False) -> None:
@@ -73,12 +119,9 @@ async def set_run_buildings(run_id: str, buildings: list[dict], merge: bool = Fa
   )
 
 
-async def bump_progress(run_id: str, dept_id: str = '') -> None:
-  """一栋楼检查完（成功或失败）进度 +1，并记录该楼已完成。"""
-  update: dict = {'$inc': {'progress_done': 1}}
-  if dept_id:
-    update['$addToSet'] = {'done_dept_ids': dept_id}
-  await _runs().update_one({'_id': run_id}, update)
+async def bump_progress(run_id: str) -> None:
+  """一栋楼检查完（成功或失败）进度 +1。"""
+  await _runs().update_one({'_id': run_id}, {'$inc': {'progress_done': 1}})
 
 
 async def set_run_building(run_id: str, dept_id: str, building: str) -> None:
@@ -108,33 +151,26 @@ async def clear_run_building_error(run_id: str, dept_id: str) -> None:
 
 
 async def list_buildings(run_id: str) -> list[dict]:
-  """批次检查的全部楼宇清单：优先用批次记录，旧批次按配置清单兜底。"""
+  """批次检查的楼宇清单：没有问题的楼宇也在列，页面下拉据此展示。"""
   run = await get_run(run_id)
-  rows = list((run or {}).get('buildings') or [])
-  if rows:
-    return rows
-  # 旧批次（升级前跑的）没有楼宇清单：按配置的园区 × 楼宇生成，保证下拉完整
-  try:
-    from service.supplier_compliance.collect import list_departments
+  return list((run or {}).get('buildings') or [])
 
-    depts = await list_departments()
-    if depts:
-      return [{'building': str(d.get('building') or ''), 'dept_name': str(d.get('dept_name') or ''),
-               'company_name': str(d.get('company_name') or '')} for d in depts]
-  except Exception as exc:  # noqa: BLE001 清单取不到就退回按问题去重
-    logger.warning('楼宇清单兜底失败（按问题去重）: %s', exc)
-  seen: dict[str, dict] = {}
-  async for doc in _issues().find({'run_id': run_id}, {'building': 1, 'dept_name': 1}):
-    building = str(doc.get('building') or '')
-    if building and building not in seen:
-      seen[building] = {'building': building, 'dept_name': str(doc.get('dept_name') or ''),
-                        'company_name': ''}
-  return sorted(seen.values(), key=lambda r: r['building'])
+
+async def fail_running_runs(reason: str = '') -> list[str]:
+  """启动清理：把停在 running 的批次标记失败（运行锁已不在，任务必已中断）。"""
+  ids = [doc['_id'] async for doc in _runs().find({'status': 'running'}, {'_id': 1})]
+  if not ids:
+    return []
+  await _runs().update_many(
+    {'_id': {'$in': ids}},
+    {'$set': {'status': 'failed', 'finished_at': _now(), 'error': reason}},
+  )
+  return ids
 
 
 async def finish_run(run_id: str, status: str = 'done') -> None:
-  coll = _issues()
-  total = await coll.count_documents({'run_id': run_id})
+  """收尾：总问题数只算未解决的，页面上「共 N 条」与明细一致。"""
+  total = await _issues().count_documents({'run_id': run_id, 'resolved_at': {'$exists': False}})
   await _runs().update_one(
     {'_id': run_id},
     {'$set': {'status': status, 'finished_at': _now(), 'total_issues': total}},
@@ -153,32 +189,31 @@ async def get_run(run_id: str) -> dict | None:
 
 
 async def list_issues(run_id: str, building: str | None = None) -> list[dict]:
-  query: dict = {'run_id': run_id}
+  """未解决的问题明细；重跑时本轮才出现的标 is_backfill（补录），排在最前。
+
+  已解决的不返回：重跑上一季时，已经补好整改的问题不该再让人核对一遍。
+  """
+  run = await get_run(run_id)
+  batch = str((run or {}).get('started_at') or '')
+  # 这一季第一次检查时，所有问题都是首次发现，没有「补录」一说，统一不标
+  rerun = str((run or {}).get('first_started_at') or batch) != batch
+  query: dict = {'run_id': run_id, 'resolved_at': {'$exists': False}}
   if building:
     query['building'] = building
   cursor = _issues().find(query)
   rows = []
   async for doc in cursor:
     doc['id'] = str(doc.pop('_id'))
+    doc['is_backfill'] = bool(rerun and batch
+                              and str(doc.get('first_seen') or '') == batch)
     rows.append(doc)
-  # 按批次楼宇清单顺序排列（文档更新里的园区 × 楼宇顺序），同楼宇按工单号；
-  # 清单外的楼宇（旧批次）排在最后，按编码稳定排序
-  run = await get_run(run_id)
+  # 补录排最前（重跑后先看补录的）；其后按批次楼宇清单顺序（文档更新里的园区 × 楼宇），
+  # 同楼宇按工单号；清单外的楼宇（旧批次）排在最后，按编码稳定排序
   order = {str(b.get('building') or ''): i
            for i, b in enumerate((run or {}).get('buildings') or [])}
-  rows.sort(key=lambda r: (order.get(str(r.get('building') or ''), len(order)),
+  rows.sort(key=lambda r: (not r.get('is_backfill'),
+                           order.get(str(r.get('building') or ''), len(order)),
                            str(r.get('building') or ''), str(r.get('ticket_no') or '')))
   return rows
 
 
-async def update_issue(issue_id: str, confirmed: str | None = None, feedback: str | None = None) -> bool:
-  """人工列：问题是否属实、楼内反馈。"""
-  update: dict = {}
-  if confirmed is not None:
-    update['confirmed'] = confirmed
-  if feedback is not None:
-    update['feedback'] = feedback
-  if not update:
-    return False
-  res = await _issues().update_one({'_id': issue_id}, {'$set': update})
-  return res.modified_count > 0

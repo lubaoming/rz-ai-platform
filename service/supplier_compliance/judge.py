@@ -1,6 +1,8 @@
 """判定层：把原始数据转成「一行一个问题」的明细。
 
 表1 供应商服务工单：无工单、未关单、详情必填缺失、附件缺失/传错、附件内容不完整。
+每条问题带一个 `key`：同一条问题在重跑时据此认回原行（保留首次发现时间、
+标出补录），所以 key 只能用「问题本身的坐标」，不能带描述里的取值。
 """
 
 # 表1 详情必填字段（字段名 -> 中文标签，用于问题描述）。
@@ -66,11 +68,9 @@ def _is_empty(value) -> bool:
   return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _brief(labels: list[str], limit: int = 3) -> str:
-  """字段名列表压到一行：超过 limit 项只列前 limit 项 + 总项数。"""
-  if len(labels) <= limit:
-    return '、'.join(labels)
-  return '、'.join(labels[:limit]) + f'等{len(labels)}项'
+def _brief(labels: list[str]) -> str:
+  """字段名列表全量列出：缺哪几项要能照着补，不截断。"""
+  return '、'.join(labels)
 
 
 def _is_doc(att: dict) -> bool:
@@ -125,26 +125,28 @@ def judge_ticket_table(dept_id: str, dept_name: str, tickets: list[dict], detail
   """
   issues: list[dict] = []
   pending: list[dict] = []
-  base = {'dept_id': dept_id, 'dept_name': dept_name, 'confirmed': '', 'feedback': ''}
+  base = {'dept_id': dept_id, 'dept_name': dept_name}
 
   if not tickets:
-    return [{**base, 'building': building, 'ticket_id': '', 'ticket_no': '', 'closed': None,
-             'issue_type': 'no_ticket', 'description': f'本季度无供应商服务单'}], []
+    return [{**base, 'building': building, 'ticket_id': '', 'ticket_no': '',
+             'key': 'no_ticket', 'issue_type': 'no_ticket',
+             'description': f'本季度无供应商服务单'}], []
 
   for ticket, detail in zip(tickets, details):
     ticket_no = str(ticket.get('ticketNo') or '')
     ticket_id = str(ticket.get('ticketId') or '')
     closed = ticket.get('stage') == _CLOSED_STAGE
     row = {**base, 'building': building_of(ticket_no),
-           'ticket_id': ticket_id, 'ticket_no': ticket_no, 'closed': closed}
+           'ticket_id': ticket_id, 'ticket_no': ticket_no}
     content = (detail or {}).get('ticketContent') or {}
 
     if not closed:
-      issues.append({**row, 'issue_type': 'not_closed', 'description': '工单未关单'})
+      issues.append({**row, 'key': 'not_closed',
+                     'issue_type': 'not_closed', 'description': '工单未关单'})
 
     missing = [label for field, label in REQUIRED_TICKET_FIELDS if _is_empty(content.get(field))]
     if missing:
-      issues.append({**row, 'issue_type': 'field_missing',
+      issues.append({**row, 'key': 'field_missing', 'issue_type': 'field_missing',
                      'description': '详情缺填：' + _brief(missing)})
 
     # 齐全性按上传位判（不看文件名）：四个上传位没文件就报缺失。
@@ -153,15 +155,26 @@ def judge_ticket_table(dept_id: str, dept_name: str, tickets: list[dict], detail
     for slot, label, keywords in ATTACHMENT_SLOTS:
       docs = _slot_docs(content, slot)
       if not docs:
-        issues.append({**row, 'issue_type': 'attachment_missing', 'description': f'缺少{label}'})
+        issues.append({**row, 'key': f'attachment_missing:{slot}',
+                       'issue_type': 'attachment_missing', 'description': f'缺少{label}'})
         continue
       if slot not in _CONTENT_SLOTS:
         # 不做内容检查，只按文件名发现明显传错（如把「保密协议」传到服务报告位）
-        # 同一上传位多个文件判成同一类只报一条，避免重复记录
-        wrong = {_wrong_label(str(doc.get('fileName') or ''), slot) for doc in docs}
-        for other in wrong - {''}:
-          issues.append({**row, 'issue_type': 'attachment_wrong',
-                         'description': f'{label}传成{other}'})
+        # 同一上传位多个文件判成同一类只报一条，避免重复记录；附件按 id + 文件名带上，
+        # 页面点击时由后端用当前用户身份实时换新链接（平台地址 3 天过期，不能存）
+        wrong: dict[str, list[dict]] = {}
+        for doc in docs:
+          other = _wrong_label(str(doc.get('fileName') or ''), slot)
+          if not other:
+            continue
+          files = wrong.setdefault(other, [])
+          info = {'id': str(doc.get('fileId') or ''), 'name': str(doc.get('fileName') or '')}
+          if info not in files:
+            files.append(info)
+        for other, files in wrong.items():
+          issues.append({**row, 'key': f'attachment_wrong:{slot}:{other}',
+                         'issue_type': 'attachment_wrong',
+                         'description': f'{label}传成{other}', 'files': files})
         continue
       for doc in docs:
         name = str(doc.get('fileName') or '')
