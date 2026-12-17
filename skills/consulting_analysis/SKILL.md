@@ -22,7 +22,7 @@ The output adheres to McKinsey/BCG consulting voice standards. The report langua
 
 This skill describes the *content* of the report. How the file is **delivered** follows the rz platform rules:
 
-- Deliverables go to the session workspace: `analysis_write_file(dataset_id='workspace', path='<title>.md', content=<full markdown>)`, then output one `<file url="..." name="..."/>` line using the URL returned by that tool (copy it verbatim).
+- Deliverables go to the session workspace: `analysis_write_file(dataset_id='workspace', path='<title>.md', content=<full markdown>)`, then output one `<file url="..." name="..."/>` line using the URL returned by that tool (if you include the URL, copy it verbatim — the server validates, repairs or degrades a mistyped one; or just write `<file name="..."/>` and let the server resolve it, or omit the tag since unreferenced artifacts are auto-appended as cards).
 - **Default format is Markdown.** PDF / PPT / Excel / Word are produced **only when the user explicitly names that format** (see the platform's report-generation spec) — never auto-generate them.
 - The chat reply carries the summary + inline citations only; do not paste the full report text into the conversation.
 

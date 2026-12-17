@@ -107,9 +107,10 @@ def _markdown_table(columns: list[str], items: list[dict]) -> str:
   return '\n'.join([head, sep] + body)
 
 
-def _resolve_parks(value: str) -> tuple[list[str], list[str]]:
+def _resolve_parks(value: str, configured: list[str] | None = None
+                   ) -> tuple[list[str], list[str]]:
   """请求里的园区名 → 配置 key；返回 (命中, 未命中)。空请求 = 全部已配置园区。"""
-  configured = _configured_parks()
+  configured = list(configured) if configured is not None else _configured_parks()
   requested = _split_parks(value)
   if not requested:
     return configured, []
@@ -739,10 +740,12 @@ async def group_message_search(
   kind: str = '',
   config: RunnableConfig = None,
 ) -> str:
-  """检索**应急 / 事件通报群**里已入库的消息原文（含普通闲聊，不只事件通报）。
+  """检索**应急 / 事件通报群**及**仅查询群**里已入库的消息原文（含普通闲聊，不只事件通报）。
 
-  范围边界：只覆盖**应急 / 事件通报群**（`dcim_incident_reports`），**不含「日常运维工作群」
-  的变更通知**——要统计变更请用 `change_notice_report`。
+  范围边界：只覆盖**应急 / 事件通报群**与**仅查询群**（`dcim_incident_reports`），**不含
+  「日常运维工作群」的变更通知**——要统计变更请用 `change_notice_report`。
+  仅查询群（`FEISHU_GROUP_QUERY_CHATS`，如测试群「A1日常运维工作群」）默认**不在**
+  查询范围内，需在 `parks` 里点名。
   用户问「群里今天都说了什么 / 有没有人提到 XX / 谁发过 XX」时用它：
   数据来自飞书 WS 实时入库的本地库，**不调用飞书接口**（不受群消息读权限限制）。
   关键词按空格或逗号分隔 = **全部命中**（忽略大小写）；窗口默认**自然日**，不是值守班次。
@@ -760,7 +763,8 @@ async def group_message_search(
     start: 起始时间 `YYYY-MM-DD`（含当天）、`YYYY-MM-DD HH:MM` 或 `YYYY-MM-DD HH:MM:SS`；
       与 date 互斥，带时分时 end 留空 = 该时刻起 1 分钟。
     end: 结束时间，精度与 start 一致；只有日期时留空 = start 起 7 天。
-    parks: 园区名，逗号分隔（如「廊坊」）；留空 = 所有已配置园区群。
+    parks: 园区名，逗号分隔（如「廊坊」）；也接受仅查询群名（如「A1日常运维工作群」）。
+      留空 = 所有已配置应急园区群（不含仅查询群）。
     sender: 发送人子串（姓名或 open_id）；留空 = 不限。
     kind: 消息类型：`sos`(速报) / `first`(通报) / `other`(普通消息)；留空 = 全部。
   """
@@ -769,6 +773,7 @@ async def group_message_search(
   except ValueError as e:
     return _err(str(e))
 
+  from service.scheduled_task.incident_stats import feishu as feishu_mod
   from service.scheduled_task.incident_stats import messages as messages_mod
 
   normalized = messages_mod.kind_from_alias(kind)
@@ -782,25 +787,33 @@ async def group_message_search(
   else:
     return _err(f'kind 只支持 sos/first/other（或留空），收到「{kind}」')
 
-  park_list, missing = _resolve_parks(parks)
+  incident_parks = _configured_parks()
+  query_map = feishu_mod.query_chat_map()
+  query_names = [n for n in query_map if n not in incident_parks]
+  configured = incident_parks + query_names
+  # 留空 = 只查应急园区群；点名的查询群走 `configured` 里的名字解析
+  requested = _split_parks(parks)
+  park_list, missing = _resolve_parks(parks, configured if requested else incident_parks)
   if missing:
-    available = '、'.join(_configured_parks()) or '（未配置）'
+    available = '、'.join(configured) or '（未配置）'
     return _err(f'园区未配置园区群：{"、".join(missing)}；当前可用：{available}')
   if not park_list:
     return _err('未配置园区群（INCIDENT_FEISHU_PARK_CHATS 为空），无法确定查哪个园区；'
                 '请先让机器人进群并在部署配置里登记。')
 
-  from service.scheduled_task.incident_stats import feishu as feishu_mod
   from service.scheduled_task.incident_stats import source
 
   try:
     chats = await feishu_mod.resolve_park_chats()
   except Exception as e:
     return _err(f'无法解析园区群：{type(e).__name__}: {str(e)[:200]}')
+  for name in park_list:
+    if not chats.get(name) and query_map.get(name):
+      chats[name] = query_map[name]
   unresolved = [p for p in park_list if not chats.get(p)]
   skipped: list[str] = []
   if unresolved:
-    if _split_parks(parks):
+    if requested:
       return _err(f'园区群未解析到 chat_id：{"、".join(unresolved)}（机器人是否已进群？）')
     skipped = unresolved
     park_list = [p for p in park_list if chats.get(p)]

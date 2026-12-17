@@ -871,9 +871,11 @@ class DcimRepository:
     device_guid: str | None = None, keyword: str | None = None,
     level: str | None = None, status: str | None = None,
     start_ms: int | None = None, end_ms: int | None = None,
-    unresponded_min: int | None = None, count: bool = False,
+    unresponded_min: int | None = None, shield_alarm: str | None = None,
+    count: bool = False,
   ) -> tuple[str, list]:
-    """告警查询 SQL。`status` 见 `_alarm_status_filter`。"""
+    """告警查询 SQL。`status` 见 `_alarm_status_filter`；
+    `shield_alarm` 见 `_alarm_shield_filter`（不传 = 不按屏蔽筛选）。"""
     cte = join = ''
     args: list = []
     if space_guid:
@@ -894,6 +896,10 @@ class DcimRepository:
       frag, st_args = self._alarm_status_filter(status)
       conds.append(frag)
       args += st_args
+    if shield_alarm:
+      frag = self._alarm_shield_filter(shield_alarm)
+      if frag:
+        conds.append(frag)
     if level:
       lv = self._ALARM_LEVELS.get(str(level).strip().lower()) or self._ALARM_LEVELS.get(str(level).strip())
       if lv:
@@ -954,19 +960,33 @@ class DcimRepository:
     # 认不出就当作"在跑的"，别把整个库倒出来
     return "a.status <> '3'", []
 
+  def _alarm_shield_filter(self, shield: str) -> str:
+    """`shield_alarm` 入参 → SQL 片段；认不出/空 → 空串（调用方不加条件）。
+
+    屏蔽告警（对方 §8 `shieldAlarm`）落 `a.shield_alarm`：TRUE-屏蔽 / FALSE-未屏蔽 /
+    NULL-老数据未上报。**NULL 不算「未屏蔽」**（`IS FALSE` 不含 NULL）。"""
+    s = str(shield).strip().lower()
+    if s in ('true', '1', '屏蔽', '屏蔽告警', '已屏蔽'):
+      return 'a.shield_alarm IS TRUE'
+    if s in ('false', '0', '未屏蔽', '未屏蔽告警', '不屏蔽'):
+      return 'a.shield_alarm IS FALSE'
+    if s in ('all', '全部', '所有'):
+      return 'TRUE'
+    return ''
+
   def find_alarms(
     self, cluster: str | list[str] | None, *, space_guid: str | None = None,
     device_guid: str | None = None, keyword: str | None = None,
     level: str | None = None, status: str | None = 'active',
     start_ms: int | None = None, end_ms: int | None = None,
-    unresponded_min: int | None = None,
+    unresponded_min: int | None = None, shield_alarm: str | None = None,
     limit: int = 200, offset: int = 0,
   ) -> list[dict]:
     """列告警。`status` 默认 `active`（在跑的）。"""
     sql, args = self._alarms_sql(
       cluster, space_guid=space_guid, device_guid=device_guid, keyword=keyword,
       level=level, status=status, start_ms=start_ms, end_ms=end_ms,
-      unresponded_min=unresponded_min,
+      unresponded_min=unresponded_min, shield_alarm=shield_alarm,
     )
     with self.conn.cursor() as cur:
       cur.execute(
@@ -1071,12 +1091,12 @@ class DcimRepository:
     device_guid: str | None = None, keyword: str | None = None,
     level: str | None = None, status: str | None = 'active',
     start_ms: int | None = None, end_ms: int | None = None,
-    unresponded_min: int | None = None,
+    unresponded_min: int | None = None, shield_alarm: str | None = None,
   ) -> int:
     sql, args = self._alarms_sql(
       cluster, space_guid=space_guid, device_guid=device_guid, keyword=keyword,
       level=level, status=status, start_ms=start_ms, end_ms=end_ms,
-      unresponded_min=unresponded_min, count=True,
+      unresponded_min=unresponded_min, shield_alarm=shield_alarm, count=True,
     )
     return self._scalar(sql, args)
 

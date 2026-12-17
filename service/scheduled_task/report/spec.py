@@ -15,6 +15,10 @@
 
 from dataclasses import dataclass
 
+# 全国口径的「统计范围」业务表述：workflow 写进 window.json 的 scope，
+# render 据此区分「全国报告（重复清单 top N + 附录）」与「园区报告（正文全量）」。
+NATIONWIDE_SCOPE_LABEL = '全国各园区'
+
 
 @dataclass(frozen=True)
 class Kpi:
@@ -57,6 +61,10 @@ TERM_GLOSSARY: dict[str, str] = {
   '分位': '把一组数值从小到大排序后按比例取的位置值，用来描述"多数情况"与"最差情况"，'
           '不受个别极端值的干扰。',
   '环比': '本期与上一期（长度相同的紧邻时段）对比，如本周比上周、本月比上月。',
+  '同比': '本期与去年同期（上年同一时段）对比，如本年比去年、本月比去年同月。',
+  '自然周': '按月内日期切分的周桶：1–7 日、8–14 日、……，末周不满 7 天按实际天数；'
+          '与 ISO 周无关。',
+  '长期反复': '全年出现 3 次及以上、且分布在 3 个及以上月份的重复问题（按名称聚类）。',
   '按时率': '在应完成的工单中，按时完成的比例；未回填完成时间的不计入分母。',
   '超时率': '在可判定超时的工单中，超出时限的比例；未回填记录不计入分母。',
   '帕累托': '按数量从多到少排序并累加占比的图（80/20 法则），用于找出贡献最大的少数对象。',
@@ -122,9 +130,6 @@ class ReportSpec:
   # 堆叠图的列合计）。**必须精确门控** —— 故障报告也有 `park` 角色，但它的专业在
   # 「专业与设备类型分布」章，第 5 章不得出现专业表。
   park_specialty_table: bool = False
-  # 第 7 章重复清单 + 关联告警是否整体放附录（正文只留一句带跳转的指路）。
-  # 只有事件报告开启：它还要挂每个类目的 DCIM 告警子表，正文会被撑得很长。
-  repeat_appendix: bool = False
   # 第 13 章「术语说明」选取的词条（键必须存在于 `TERM_GLOSSARY`）
   glossary: tuple[str, ...] = ()
   # 是否为「变更通知合规 + 变更工单」合并版：开启后 `workflow` 从 `task['_notice_stats']`
@@ -132,6 +137,9 @@ class ReportSpec:
   notice_source: bool = False
   # 合并版是否把「不合规明细清单」整体放附录（正文合规章只留汇总，明细进末尾附录）。
   notice_appendix: bool = True
+  # 规格所属周期：weekly（默认基线）/ monthly / yearly。只做记录与断言，
+  # 路由靠 `_PERIOD_SPECS[(ticket, period)]`（缺省回落 weekly 基线）。
+  period: str = 'weekly'
 
 
 # ⚠️ 第 13 章是给**管理层**看的「数据说明」，只写业务口径。
@@ -197,9 +205,9 @@ EVENT_SPEC = ReportSpec(
           weekly_title='级别 × 影响时长构成'),
     Chart('park', '03_park', '各园区工单量（本期 vs 上一期）', 5),
     Chart('park_specialty', '04_park_specialty', '各园区 × 专业构成', 5),
-    Chart('accept_hist', '06_accept_hist', '验收时长区间分布', 7),
-    Chart('dc_level', '07_dc_level', '机房 × 事件级别（热力图）', 7),
-    Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 7),
+    Chart('accept_hist', '06_accept_hist', '验收时长区间分布', 6),
+    Chart('dc_level', '07_dc_level', '机房 × 事件级别（热力图）', 6),
+    Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 6),
   ),
   level_label='事件级别', duration_label='验收时长',
   park_specialty_table=True,
@@ -223,7 +231,6 @@ EVENT_SPEC = ReportSpec(
   impact_fields=('影响时长', '原因分析', '处理过程', '处理结果'),
   quality_fields=('原因分析', '处理结果'),
   detail_summary_fields=('原因分析', '处理过程', '处理结果'),
-  repeat_appendix=True,
   unavailable=(
     '**告警持续时长**：事件单不记录告警的恢复/结束时间，因此无法给出真正的告警持续时长。'
     '报告中有两个时长口径：列表的**验收时长**（流程走完用了多久）与详情的**影响时长**'
@@ -756,6 +763,860 @@ THRESHOLD_SPEC = ReportSpec(
   ),
 )
 
+# ---------------------------------------------------------------------------
+# 周期专属规格（月报 / 年度）：**不是换统计范围**，而是各自的分析视角。
+# 周报基线（上面 5 份 `_SPECS`）逐字不动；月报/年度按 `_PERIOD_SPECS[(ticket, period)]` 分派。
+# 图表 `section` 必须等于**实际调用 `ctx.charts(no)` 的章号**（渲染按章号取图）。
+# ---------------------------------------------------------------------------
+
+_EVENT_MONTHLY_NOTES: tuple[str, ...] = (
+  '「处理时效」统计的是**验收时长**（从事件发生到验收完成），**不是告警的持续时长** —— '
+  '事件单不记录告警恢复/结束时间，把验收时长当作告警持续时间来读会被严重高估。',
+  '「事件级别」依据业务《事件等级表》：数字越小等级越高（0 级最高，本月实际出现的级别见'
+  '正文级别表）。级别只表示事件的业务定级，**不构成对处置结果的评价**。',
+  '「重复问题」按事件名称聚类，名称先做去首尾空格处理，同名出现 2 次及以上计为重复。',
+  '「环比变化归因」把本月相对上月的变化按各维度（园区/级别/专业等）拆分，各维度贡献之和'
+  '近似等于总变化量；「结构占比变化」以**百分点**呈现占比迁移，对比基准为上月总量，'
+  '无上月数据时不给出差值。',
+  '「周内递进与关键率值」把本月按自然周（1–7 日、8–14 日、……，末周按实际天数）分桶，'
+  '每个比率的分母是当周对应有效单量（不是整月总量），各周比率不可相加；'
+  '重复率先按整月聚类出重复簇，再算每周单里属于这些簇的占比。',
+  '「质量与风险」一章只包含验收超时率、驳回率、重复告警占比这三项；未达中风险阈值的项'
+  '仍照常列出（指标值不隐藏），只是等级记「—」。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量环比增幅'
+  '（增长扣分、持平或下降满分）；响应时效＝100−验收超时率；处置质量＝100−驳回率；'
+  '重复管控＝100−重复问题占比。上一期按同一口径计算，阶段/状态为当前快照。',
+)
+
+_EVENT_YEARLY_NOTES: tuple[str, ...] = (
+  '本报告统计**上一个完整自然年**（1 月 1 日至 12 月 31 日），同比基准为去年同一自然年。',
+  '「处理时效」统计的是**验收时长**（从事件发生到验收完成），**不是告警的持续时长** —— '
+  '事件单不记录告警恢复/结束时间，把验收时长当作告警持续时间来读会被严重高估。',
+  '「事件级别」依据业务《事件等级表》：数字越小等级越高（0 级最高，本年实际出现的级别见'
+  '正文级别表）。级别只表示事件的业务定级，**不构成对处置结果的评价**。',
+  '「重复问题」按事件名称聚类，名称先做去首尾空格处理，同名出现 2 次及以上计为重复；'
+  '「长期反复」指全年出现 3 次及以上、且分布在 3 个及以上月份的重复问题。',
+  '「年度单量走势与各月率值」中，各月比率的分母是当月对应有效单量（不是全年总量），'
+  '各月比率不可相加；重复率先按整年聚类出重复簇，再算每月单里属于这些簇的占比。',
+  '「结构占比变化」以**百分点**呈现占比迁移（本年 vs 去年），对比基准为去年总量。',
+  '「质量与风险」一章只包含验收超时率、驳回率、重复告警占比这三项；未达中风险阈值的项'
+  '仍照常列出（指标值不隐藏），只是等级记「—」。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量同比增幅'
+  '（增长扣分、持平或下降满分）；响应时效＝100−验收超时率；处置质量＝100−驳回率；'
+  '重复管控＝100−重复问题占比。去年按同一口径计算，阶段/状态为当前快照。',
+)
+
+EVENT_MONTHLY_SPEC = ReportSpec(
+  ticket='event',
+  capability='mgmt.query_event_ticket',
+  title='事件工单分析报告（月度）',
+  filename='event-report',
+  data_source='综合管理平台 · 事件工单',
+  period='monthly',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '规模与趋势分析',
+    '环比变化归因',
+    '结构占比变化',
+    '周内递进与关键率值',
+    '事件级别分布',
+    '园区与专业分布',
+    '处理时效分析',
+    '重复性问题聚类',
+    '高频高发问题根因分析',
+    '质量与风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'trend', 'mom_decomp', 'mix_shift', 'week_trend', 'level',
+         'park', 'duration', 'repeat', 'root_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '工单总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '环比上月'),
+    Kpi('top_level', '最多级别'),
+    Kpi('top_specialty', '专业集中度'),
+    Kpi('park_top2', '园区集中度'),
+    Kpi('accept_timeout', '验收超时率'),
+    Kpi('repeat', '重复问题'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本月 vs 上月）', 2, '60%'),
+    Chart('trend', '01_trend', '工单量日趋势（本月 vs 上月）', 3),
+    Chart('month_rhythm', '01b_month_rhythm',
+          '月内周节奏（工作日 vs 周末 日均单量）', 3),
+    Chart('mom_contrib', '01c_mom_contrib', '环比变化归因（本月 − 上月）', 4),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本月 vs 上月）', 5),
+    Chart('week_metrics', '02c_week_metrics', '月内各周关键率值（按自然周）', 6),
+    Chart('cum_trend', '02b_cum_trend', '月内累计单量（本月 vs 上月同期）', 6),
+    Chart('level', '02_level', '事件级别分布', 7),
+    Chart('level_duration', '02b_level_duration', '级别 × 验收时长构成', 7),
+    Chart('park', '03_park', '各园区工单量（本月 vs 上月）', 8),
+    Chart('park_specialty', '04_park_specialty', '各园区 × 专业构成', 8),
+    Chart('accept_hist', '06_accept_hist', '验收时长区间分布', 9),
+    Chart('dc_level', '07_dc_level', '机房 × 事件级别（热力图）', 9),
+    Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 9),
+  ),
+  level_label='事件级别', duration_label='验收时长',
+  park_specialty_table=True,
+  glossary=('P50', 'P90', 'P95', '分位', '环比', '超时率', '周内节奏', '自然周', '验收时长'),
+  data_notes=_EVENT_MONTHLY_NOTES,
+  quality_rows=(
+    ('timeout_rate', '验收超时率', '验收环节超出时限的工单占比'),
+    ('reject_rate', '驳回率', '验收被驳回的工单占比'),
+    ('repeat_rate', '重复告警占比', '同名事件发生 2 次及以上的工单占比'),
+  ),
+  duration_rows=(
+    ('valid', '参与统计的验收单'),
+    ('p50', '验收时长 P50'), ('p90', '验收时长 P90'), ('p95', '验收时长 P95'),
+    ('mean_max', '均值 / 最长'), ('timeout', '验收超时'),
+  ),
+  repeat_title='重复问题（按名称聚类）',
+  detail_columns=('事件名称', '原因分析', '处理结果', '影响时长'),
+  weekly_detail_columns=('事件名称', '原因分析', '处理结果'),
+  quality_fields=('原因分析', '处理结果'),
+  detail_summary_fields=('原因分析', '处理过程', '处理结果'),
+  unavailable=(
+    '**告警持续时长**：事件单不记录告警的恢复/结束时间，因此无法给出真正的告警持续时长。'
+    '本报告的处理时效为列表口径的**验收时长**（流程走完用了多久），不等于告警持续时长，'
+    '也不提供详情口径的影响时长分析（见同期周报）。',
+    '**误报率 / 自愈率 / 准确率 / 漏报率**：源数据里没有误报、自愈、人工确认等标记，'
+    '因此这些指标一律不提供（也不做推测）。',
+    '**逐单全量详情解读**：月报只取 5 条代表单详情，不做逐单全量解读（逐单详情见同期周报）。',
+  ),
+)
+
+EVENT_YEARLY_SPEC = ReportSpec(
+  ticket='event',
+  capability='mgmt.query_event_ticket',
+  title='事件工单分析报告（年度）',
+  filename='event-report',
+  data_source='综合管理平台 · 事件工单',
+  period='yearly',
+  max_rows=200000,
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '年度单量走势与各月率值',
+    '结构占比变化',
+    '事件级别分布',
+    '园区与专业分布',
+    '处理时效分析',
+    '重复性问题与长期反复',
+    '高频高发问题根因分析',
+    '质量与风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'month_trend', 'mix_shift', 'level', 'park', 'duration',
+         'repeat', 'root_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '工单总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '同比去年'),
+    Kpi('top_level', '最多级别'),
+    Kpi('top_specialty', '专业集中度'),
+    Kpi('park_top2', '园区集中度'),
+    Kpi('accept_timeout', '验收超时率'),
+    Kpi('repeat', '重复问题'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本年 vs 去年）', 2, '60%'),
+    Chart('month_trend', '01b_month_trend', '各月单量走势（本年 vs 去年）', 3),
+    Chart('month_rates', '02c_month_rates', '各月关键率值', 3),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本年 vs 去年）', 4),
+    Chart('level', '02_level', '事件级别分布', 5),
+    Chart('level_duration', '02b_level_duration', '级别 × 验收时长构成', 5),
+    Chart('park', '03_park', '各园区工单量（本年 vs 去年）', 6),
+    Chart('park_specialty', '04_park_specialty', '各园区 × 专业构成', 6),
+    Chart('accept_hist', '06_accept_hist', '验收时长区间分布', 7),
+    Chart('dc_level', '07_dc_level', '机房 × 事件级别（热力图）', 7),
+    Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 7),
+  ),
+  level_label='事件级别', duration_label='验收时长',
+  park_specialty_table=True,
+  glossary=('P50', 'P90', 'P95', '分位', '同比', '超时率', '验收时长', '长期反复'),
+  data_notes=_EVENT_YEARLY_NOTES,
+  quality_rows=(
+    ('timeout_rate', '验收超时率', '验收环节超出时限的工单占比'),
+    ('reject_rate', '驳回率', '验收被驳回的工单占比'),
+    ('repeat_rate', '重复告警占比', '同名事件发生 2 次及以上的工单占比'),
+  ),
+  duration_rows=(
+    ('valid', '参与统计的验收单'),
+    ('p50', '验收时长 P50'), ('p90', '验收时长 P90'), ('p95', '验收时长 P95'),
+    ('mean_max', '均值 / 最长'), ('timeout', '验收超时'),
+  ),
+  repeat_title='重复问题（按名称聚类）',
+  detail_columns=('事件名称', '原因分析', '处理结果', '影响时长'),
+  weekly_detail_columns=('事件名称', '原因分析', '处理结果'),
+  quality_fields=('原因分析', '处理结果'),
+  detail_summary_fields=('原因分析', '处理过程', '处理结果'),
+  unavailable=(
+    '**告警持续时长**：事件单不记录告警的恢复/结束时间，因此无法给出真正的告警持续时长。'
+    '本报告的处理时效为列表口径的**验收时长**（流程走完用了多久），不等于告警持续时长。',
+    '**误报率 / 自愈率 / 准确率 / 漏报率**：源数据里没有误报、自愈、人工确认等标记，'
+    '因此这些指标一律不提供（也不做推测）。',
+    '**逐单详情与影响时长**：年度只取 5 条代表单详情，不做逐单全量解读'
+    '（月度详情解读不适用，见同期周报）。',
+  ),
+)
+
+_BREAKDOWN_MONTHLY_NOTES: tuple[str, ...] = (
+  '「处理时效」统计的是**故障处理时长**（从故障发生到处理完成，平台已有该字段），是真正的'
+  '现场处理耗时，与事件单只能用「验收时长」不同。报告另用**验收时长**做对比（回答"卡在处理'
+  '还是卡在验收"），但验收环节**经常未回填**，缺值时该对比只给处理时长并注明验收数据不可得。',
+  '「故障级别」采用平台上登记的故障级别（2–4 级）。平台未定义级别数值的大小方向，'
+  '因此本报告只按级别陈列分布，**不代为判断哪一级更严重**。',
+  '「重复故障」按**同类设备在同一个地点反复故障**聚类（设备类型 × 发生地点，出现 2 次及以上）'
+  '—— 故障名称几乎不重名，按名称聚类会永远为空；列表没有设备唯一编号，故以"设备类型 @ 地点"'
+  '作为治理对象的代理。',
+  '「故障设备类型」为平台登记的设备类别，已由服务端解码成中文；设备品牌/型号、更换备件与'
+  '原因分析来自工单详情原文。',
+  '「现存风险」为确定性清单：未关闭、长时间未处理（超 3 天）、重复故障三类，作为'
+  '「质量与风险分析」一章的第二张子表。',
+  '「环比变化归因」把本月相对上月的变化按各维度（园区/级别/设备类型/部门等）拆分，'
+  '各维度贡献之和近似等于总变化量；「结构占比变化」以**百分点**呈现占比迁移，'
+  '对比基准为上月总量，无上月数据时不给出差值。',
+  '「周内递进与关键率值」把本月按自然周（1–7 日、8–14 日、……，末周按实际天数）分桶，'
+  '每个比率的分母是当周对应有效单量（不是整月总量），各周比率不可相加；'
+  '重复故障率先按整月聚类出重复簇，再算每周单里属于这些簇的占比。',
+  '「质量与风险」一章的指标只包含处理超时占比、驳回率、关闭率这三项；未达中风险阈值的项'
+  '仍照常列出（指标值不隐藏），只是等级记「—」。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量环比增幅'
+  '（增长扣分、持平或下降满分）；处理时效＝100−处理超时占比；'
+  '闭环质量＝关闭率×0.6＋(100−驳回率)×0.4；重复故障管控＝100−重复故障占比；'
+  '高危故障管控＝100−4 级及以上且未关闭单占比。上一期按同一口径计算。',
+)
+
+_BREAKDOWN_YEARLY_NOTES: tuple[str, ...] = (
+  '本报告统计**上一个完整自然年**（1 月 1 日至 12 月 31 日），同比基准为去年同一自然年。',
+  '「处理时效」统计的是**故障处理时长**（从故障发生到处理完成），是真正的现场处理耗时；'
+  '报告另用**验收时长**做对比（回答"卡在处理还是卡在验收"），但验收环节经常未回填。',
+  '「故障级别」采用平台上登记的故障级别（2–4 级）。平台未定义级别数值的大小方向，'
+  '因此本报告只按级别陈列分布，**不代为判断哪一级更严重**。',
+  '「重复故障」按**同类设备在同一个地点反复故障**聚类（设备类型 × 发生地点，出现 2 次及以上）'
+  '；列表没有设备唯一编号，以"设备类型 @ 地点"作为治理对象的代理；「长期反复」指全年出现'
+  '3 次及以上、且分布在 3 个及以上月份的重复故障。',
+  '「故障设备类型」为平台登记的设备类别，已由服务端解码成中文；设备品牌/型号、更换备件与'
+  '原因分析来自工单详情原文。',
+  '「现存风险」为确定性清单：未关闭、长时间未处理（超 3 天）、重复故障三类，作为'
+  '「质量与风险分析」一章的第二张子表。',
+  '「年度单量走势与各月率值」中，各月比率的分母是当月对应有效单量（不是全年总量），'
+  '各月比率不可相加；重复故障率先按整年聚类出重复簇，再算每月单里属于这些簇的占比。',
+  '「结构占比变化」以**百分点**呈现占比迁移（本年 vs 去年），对比基准为去年总量。',
+  '「质量与风险」一章的指标只包含处理超时占比、驳回率、关闭率这三项；未达中风险阈值的项'
+  '仍照常列出（指标值不隐藏），只是等级记「—」。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量同比增幅'
+  '（增长扣分、持平或下降满分）；处理时效＝100−处理超时占比；'
+  '闭环质量＝关闭率×0.6＋(100−驳回率)×0.4；重复故障管控＝100−重复故障占比；'
+  '高危故障管控＝100−4 级及以上且未关闭单占比。去年按同一口径计算。',
+)
+
+BREAKDOWN_MONTHLY_SPEC = ReportSpec(
+  ticket='breakdown',
+  capability='mgmt.query_breakdown_ticket',
+  title='故障工单分析报告（月度）',
+  filename='breakdown-report',
+  data_source='综合管理平台 · 故障工单',
+  period='monthly',
+  level_label='故障级别',
+  duration_label='故障处理时长',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '故障规模与趋势',
+    '环比变化归因',
+    '结构占比变化',
+    '周内递进与关键率值',
+    '故障级别分布',
+    '园区横向对比',
+    '专业与设备类型分布',
+    '故障部门分布与环比',
+    '处理时效分析',
+    '重复故障',
+    '故障根因与设备质量分析',
+    '质量与风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'trend', 'mom_decomp', 'mix_shift', 'week_trend', 'level',
+         'park', 'equipment', 'dept', 'duration', 'repeat', 'root_cause', 'risk_analysis',
+         'action', 'notes'),
+  kpi=(
+    Kpi('total', '故障总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '环比上月'),
+    Kpi('top_level', '最多级别'),
+    Kpi('equipment_top', '故障最多设备'),
+    Kpi('park_top2', '园区集中度'),
+    Kpi('p90_duration', '处理时长 P90'),
+    Kpi('dept_top', '最多故障部门'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本月 vs 上月）', 2, '60%'),
+    Chart('trend', '01_trend', '故障单量日趋势（本月 vs 上月）', 3),
+    Chart('month_rhythm', '01b_month_rhythm',
+          '月内周节奏（工作日 vs 周末 日均单量）', 3),
+    Chart('mom_contrib', '01c_mom_contrib', '环比变化归因（本月 − 上月）', 4),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本月 vs 上月）', 5),
+    Chart('week_metrics', '02c_week_metrics', '月内各周关键率值（按自然周）', 6),
+    Chart('cum_trend', '02b_cum_trend', '月内累计单量（本月 vs 上月同期）', 6),
+    Chart('level', '02_level', '故障级别分布', 7),
+    Chart('park', '03_park', '各园区故障单量（本月 vs 上月）', 8),
+    Chart('park_level', '09_park_level', '各园区故障级别结构', 8),
+    Chart('equipment_pareto', '04_equipment_pareto', '故障设备类型 Top10（帕累托）', 9),
+    Chart('equipment_scatter', '05_equipment_scatter', '设备类型：故障频次 × 处理时长', 9),
+    Chart('dept', '06_dept_bar', '各部门故障环比增减（本月 vs 上月）', 10),
+    Chart('duration_hist', '07_duration_hist', '故障处理时长区间分布', 11),
+    Chart('overdue_group', '10_overdue_group', '超时工单分布', 11, requires_key='overdue'),
+  ),
+  glossary=('P50', 'P90', 'P95', '分位', '环比', '帕累托', '未关闭', '超时率',
+            '周内节奏', '自然周'),
+  data_notes=_BREAKDOWN_MONTHLY_NOTES,
+  quality_rows=(
+    ('over_6h_rate', '处理超时占比', '处理时长超过 6 小时的故障单占比'),
+    ('reject_rate', '驳回率', '被驳回的故障单占比'),
+    ('closed_rate', '关闭率', '已关闭（阶段＝故障关闭）的故障单占比'),
+  ),
+  duration_rows=(
+    ('valid', '参与统计的故障单'),
+    ('p50', '故障处理时长 P50'),
+    ('mean_max', '均值 / 最长'), ('over_6h', '处理超时占比'),
+  ),
+  repeat_title='重复故障（设备类型 @ 发生地点）',
+  detail_columns=('故障名称', '设备品牌', '设备型号', '更换备件', '原因分析'),
+  weekly_detail_columns=('故障名称', '设备品牌', '原因分析'),
+  unavailable=(
+    '**真正的 SLA 达标率**：平台没有 SLA 目标时限字段，因此本报告不提供"是否达标"的判定，'
+    '只给处理时长的分布与内部分档（超 6 小时 / 超 3 天）。',
+    '**单台设备的可靠性（MTBF / 故障率）**：列表没有设备唯一编号，无法按单台设备统计，'
+    '重复故障以"设备类型 @ 发生地点"为代理。',
+    '**误报率 / 自愈率 / 准确率**：源数据里没有误报、自愈、人工确认等标记，一律不提供。',
+    '**与事件工单的关联**：本报告不提供故障单与事件单的关联分析。',
+    '**逐单全量详情解读**：月报只取 5 条代表单详情，不做逐单全量解读（逐单详情见同期周报）。',
+  ),
+)
+
+BREAKDOWN_YEARLY_SPEC = ReportSpec(
+  ticket='breakdown',
+  capability='mgmt.query_breakdown_ticket',
+  title='故障工单分析报告（年度）',
+  filename='breakdown-report',
+  data_source='综合管理平台 · 故障工单',
+  period='yearly',
+  max_rows=200000,
+  level_label='故障级别',
+  duration_label='故障处理时长',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '年度单量走势与各月率值',
+    '结构占比变化',
+    '故障级别分布',
+    '园区横向对比',
+    '专业与设备类型分布',
+    '故障部门分布',
+    '处理时效分析',
+    '重复故障与长期反复',
+    '故障根因与设备质量分析',
+    '质量与风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'month_trend', 'mix_shift', 'level', 'park', 'equipment',
+         'dept', 'duration', 'repeat', 'root_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '故障总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '同比去年'),
+    Kpi('top_level', '最多级别'),
+    Kpi('equipment_top', '故障最多设备'),
+    Kpi('park_top2', '园区集中度'),
+    Kpi('p90_duration', '处理时长 P90'),
+    Kpi('dept_top', '最多故障部门'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本年 vs 去年）', 2, '60%'),
+    Chart('month_trend', '01b_month_trend', '各月单量走势（本年 vs 去年）', 3),
+    Chart('month_rates', '02c_month_rates', '各月关键率值', 3),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本年 vs 去年）', 4),
+    Chart('level', '02_level', '故障级别分布', 5),
+    Chart('park', '03_park', '各园区故障单量（本年 vs 去年）', 6),
+    Chart('park_level', '09_park_level', '各园区故障级别结构', 6),
+    Chart('equipment_pareto', '04_equipment_pareto', '故障设备类型 Top10（帕累托）', 7),
+    Chart('equipment_scatter', '05_equipment_scatter', '设备类型：故障频次 × 处理时长', 7),
+    Chart('dept', '06_dept_bar', '各部门故障单量（本年 vs 去年）', 8),
+    Chart('duration_hist', '07_duration_hist', '故障处理时长区间分布', 9),
+    Chart('overdue_group', '10_overdue_group', '超时工单分布', 9, requires_key='overdue'),
+  ),
+  glossary=('P50', 'P90', 'P95', '分位', '同比', '帕累托', '未关闭', '超时率', '长期反复'),
+  data_notes=_BREAKDOWN_YEARLY_NOTES,
+  quality_rows=(
+    ('over_6h_rate', '处理超时占比', '处理时长超过 6 小时的故障单占比'),
+    ('reject_rate', '驳回率', '被驳回的故障单占比'),
+    ('closed_rate', '关闭率', '已关闭（阶段＝故障关闭）的故障单占比'),
+  ),
+  duration_rows=(
+    ('valid', '参与统计的故障单'),
+    ('p50', '故障处理时长 P50'),
+    ('mean_max', '均值 / 最长'), ('over_6h', '处理超时占比'),
+  ),
+  repeat_title='重复故障（设备类型 @ 发生地点）',
+  detail_columns=('故障名称', '设备品牌', '设备型号', '更换备件', '原因分析'),
+  weekly_detail_columns=('故障名称', '设备品牌', '原因分析'),
+  unavailable=(
+    '**真正的 SLA 达标率**：平台没有 SLA 目标时限字段，因此本报告不提供"是否达标"的判定，'
+    '只给处理时长的分布与内部分档（超 6 小时 / 超 3 天）。',
+    '**单台设备的可靠性（MTBF / 故障率）**：列表没有设备唯一编号，无法按单台设备统计，'
+    '重复故障以"设备类型 @ 发生地点"为代理。',
+    '**误报率 / 自愈率 / 准确率**：源数据里没有误报、自愈、人工确认等标记，一律不提供。',
+    '**与事件工单的关联**：本报告不提供故障单与事件单的关联分析。',
+    '**逐单全量详情解读**：年度只取 5 条代表单详情，不做逐单全量解读（月度详情解读不适用）。',
+  ),
+)
+
+_QUESTION_MONTHLY_NOTES: tuple[str, ...] = (
+  '「本期问题」按**问题发生时间**归属统计期：列表接口按发生时间筛选，服务端再按同一口径'
+  '归属，保证各期不重复计数；极少数缺发生时间的记录用创建时间补位，并在本章注明补位条数。',
+  '「问题级别」采用平台上登记的问题级别（0–4 级）；平台未定义级别数值的大小方向，'
+  '报告只按登记级别陈列分布，**不代为判断哪一级更严重**。',
+  '「处理阶段」是**统计时点的当前快照**，不是期内的流转过程——平台列表没有阶段历史。'
+  '「未关闭」＝当前阶段不是关闭期。',
+  '「存量老化」只统计**期末仍未关闭**的问题：滞留天数＝统计期末 − 问题发生时间，'
+  '不是真实的解决时长（平台没有关闭/解决时间）。',
+  '「录入滞后」＝建单时间 − 问题发生时间；负值属于补录或脏数据，已剔除并单独计数。',
+  '「涉及设备/系统」来自自由文本字段，按中英文标点切分后计数；同一张单里的多个对象'
+  '会分别计入，因此合计可大于问题单量。',
+  '「重复问题」按问题名称聚类，名称先做去首尾与连续空白折叠（源数据里同名存在前导空格），'
+  '同名出现 2 次及以上计为重复。',
+  '「环比变化归因」把本月相对上月的变化按各维度（园区/级别/专业等）拆分，各维度贡献之和'
+  '近似等于总变化量；「结构占比变化」以**百分点**呈现占比迁移，对比基准为上月总量，'
+  '无上月数据时不给出差值。',
+  '「周内递进与关键率值」把本月按自然周（1–7 日、8–14 日、……，末周按实际天数）分桶，'
+  '每个比率的分母是当周对应有效单量（不是整月总量），各周比率不可相加；'
+  '重复率先按整月聚类出重复簇，再算每周单里属于这些簇的占比。',
+  '正文代表单表的问题描述与处置总结来自**代表单详情原文**，只覆盖报告取到的那几张代表单，'
+  '不是全量统计。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量环比增幅'
+  '（增长扣分、持平或下降满分）；闭环进度＝已关闭占比；老化管控＝100−未关闭单中超期滞留'
+  '占比；录入及时按录入滞后 P90 分档（≤1 小时 100、≤24 小时 85、≤72 小时 70、'
+  '≤168 小时 55，更长 40）；重复管控＝100−重复问题占比。上一期按同一口径计算。',
+)
+
+_QUESTION_YEARLY_NOTES: tuple[str, ...] = (
+  '本报告统计**上一个完整自然年**（1 月 1 日至 12 月 31 日），同比基准为去年同一自然年。',
+  '「本期问题」按**问题发生时间**归属统计期；极少数缺发生时间的记录用创建时间补位，'
+  '并在数据说明中注明补位条数。',
+  '「问题级别」采用平台上登记的问题级别（0–4 级）；平台未定义级别数值的大小方向，'
+  '报告只按登记级别陈列分布，**不代为判断哪一级更严重**。',
+  '「处理阶段」是**统计时点的当前快照**，不是期内的流转过程——平台列表没有阶段历史。'
+  '「未关闭」＝当前阶段不是关闭期。',
+  '「存量老化」只统计**期末仍未关闭**的问题：滞留天数＝统计期末 − 问题发生时间，'
+  '不是真实的解决时长（平台没有关闭/解决时间）。',
+  '「录入滞后」＝建单时间 − 问题发生时间；负值属于补录或脏数据，已剔除并单独计数。',
+  '「涉及设备/系统」来自自由文本字段，按中英文标点切分后计数；同一张单里的多个对象'
+  '会分别计入，因此合计可大于问题单量。',
+  '「重复问题」按问题名称聚类，名称先做去首尾与连续空白折叠，同名出现 2 次及以上计为重复；'
+  '「长期反复」指全年出现 3 次及以上、且分布在 3 个及以上月份的重复问题。',
+  '「年度单量走势与各月率值」中，各月比率的分母是当月对应有效单量（不是全年总量），'
+  '各月比率不可相加；重复率先按整年聚类出重复簇，再算每月单里属于这些簇的占比。',
+  '「结构占比变化」以**百分点**呈现占比迁移（本年 vs 去年），对比基准为去年总量。',
+  '正文代表单表的问题描述与处置总结来自**代表单详情原文**，不是全量统计。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量同比增幅'
+  '（增长扣分、持平或下降满分）；闭环进度＝已关闭占比；老化管控＝100−未关闭单中超期滞留'
+  '占比；录入及时按录入滞后 P90 分档（≤1 小时 100、≤24 小时 85、≤72 小时 70、'
+  '≤168 小时 55，更长 40）；重复管控＝100−重复问题占比。去年按同一口径计算。',
+)
+
+QUESTION_MONTHLY_SPEC = ReportSpec(
+  ticket='question',
+  capability='mgmt.query_question_ticket',
+  title='问题工单分析报告（月度）',
+  filename='question-report',
+  data_source='综合管理平台 · 问题工单',
+  period='monthly',
+  count_unit='单',
+  level_label='问题级别',
+  duration_label='录入滞后',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '问题规模与趋势',
+    '环比变化归因',
+    '结构占比变化',
+    '周内递进与关键率值',
+    '问题级别与处理阶段',
+    '存量老化与滞留分析',
+    '园区与专业分布',
+    '问题对象分布',
+    '录入及时性分析',
+    '重复问题与复发',
+    '根因与整改跟踪',
+    '风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'trend', 'mom_decomp', 'mix_shift', 'week_trend',
+         'level_stage', 'aging', 'park_specialty', 'problem_objects', 'entry_lag',
+         'repeat', 'question_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '问题总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '环比上月'),
+    Kpi('top_level', '最多级别'),
+    Kpi('backlog', '未关闭问题'),
+    Kpi('aged_30', '超 30 天未关闭'),
+    Kpi('entry_lag_p90', '录入滞后 P90'),
+    Kpi('repeat', '重复问题'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本月 vs 上月）', 2, '60%'),
+    Chart('trend', '01_trend', '问题单量日趋势（本月 vs 上月）', 3),
+    Chart('month_rhythm', '01b_month_rhythm',
+          '月内周节奏（工作日 vs 周末 日均单量）', 3),
+    Chart('mom_contrib', '01c_mom_contrib', '环比变化归因（本月 − 上月）', 4),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本月 vs 上月）', 5),
+    Chart('week_metrics', '02c_week_metrics', '月内各周关键率值（按自然周）', 6),
+    Chart('cum_trend', '02b_cum_trend', '月内累计单量（本月 vs 上月同期）', 6),
+    Chart('level_stage', '02_level_stage', '问题级别 × 当前处理阶段', 7),
+    Chart('aging_hist', '03_aging_hist', '未关闭问题滞留时长分布', 8),
+    Chart('dc_aging', '04_dc_aging', '各园区未关闭问题滞留结构', 8),
+    Chart('park', '05_park', '各园区问题单量（本月 vs 上月）', 9),
+    Chart('specialty', '06_specialty', '各专业问题单量', 9),
+    Chart('park_specialty', '10_park_specialty', '各园区 × 专业构成', 9),
+    Chart('equipment_top', '07_equipment_top', '涉及设备/系统 Top10', 10),
+    Chart('entry_lag_hist', '08_entry_lag_hist', '问题录入滞后分布（发生 → 建单）', 11),
+    Chart('repeat_top', '09_repeat_top', '重复问题 Top10', 12),
+  ),
+  glossary=('P50', 'P90', '分位', '环比', '老化', '未关闭', '周内节奏', '自然周'),
+  data_notes=_QUESTION_MONTHLY_NOTES,
+  quality_rows=(),
+  duration_rows=(),
+  repeat_title='重复问题（按名称聚类）',
+  detail_columns=('问题名称', '问题来源', '涉及设备', '问题描述', '处置总结'),
+  weekly_detail_columns=('问题名称', '问题描述', '处置总结'),
+  quality_fields=('问题描述', '处置总结'),
+  detail_summary_fields=('问题来源', '涉及设备'),
+  unavailable=(
+    '**真实的解决/关闭时长**：问题单不记录关闭或解决时间，只能统计「当前仍未关闭」的'
+    '滞留天数，不能给出已关闭问题的实际处理时长。',
+    '**问题与事件/故障的关联数**：问题单与事件单、故障单之间没有关联字段，无法归属，'
+    '因此不提供"该问题引发了哪些事件/故障"的统计。',
+    '**SLA 达标率**：平台没有 SLA 目标时限字段，不判定是否达标，只给滞留时长的分布与分档。',
+    '**误报 / 有效性标记**：源数据里没有误报、有效性等标记，一律不提供（也不做推测）。',
+    '**全量历史存量**：列表接口按统计期返回，报告不能给出统计期之前遗留的完整存量规模。'
+    '「未关闭」只针对本期问题单。',
+    '**逐单全量详情解读**：月报只取 5 条代表单详情，不做逐单全量解读（逐单详情见同期周报）。',
+  ),
+)
+
+QUESTION_YEARLY_SPEC = ReportSpec(
+  ticket='question',
+  capability='mgmt.query_question_ticket',
+  title='问题工单分析报告（年度）',
+  filename='question-report',
+  data_source='综合管理平台 · 问题工单',
+  period='yearly',
+  max_rows=200000,
+  count_unit='单',
+  level_label='问题级别',
+  duration_label='录入滞后',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '年度单量走势与各月率值',
+    '结构占比变化',
+    '问题级别与处理阶段',
+    '存量老化与滞留分析',
+    '录入及时性分析',
+    '问题对象分布',
+    '重复问题与长期反复',
+    '园区与专业分布',
+    '根因与整改跟踪',
+    '风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'month_trend', 'mix_shift', 'level_stage', 'aging',
+         'entry_lag', 'problem_objects', 'repeat', 'park_specialty',
+         'question_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '问题总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '同比去年'),
+    Kpi('top_level', '最多级别'),
+    Kpi('backlog', '未关闭问题'),
+    Kpi('aged_30', '超 30 天未关闭'),
+    Kpi('entry_lag_p90', '录入滞后 P90'),
+    Kpi('repeat', '重复问题'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本年 vs 去年）', 2, '60%'),
+    Chart('month_trend', '01b_month_trend', '各月单量走势（本年 vs 去年）', 3),
+    Chart('month_rates', '02c_month_rates', '各月关键率值', 3),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本年 vs 去年）', 4),
+    Chart('level_stage', '02_level_stage', '问题级别 × 当前处理阶段', 5),
+    Chart('aging_hist', '03_aging_hist', '未关闭问题滞留时长分布', 6),
+    Chart('dc_aging', '04_dc_aging', '各园区未关闭问题滞留结构', 6),
+    Chart('entry_lag_hist', '08_entry_lag_hist', '问题录入滞后分布（发生 → 建单）', 7),
+    Chart('equipment_top', '07_equipment_top', '涉及设备/系统 Top10', 8),
+    Chart('repeat_top', '09_repeat_top', '重复问题 Top10', 9),
+    Chart('park', '05_park', '各园区问题单量（本年 vs 去年）', 10),
+    Chart('specialty', '06_specialty', '各专业问题单量', 10),
+    Chart('park_specialty', '10_park_specialty', '各园区 × 专业构成', 10),
+  ),
+  glossary=('P50', 'P90', '分位', '同比', '老化', '未关闭', '长期反复'),
+  data_notes=_QUESTION_YEARLY_NOTES,
+  quality_rows=(),
+  duration_rows=(),
+  repeat_title='重复问题（按名称聚类）',
+  detail_columns=('问题名称', '问题来源', '涉及设备', '问题描述', '处置总结'),
+  weekly_detail_columns=('问题名称', '问题描述', '处置总结'),
+  quality_fields=('问题描述', '处置总结'),
+  detail_summary_fields=('问题来源', '涉及设备'),
+  unavailable=(
+    '**真实的解决/关闭时长**：问题单不记录关闭或解决时间，只能统计「当前仍未关闭」的'
+    '滞留天数，不能给出已关闭问题的实际处理时长。',
+    '**问题与事件/故障的关联数**：问题单与事件单、故障单之间没有关联字段，无法归属，'
+    '因此不提供"该问题引发了哪些事件/故障"的统计。',
+    '**SLA 达标率**：平台没有 SLA 目标时限字段，不判定是否达标，只给滞留时长的分布与分档。',
+    '**误报 / 有效性标记**：源数据里没有误报、有效性等标记，一律不提供（也不做推测）。',
+    '**全量历史存量**：列表接口按统计期返回，报告不能给出统计期之前遗留的完整存量规模。'
+    '「未关闭」只针对本期问题单。',
+    '**逐单全量详情解读**：年度只取 5 条代表单详情，不做逐单全量解读（月度详情解读不适用）。',
+  ),
+)
+
+_THRESHOLD_MONTHLY_NOTES: tuple[str, ...] = (
+  '「本期阈值单」按**计划实施开始时间**归属统计期。平台列表接口按"计划窗口与查询期有交集"'
+  '返回记录，一张计划跨窗口的单会在多个窗口重复返回；服务端按计划开始时间归属，'
+  '保证只计一次。',
+  '「调整意图」与「调整对象类型」由问题名称按**固定关键词表**归类，先命中先归类；'
+  '无法归类的一律记入「未识别」，报告不做推断。',
+  '「计划提前期」＝计划实施开始时间 − 创建时间；负值属于补录或脏数据，已剔除并单独计数。',
+  '「批量规模」是问题名称里**并列对象的片段数**（按顿号、逗号、分号、斜杠切分），'
+  '用于比较"逐项微调"与"整批调整"，**不是设备精确台数**。',
+  '「按时执行」＝实施结束时间不晚于计划结束时间，且两个时间都已回填；未回填实施结束时间的'
+  '阈值单不参与按时率计算。',
+  '「阶段」「状态」是**统计时点的当前快照**，不是期内的流转过程——平台列表没有阶段历史。'
+  '「未关闭」＝当前阶段不是关闭期；超期天数只统计已经超过计划结束时间的单。',
+  '「发起人」取自工单的发起人信息；解析不到姓名的记录记入「未标注」，不猜测归属。',
+  '「环比变化归因」把本月相对上月的变化按各维度（意图/园区/专业等）拆分，各维度贡献之和'
+  '近似等于总变化量；「结构占比变化」以**百分点**呈现占比迁移，对比基准为上月总量，'
+  '无上月数据时不给出差值。',
+  '「周内递进与关键率值」把本月按自然周（1–7 日、8–14 日、……，末周按实际天数）分桶，'
+  '每个比率的分母是当周对应有效单量（不是整月总量），各周比率不可相加。',
+  '正文代表单表的调整原因、涉及设备与处置总结来自**代表单详情原文**，不是全量统计。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量环比增幅'
+  '（增长扣分、持平或下降满分）；计划前瞻按提前期 P50 分档（≥1 天 100、≥8 小时 85、'
+  '≥4 小时 70、≥2 小时 55、≥1 小时 40、不足 1 小时 20）；执行达成＝按时执行率；'
+  '闭环质量＝关闭率×0.6＋(100−驳回率)×0.4；高危管控＝100−高风险意图'
+  '（取消阈值/关闭屏蔽）占比；数据规范＝调整意图可识别率、发起人解析率、'
+  '计划与实施时间完整率的平均值。上一期按同一口径计算，阶段/状态为当前快照。',
+)
+
+_THRESHOLD_YEARLY_NOTES: tuple[str, ...] = (
+  '本报告统计**上一个完整自然年**（1 月 1 日至 12 月 31 日），同比基准为去年同一自然年。',
+  '「本期阈值单」按**计划实施开始时间**归属统计期。服务端按计划开始时间归属，保证只计一次。',
+  '「调整意图」与「调整对象类型」由问题名称按**固定关键词表**归类，先命中先归类；'
+  '无法归类的一律记入「未识别」，报告不做推断。',
+  '「计划提前期」＝计划实施开始时间 − 创建时间；负值属于补录或脏数据，已剔除并单独计数。',
+  '「批量规模」是问题名称里**并列对象的片段数**（按顿号、逗号、分号、斜杠切分），'
+  '用于比较"逐项微调"与"整批调整"，**不是设备精确台数**。',
+  '「按时执行」＝实施结束时间不晚于计划结束时间，且两个时间都已回填；未回填实施结束时间的'
+  '阈值单不参与按时率计算。',
+  '「阶段」「状态」是**统计时点的当前快照**，不是期内的流转过程——平台列表没有阶段历史。'
+  '「未关闭」＝当前阶段不是关闭期；超期天数只统计已经超过计划结束时间的单。',
+  '「发起人」取自工单的发起人信息；解析不到姓名的记录记入「未标注」，不猜测归属。',
+  '「年度单量走势与各月率值」中，各月比率的分母是当月对应有效单量（不是全年总量），'
+  '各月比率不可相加。',
+  '「结构占比变化」以**百分点**呈现占比迁移（本年 vs 去年），对比基准为去年总量。',
+  '正文代表单表的调整原因、涉及设备与处置总结来自**代表单详情原文**，不是全量统计。',
+  '「关键指标综合评分」为**确定性打分**（0–100，越高越好）：规模控制＝100−单量同比增幅'
+  '（增长扣分、持平或下降满分）；计划前瞻按提前期 P50 分档（≥1 天 100、≥8 小时 85、'
+  '≥4 小时 70、≥2 小时 55、≥1 小时 40、不足 1 小时 20）；执行达成＝按时执行率；'
+  '闭环质量＝关闭率×0.6＋(100−驳回率)×0.4；高危管控＝100−高风险意图'
+  '（取消阈值/关闭屏蔽）占比；数据规范＝调整意图可识别率、发起人解析率、'
+  '计划与实施时间完整率的平均值。去年按同一口径计算，阶段/状态为当前快照。',
+)
+
+THRESHOLD_MONTHLY_SPEC = ReportSpec(
+  ticket='threshold',
+  capability='mgmt.query_threshold_ticket',
+  title='阈值工单分析报告（月度）',
+  filename='threshold-report',
+  data_source='综合管理平台 · 阈值工单',
+  period='monthly',
+  count_unit='单',
+  level_label='',
+  duration_label='计划提前期',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '阈值工单规模与趋势',
+    '环比变化归因',
+    '结构占比变化',
+    '周内递进与关键率值',
+    '阈值调整意图与方向',
+    '专业与园区分布',
+    '热点对象与批量调整',
+    '计划提前期分析',
+    '执行达成情况',
+    '当前阶段与积压',
+    '代表单调整依据',
+    '风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'trend', 'mom_decomp', 'mix_shift', 'week_trend',
+         'threshold_intent', 'threshold_scope', 'hot_items', 'lead_time', 'execution',
+         'threshold_flow', 'threshold_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '阈值工单总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '环比上月'),
+    Kpi('intent_top', '主要调整方向'),
+    Kpi('lead_p50', '计划提前期 P50'),
+    Kpi('on_time', '按时执行率'),
+    Kpi('initiator_top', '发起人集中度'),
+    Kpi('hot_share', '最热调整对象'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本月 vs 上月）', 2, '60%'),
+    Chart('trend', '01_trend', '阈值工单量日趋势（本月 vs 上月）', 3),
+    Chart('month_rhythm', '01b_month_rhythm',
+          '月内周节奏（工作日 vs 周末 日均单量）', 3),
+    Chart('mom_contrib', '01c_mom_contrib', '环比变化归因（本月 − 上月）', 4),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本月 vs 上月）', 5),
+    Chart('week_metrics', '02c_week_metrics', '月内各周关键率值（按自然周）', 6),
+    Chart('cum_trend', '02b_cum_trend', '月内累计单量（本月 vs 上月同期）', 6),
+    Chart('intent', '02_intent', '各调整意图工单量（本月 vs 上月）', 7),
+    Chart('intent_park', '10_intent_park', '调整意图 × 园区（热力图）', 7),
+    Chart('specialty', '03_specialty', '各专业阈值工单量', 8),
+    Chart('initiator', '04_initiator', '发起人 Top10', 8),
+    Chart('object_types', '05_object_types', '调整对象类型分布', 9),
+    Chart('batch_hist', '06_batch_hist', '批量规模分布（名称并列对象片段数）', 9),
+    Chart('lead_hist', '07_lead_hist', '计划提前期分布', 10),
+    Chart('start_delay_hist', '08_start_delay_hist',
+          '实际开始偏差分布（相对计划开始）', 11),
+    Chart('on_time_by_specialty', '09_on_time_by_specialty', '各专业按时执行率', 11),
+  ),
+  glossary=('P50', '分位', '环比', '按时率', '超时率', '周内节奏', '自然周'),
+  data_notes=_THRESHOLD_MONTHLY_NOTES,
+  quality_rows=(),
+  duration_rows=(),
+  repeat_title='',
+  detail_columns=('项目名称', '调整原因', '涉及设备', '维护时长', '处置总结'),
+  weekly_detail_columns=('项目名称', '调整原因', '处置总结'),
+  quality_fields=('调整原因', '处置总结'),
+  detail_summary_fields=('涉及设备',),
+  detail_condense_fields=('调整原因', '处置总结'),
+  unavailable=(
+    '**审批/验收时长与超时率**：阈值工单列表没有审批、验收时长字段，因此不提供这两项，'
+    '也不做推测。',
+    '**阈值是否真正生效 / 是否被回退**：平台没有"调整后是否生效""是否回退"的闭环标记，'
+    '报告只统计计划与执行的达成情况，不判定业务效果。',
+    '**告警抑制效果（误报下降）**：阈值单与告警数据之间没有关联字段，无法量化调整前后'
+    '告警量的变化。',
+    '**SLA 达标率**：平台没有 SLA 目标时限字段，不判定是否达标，只给计划提前期与'
+    '执行偏差的分布。',
+    '**批量调整的完整审批链**：列表只有当前阶段快照，批量调整的逐项审批过程无法还原；'
+    '正文只取代表单详情原文。',
+    '**逐单全量详情解读**：月报只取 5 条代表单详情，不做逐单全量解读（逐单详情见同期周报）。',
+  ),
+)
+
+THRESHOLD_YEARLY_SPEC = ReportSpec(
+  ticket='threshold',
+  capability='mgmt.query_threshold_ticket',
+  title='阈值工单分析报告（年度）',
+  filename='threshold-report',
+  data_source='综合管理平台 · 阈值工单',
+  period='yearly',
+  max_rows=200000,
+  count_unit='单',
+  level_label='',
+  duration_label='计划提前期',
+  sections=(
+    '执行摘要',
+    '各项指标统计卡片',
+    '年度单量走势与各月率值',
+    '结构占比变化',
+    '阈值调整意图与方向',
+    '专业与园区分布',
+    '热点对象与批量调整',
+    '计划提前期分析',
+    '执行达成情况',
+    '当前阶段与积压',
+    '代表单调整依据',
+    '风险分析',
+    '综合评价与改进方向',
+    '数据说明',
+  ),
+  roles=('summary', 'kpi', 'month_trend', 'mix_shift', 'threshold_intent',
+         'threshold_scope', 'hot_items', 'lead_time', 'execution', 'threshold_flow',
+         'threshold_cause', 'risk_analysis', 'action', 'notes'),
+  kpi=(
+    Kpi('total', '阈值工单总量'),
+    Kpi('daily_avg', '日均'),
+    Kpi('mom', '同比去年'),
+    Kpi('intent_top', '主要调整方向'),
+    Kpi('lead_p50', '计划提前期 P50'),
+    Kpi('on_time', '按时执行率'),
+    Kpi('initiator_top', '发起人集中度'),
+    Kpi('hot_share', '最热调整对象'),
+  ),
+  charts=(
+    Chart('scorecard', '00_scorecard', '关键指标综合评分（本年 vs 去年）', 2, '60%'),
+    Chart('month_trend', '01b_month_trend', '各月单量走势（本年 vs 去年）', 3),
+    Chart('month_rates', '02c_month_rates', '各月关键率值', 3),
+    Chart('mix_shift', '03b_mix_shift', '结构占比变化（本年 vs 去年）', 4),
+    Chart('intent', '02_intent', '各调整意图工单量（本年 vs 去年）', 5),
+    Chart('intent_park', '10_intent_park', '调整意图 × 园区（热力图）', 5),
+    Chart('specialty', '03_specialty', '各专业阈值工单量', 6),
+    Chart('initiator', '04_initiator', '发起人 Top10', 6),
+    Chart('object_types', '05_object_types', '调整对象类型分布', 7),
+    Chart('batch_hist', '06_batch_hist', '批量规模分布（名称并列对象片段数）', 7),
+    Chart('lead_hist', '07_lead_hist', '计划提前期分布', 8),
+    Chart('start_delay_hist', '08_start_delay_hist',
+          '实际开始偏差分布（相对计划开始）', 9),
+    Chart('on_time_by_specialty', '09_on_time_by_specialty', '各专业按时执行率', 9),
+  ),
+  glossary=('P50', '分位', '同比', '按时率', '超时率'),
+  data_notes=_THRESHOLD_YEARLY_NOTES,
+  quality_rows=(),
+  duration_rows=(),
+  repeat_title='',
+  detail_columns=('项目名称', '调整原因', '涉及设备', '维护时长', '处置总结'),
+  weekly_detail_columns=('项目名称', '调整原因', '处置总结'),
+  quality_fields=('调整原因', '处置总结'),
+  detail_summary_fields=('涉及设备',),
+  detail_condense_fields=('调整原因', '处置总结'),
+  unavailable=(
+    '**审批/验收时长与超时率**：阈值工单列表没有审批、验收时长字段，因此不提供这两项，'
+    '也不做推测。',
+    '**阈值是否真正生效 / 是否被回退**：平台没有"调整后是否生效""是否回退"的闭环标记，'
+    '报告只统计计划与执行的达成情况，不判定业务效果。',
+    '**告警抑制效果（误报下降）**：阈值单与告警数据之间没有关联字段，无法量化调整前后'
+    '告警量的变化。',
+    '**SLA 达标率**：平台没有 SLA 目标时限字段，不判定是否达标，只给计划提前期与'
+    '执行偏差的分布。',
+    '**批量调整的完整审批链**：列表只有当前阶段快照，批量调整的逐项审批过程无法还原；'
+    '正文只取代表单详情原文。',
+    '**逐单全量详情解读**：年度只取 5 条代表单详情，不做逐单全量解读（月度详情解读不适用）。',
+  ),
+)
+
+_PERIOD_SPECS: dict[tuple[str, str], ReportSpec] = {
+  (s.ticket, s.period): s for s in (
+    EVENT_MONTHLY_SPEC, BREAKDOWN_MONTHLY_SPEC, QUESTION_MONTHLY_SPEC,
+    THRESHOLD_MONTHLY_SPEC, EVENT_YEARLY_SPEC, BREAKDOWN_YEARLY_SPEC,
+    QUESTION_YEARLY_SPEC, THRESHOLD_YEARLY_SPEC,
+  )
+}
+
 _SPECS: dict[str, ReportSpec] = {
   EVENT_SPEC.ticket: EVENT_SPEC,
   BREAKDOWN_SPEC.ticket: BREAKDOWN_SPEC,
@@ -772,4 +1633,4 @@ def get_report_spec(template_id: str | None) -> ReportSpec | None:
   parts = template_id.split('__')
   if len(parts) != 3:
     return None
-  return _SPECS.get(parts[0])
+  return _PERIOD_SPECS.get((parts[0], parts[2])) or _SPECS.get(parts[0])

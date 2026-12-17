@@ -252,6 +252,7 @@ def test_scan_reconcile():
   """孤儿提醒对账：编辑改了窗口（anchor 变 → rid 变）→ 旧记录 resolve；
   更正后不再超时发更正卡作废、仍超时只撤销不发更正、同 rid 不动。"""
   from service.scheduled_task.change_notice import build, config, extract, workflow
+  from service.scheduled_task.change_notice import source as change_source
 
   orig = {
     'parse': workflow._parse_rows, 'build_events': build.build_events,
@@ -260,6 +261,7 @@ def test_scan_reconcile():
     'get': reminder._get, 'mark': reminder._mark_resolved,
     'send_notice': reminder._send_notice, 'send_card': reminder._send_reminder_card,
     'send_cc': reminder._send_cc, 'create': reminder._create,
+    'load_by_ids': change_source.load_messages_by_ids,
     'cc': reminder.settings.CHANGE_REMINDER_CC_OPEN_IDS,
     'ops': reminder.settings.CHANGE_REMINDER_OPS_OPEN_ID,
   }
@@ -296,6 +298,7 @@ def test_scan_reconcile():
   workflow._parse_rows = lambda *a, **k: []
   build.build_events = lambda parsed: list(state['events'])
   workflow.resync_recent = fake_resync
+  change_source.load_messages_by_ids = lambda *a, **k: []
   extract.enrich = fake_enrich
   config.park_chat_map = lambda parks=None: {'廊坊': 'oc_x'}
   reminder._open_records = fake_open_records
@@ -363,6 +366,166 @@ def test_scan_reconcile():
     reminder._send_reminder_card = orig['send_card']
     reminder._send_cc = orig['send_cc']
     reminder._create = orig['create']
+    change_source.load_messages_by_ids = orig['load_by_ids']
+    reminder.settings.CHANGE_REMINDER_CC_OPEN_IDS = orig['cc']
+    reminder.settings.CHANGE_REMINDER_OPS_OPEN_ID = orig['ops']
+
+
+def test_scan_reconcile_out_of_window():
+  """窗口外来源消息按 message_id 回库补载：
+  D 补载到行且组出同 rid 事件 → 不 resolve、不发更正（核心回归）；
+  E 库里查不到该行 → 判「报文已撤回」+ 提供更正；
+  F 行还在但解析不出事件 → 不判撤回；
+  G 回查失败 → 不判撤回。"""
+  from service.scheduled_task.change_notice import build, config, extract, workflow
+  from service.scheduled_task.change_notice import source as change_source
+
+  orig = {
+    'parse': workflow._parse_rows, 'parse_rows_fn': workflow.parse_message_rows,
+    'build_events': build.build_events, 'resync': workflow.resync_recent,
+    'enrich': extract.enrich, 'park_map': config.park_chat_map,
+    'open_records': reminder._open_records, 'get': reminder._get,
+    'mark': reminder._mark_resolved, 'send_notice': reminder._send_notice,
+    'send_card': reminder._send_reminder_card, 'send_cc': reminder._send_cc,
+    'create': reminder._create, 'load_by_ids': change_source.load_messages_by_ids,
+    'cc': reminder.settings.CHANGE_REMINDER_CC_OPEN_IDS,
+    'ops': reminder.settings.CHANGE_REMINDER_OPS_OPEN_ID,
+  }
+  state = {
+    'events': [], 'records': [], 'get': {}, 'resolved': [], 'corrections': [],
+    'rows': [], 'row_events': {}, 'load_error': False, 'load_calls': 0,
+  }
+
+  async def fake_enrich(parsed):
+    return 0
+
+  async def fake_resync(hours=None):
+    return {}
+
+  async def fake_open_records():
+    return list(state['records'])
+
+  async def fake_get(rid):
+    return state['get'].get(rid)
+
+  async def fake_mark(rid, reason, now):
+    state['resolved'].append((rid, reason))
+
+  async def fake_create(*a, **k):
+    return None
+
+  async def fake_card(*a, **k):
+    return 'om_new'
+
+  async def fake_cc(*a, **k):
+    return None
+
+  async def fake_send_notice(open_id, title, text, template):
+    state['corrections'].append((open_id, title, text))
+    return 'om'
+
+  def fake_load_by_ids(message_ids, chat_ids=None):
+    state['load_calls'] += 1
+    if state['load_error']:
+      raise RuntimeError('db down')
+    wanted = set(message_ids)
+    return [r for r in state['rows'] if r['message_id'] in wanted]
+
+  def fake_parse_message_rows(rows, chat_to_park):
+    return [{'message_id': r['message_id'], 'ev': state['row_events'].get(r['message_id'])}
+            for r in rows]
+
+  def fake_build_events(parsed):
+    out = list(state['events'])
+    for p in parsed:
+      if p.get('ev') is not None:
+        out.append(p['ev'])
+    return out
+
+  workflow._parse_rows = lambda *a, **k: []
+  workflow.parse_message_rows = fake_parse_message_rows
+  build.build_events = fake_build_events
+  workflow.resync_recent = fake_resync
+  extract.enrich = fake_enrich
+  config.park_chat_map = lambda parks=None: {'廊坊': 'oc_x'}
+  change_source.load_messages_by_ids = fake_load_by_ids
+  reminder._open_records = fake_open_records
+  reminder._get = fake_get
+  reminder._mark_resolved = fake_mark
+  reminder._create = fake_create
+  reminder._send_reminder_card = fake_card
+  reminder._send_cc = fake_cc
+  reminder._send_notice = fake_send_notice
+  reminder.settings.CHANGE_REMINDER_CC_OPEN_IDS = ''
+  reminder.settings.CHANGE_REMINDER_OPS_OPEN_ID = 'ou_ops'
+  try:
+    # D：窗口内无事件，但窗口外的来源消息在库里且能组出同 rid 事件 → 不误判撤回
+    ev_d = _ev(source_message_ids=['om_out'], planned_start=_dt(9), planned_end=_dt(11))
+    rid_d = reminder.reminder_id(ev_d)
+    state.update(events=[], rows=[{'message_id': 'om_out'}],
+                 row_events={'om_out': ev_d},
+                 records=[{'_id': rid_d, 'source_message_ids': ['om_out'],
+                           'remind_open_id': 'ou_sender'}],
+                 get={rid_d: {'_id': rid_d}}, load_error=False, load_calls=0)
+    state['resolved'].clear()
+    state['corrections'].clear()
+    summary = asyncio.run(reminder.scan_once(now=_dt(12)))
+    assert state['load_calls'] >= 1, 'D 应回库补载窗口外来源消息'
+    assert_equal(summary['reconciled'], 0, 'D 不判撤回')
+    assert_equal(summary['corrected'], 0, 'D 不发更正卡')
+    assert_equal(state['resolved'], [], 'D 记录保持打开')
+
+    # E：库里查不到该行（真撤回，行被删）→ 判撤回 + 更正卡
+    state.update(events=[], rows=[], row_events={},
+                 records=[{'_id': 'gone_rid', 'source_message_ids': ['om_gone'],
+                           'remind_open_id': 'ou_sender', 'sender_name': '张三'}],
+                 get={}, load_error=False, load_calls=0)
+    state['resolved'].clear()
+    state['corrections'].clear()
+    summary = asyncio.run(reminder.scan_once(now=_dt(12)))
+    assert_equal(summary['reconciled'], 1, 'E 真撤回被对账')
+    assert_equal(summary['corrected'], 1, 'E 发更正卡')
+    assert_equal(state['resolved'], [('gone_rid', '报文已撤回')], 'E resolve 原因')
+    assert '群内撤回' in state['corrections'][0][2], 'E 更正卡正文写撤回'
+
+    # F：行还在库里但解析不出事件（解析失败/被过滤）→ 不判撤回、不发更正
+    state.update(events=[], rows=[{'message_id': 'om_bad'}], row_events={},
+                 records=[{'_id': 'bad_rid', 'source_message_ids': ['om_bad'],
+                           'remind_open_id': 'ou_sender'}],
+                 get={}, load_error=False, load_calls=0)
+    state['resolved'].clear()
+    state['corrections'].clear()
+    summary = asyncio.run(reminder.scan_once(now=_dt(12)))
+    assert_equal(summary['reconciled'], 0, 'F 不判撤回')
+    assert_equal(summary['corrected'], 0, 'F 不发更正卡')
+    assert_equal(state['resolved'], [], 'F 记录保持打开')
+
+    # G：回查异常 → 本轮不做撤回判定
+    state.update(events=[], rows=[], row_events={},
+                 records=[{'_id': 'err_rid', 'source_message_ids': ['om_err'],
+                           'remind_open_id': 'ou_sender'}],
+                 get={}, load_error=True, load_calls=0)
+    state['resolved'].clear()
+    state['corrections'].clear()
+    summary = asyncio.run(reminder.scan_once(now=_dt(12)))
+    assert_equal(summary['reconciled'], 0, 'G 查询失败不判撤回')
+    assert_equal(summary['corrected'], 0, 'G 不发更正卡')
+    assert_equal(state['resolved'], [], 'G 记录保持打开')
+  finally:
+    workflow._parse_rows = orig['parse']
+    workflow.parse_message_rows = orig['parse_rows_fn']
+    build.build_events = orig['build_events']
+    workflow.resync_recent = orig['resync']
+    extract.enrich = orig['enrich']
+    config.park_chat_map = orig['park_map']
+    change_source.load_messages_by_ids = orig['load_by_ids']
+    reminder._open_records = orig['open_records']
+    reminder._get = orig['get']
+    reminder._mark_resolved = orig['mark']
+    reminder._send_notice = orig['send_notice']
+    reminder._send_reminder_card = orig['send_card']
+    reminder._send_cc = orig['send_cc']
+    reminder._create = orig['create']
     reminder.settings.CHANGE_REMINDER_CC_OPEN_IDS = orig['cc']
     reminder.settings.CHANGE_REMINDER_OPS_OPEN_ID = orig['ops']
 
@@ -384,6 +547,7 @@ def main():
   test_send_cc()
   test_render_correction_notice()
   test_scan_reconcile()
+  test_scan_reconcile_out_of_window()
   print('变更超时提醒自检通过')
 
 

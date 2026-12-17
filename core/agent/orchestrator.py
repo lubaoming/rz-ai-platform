@@ -169,6 +169,23 @@ _QUERY_TOOLS: list[tuple[tuple[str, ...], list[str]]] = [
   # `manifest._PLATFORM_DEFINITIONS`）—— 那里有上下文、能按语义判，比关键词表准。
   # 例外：「告警工单」（见本表首条）不跨平台 —— mgmt 的工单分类里没有它，
   # 登记它不会抢走 mgmt 的任何查询。
+  #
+  # ---- 安防平台（security，海康）：4 组，按意图拆开（并集才不超 _PROMOTE_MAX）。
+  # 刻意不收裸词「视频」（属讲解视频 video_create*）与裸「监控」（动环监控 dcim_meta
+  # 常带此词），避免串台。
+  (('监控点', '摄像头', '抓拍', '监控画面', '现场画面', '监控视频', '监控录像'),
+   ['security.query_cameras', 'security.get_camera_preview_url',
+    'security.capture_camera_snapshot', 'security.analyze_camera_snapshot']),
+  (('录像', '回放', '视频片段', '视频分析', '视频内容', '录制', '录一段',
+    r'录.{0,6}(秒|分)', r'(描述|分析).{0,8}视频', r'视频.{0,6}(发生了?什么|里有什么)'),
+   ['security.query_camera_recordings', 'security.fetch_recording_clip',
+    'security.record_live_clip', 'security.analyze_video_clip',
+    'security.query_cameras']),
+  (('门禁', '开门记录', '刷卡记录', '通行记录', '梯控', '电梯通行'),
+   ['security.query_door_events', 'security.query_doors',
+    'security.query_acs_devices', 'security.query_elevator_events']),
+  (('安防', '安防人员', '安防组织'),
+   ['security.query_persons', 'security.query_orgs', 'security.query_regions']),
 ]
 
 # 统计类查询 → 精准能力表（**先于上面那张明细表判断**，见 match_query_caps 的说明）。
@@ -190,7 +207,8 @@ def match_query_caps(message: str) -> list[str]:
   否则「变更数据统计」里的「变更」会命中明细表，Step1 把列表工具 promote 给模型，
   统计能力反而进不了工具列表（2026-09-18 实测）。
   """
-  stat_entries = [(kws, caps) for kws, caps in _STAT_QUERY_TOOLS if any(k in message for k in kws)]
+  stat_entries = [(kws, caps) for kws, caps in _STAT_QUERY_TOOLS
+                  if any(re.search(k, message, re.IGNORECASE) for k in kws)]
   if stat_entries:
     stat_out: list[str] = []
     for _, caps in stat_entries:
@@ -198,7 +216,8 @@ def match_query_caps(message: str) -> list[str]:
         if c not in stat_out:
           stat_out.append(c)
     return stat_out[:_PROMOTE_MAX]
-  hit_entries = [(kws, caps) for kws, caps in _QUERY_TOOLS if any(k in message for k in kws)]
+  hit_entries = [(kws, caps) for kws, caps in _QUERY_TOOLS
+                 if any(re.search(k, message, re.IGNORECASE) for k in kws)]
   if not hit_entries:
     return []
   out: list[str] = []

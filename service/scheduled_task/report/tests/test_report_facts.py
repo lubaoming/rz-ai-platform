@@ -19,7 +19,8 @@ from service.scheduled_task.report.common import (
 from service.scheduled_task.report.facts import _dept_facts, build_facts
 from service.scheduled_task.report.narrate import _validate_section
 from service.scheduled_task.report.spec import (
-  BREAKDOWN_SPEC, EVENT_SPEC, QUESTION_SPEC, THRESHOLD_SPEC)
+  BREAKDOWN_SPEC, EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC,
+  QUESTION_SPEC, THRESHOLD_SPEC)
 
 
 # 事故原型的复刻：两个名字只差前缀，4 级一列一个 1 一个 0
@@ -451,6 +452,218 @@ def test_dept_facts_capped_like_table():
   # 不超过上限时保持原句（周报以外的单园区场景逐字不变）
   small = _dept_facts({'classes': 3, 'rows': rows[:3]})
   assert small[0] == '部门维度共 3 个部门（按本期单量降序）', small[0]
+
+
+def _assert_numbered(facts: list[dict]) -> str:
+  assert [f['编号'] for f in facts] == [f'F{i}' for i in range(1, len(facts) + 1)], facts
+  return '\n'.join(f['事实'] for f in facts)
+
+
+def test_mom_decomp_facts_attribution_and_zero_delta():
+  """月报「环比变化归因」：总量变化句 + 维度逐项增减/贡献占比（primary 维度排最前）。"""
+  stats = {
+    'window': {'period': 'monthly'},
+    'mom_decomp': {
+      'cur_total': 12, 'prev_total': 10, 'delta': 2, 'primary': '园区',
+      'dims': {
+        '级别': [{'项目': '2级', '本期': 6, '上一期': 5, '增减': 1, '贡献占比': 50.0}],
+        '园区': [
+          {'项目': '廊坊', '本期': 8, '上一期': 4, '增减': 4, '贡献占比': 200.0},
+          {'项目': '平湖', '本期': 4, '上一期': 6, '增减': -2, '贡献占比': -100.0},
+        ],
+      },
+    },
+  }
+  facts = build_facts(stats, EVENT_MONTHLY_SPEC, 'mom_decomp')
+  text = _assert_numbered(facts)
+  assert '本月共 12 起，上月 10 起（增加 2 起）' in text, text
+  assert '贡献占比＝该项增减 ÷ 总变化量绝对值' in text, text
+  assert '正号为增量贡献、负号为减量贡献' in text, text
+  # primary 维度（园区）必须排在最前，即使它在 dims 字典里不是第一项
+  assert text.index('园区对总量变化的归因') < text.index('级别对总量变化的归因'), text
+  assert '园区「廊坊」：本期 8 起，上一期 4 起（增加 4 起，贡献占比 +200%）' in text, text
+  assert '园区「平湖」：本期 4 起，上一期 6 起（减少 2 起，贡献占比 -100%）' in text, text
+  assert '级别「2级」：本期 6 起，上一期 5 起（增加 1 起，贡献占比 +50%）' in text, text
+
+  # 总变化量为 0：不计算贡献占比（不写 0%，避免被读成“贡献为零”）
+  zero = {
+    'window': {'period': 'monthly'},
+    'mom_decomp': {
+      'cur_total': 10, 'prev_total': 10, 'delta': 0, 'primary': '级别',
+      'dims': {'级别': [{'项目': '1级', '本期': 4, '上一期': 4, '增减': 0,
+                         '贡献占比': None}]},
+    },
+  }
+  ztext = _assert_numbered(build_facts(zero, EVENT_MONTHLY_SPEC, 'mom_decomp'))
+  assert '上月 10 起（持平）' in ztext, ztext
+  assert '总变化量为 0 不计算贡献占比' in ztext, ztext
+  assert '贡献占比 +0%' not in ztext and '贡献占比 -0%' not in ztext, ztext
+  # 键缺失 → 不出事实
+  assert build_facts({'window': {'period': 'monthly'}}, EVENT_MONTHLY_SPEC,
+                     'mom_decomp') == []
+
+
+def test_mix_shift_facts_monthly_vs_yearly_wording_and_no_prev():
+  """结构占比迁移：月报写「本期/上一期」、年度写「本年/去年」；无上期数据写明而非差 0。"""
+  ms = {
+    'dims': {'级别': [
+      {'项目': '1级', '本期': 2, '上期': 1, '本期占比': 20, '上期占比': 25,
+       '占比变化': -5.0, '增减': 1},
+      {'项目': '2级', '本期': 8, '上期': 3, '本期占比': 80, '上期占比': 75,
+       '占比变化': 5.0, '增减': 5},
+    ]},
+    'movers': [
+      {'维度': '专业', '项目': '制冷', '占比变化': -20.0},
+      {'维度': '级别', '项目': '2级', '占比变化': 5.0},
+    ],
+  }
+  mtext = _assert_numbered(build_facts(
+    {'window': {'period': 'monthly'}, 'mix_shift': ms},
+    EVENT_MONTHLY_SPEC, 'mix_shift'))
+  assert '级别结构占比迁移（按本期单量降序）' in mtext, mtext
+  assert ('级别「1级」：本期 2 起（占 20%），上一期 1 起（占 25%），'
+          '单量增加 1 起，占比变化 -5 个百分点') in mtext, mtext
+  assert ('级别「2级」：本期 8 起（占 80%），上一期 3 起（占 75%），'
+          '单量增加 5 起，占比变化 +5 个百分点') in mtext, mtext
+  assert ('占比变化最大的项：专业「制冷」-20 个百分点、级别「2级」+5 个百分点') in mtext, mtext
+
+  # 年度：措辞换成 本年/去年；无去年数据 → 「无去年数据」（差值不给 0）
+  yearly_ms = {
+    'dims': {'级别': [
+      {'项目': '3级', '本期': 1, '上期': None, '本期占比': 100, '上期占比': None,
+       '占比变化': None, '增减': None},
+    ]},
+    'movers': [],
+  }
+  ytext = _assert_numbered(build_facts(
+    {'window': {'period': 'yearly'}, 'mix_shift': yearly_ms},
+    EVENT_YEARLY_SPEC, 'mix_shift'))
+  assert '级别结构占比迁移（按本年单量降序）' in ytext, ytext
+  assert '级别「3级」：本年 1 起（占 100%），无去年数据' in ytext, ytext
+  assert '占比变化最大的项' not in ytext, ytext
+  assert '上一期' not in ytext and '本期' not in ytext, ytext
+
+  # 月报无上一期 → 写「无上一期数据」
+  none_ms = {'dims': {'级别': [
+    {'项目': '3级', '本期': 1, '上期': None, '本期占比': 100, '上期占比': None,
+     '占比变化': None, '增减': None}]}, 'movers': []}
+  ntext = _assert_numbered(build_facts(
+    {'window': {'period': 'monthly'}, 'mix_shift': none_ms},
+    EVENT_MONTHLY_SPEC, 'mix_shift'))
+  assert '级别「3级」：本期 1 起（占 100%），无上一期数据' in ntext, ntext
+
+
+def test_week_trend_facts_series_and_rates():
+  """月内周次：逐周天数/单量/日均 + 各周关键率值（缺值写「—」）。"""
+  stats = {
+    'window': {'period': 'monthly'},
+    'week_metrics': {
+      'series': {
+        'labels': ['第1周', '第2周'],
+        'ranges': ['10-01~10-07', '10-08~10-14'],
+        'days': [7, 7],
+        'counts': [5, 3],
+        'avg': [0.7, 0.4],
+        'total': 8, 'total_days': 14,
+      },
+      'rates': {'验收超时率': [20.0, None], '驳回率': [0.0, 0.0]},
+    },
+  }
+  text = _assert_numbered(build_facts(stats, EVENT_MONTHLY_SPEC, 'week_trend'))
+  assert '月内按自然周分桶（从当月 1 日起每 7 天一段）' in text, text
+  assert '比较各周只看日均、不比单量' in text, text
+  assert '第1周（10-01~10-07，7 天）：5 起，日均 0.7 起' in text, text
+  assert '第2周（10-08~10-14，7 天）：3 起，日均 0.4 起' in text, text
+  assert '各周关键率值（按当周工单重新计算，各周不可相加）' in text, text
+  assert '第1周：验收超时率 20%、驳回率 0%' in text, text
+  assert '第2周：验收超时率 —、驳回率 0%' in text, text
+  # 没有率值（全 None）→ 不出率值段
+  no_rate = {'window': {'period': 'monthly'},
+             'week_metrics': {**stats['week_metrics'],
+                              'rates': {'验收超时率': [None, None]}}}
+  ntext = _assert_numbered(build_facts(no_rate, EVENT_MONTHLY_SPEC, 'week_trend'))
+  assert '各周关键率值' not in ntext, ntext
+
+
+def test_month_trend_facts_yoy_rates_and_quarters():
+  """年度规模与节奏：同比 + 12 月单量 + 峰谷/零单月 + 各月率值（重复率附口径）+ 季度汇总。"""
+  ms = {
+    'labels': ['1月', '2月', '3月', '4月'],
+    'cur': [10, 0, 20, 5],
+    'prev': [8, 4, 10, 5],
+    'cur_total': 35, 'prev_total': 27,
+    'peaks': [{'label': '3月', 'count': 20}],
+    'troughs': [{'label': '2月', 'count': 0}],
+    'zero_months': ['2月'],
+    'rates': {'验收超时率': [10.0, None, 30.0, None],
+              '重复率': [20.0, None, 50.0, None]},
+  }
+  qs = {'labels': ['Q1', 'Q2', 'Q3', 'Q4'],
+        'cur': [30, 5, 0, 0], 'prev': [22, 5, 0, 0],
+        'cur_total': 35, 'prev_total': 27}
+  stats = {'window': {'period': 'yearly'},
+           'month_series': ms, 'quarter_series': qs}
+  text = _assert_numbered(build_facts(stats, EVENT_YEARLY_SPEC, 'month_trend'))
+  assert '本年共 35 起，去年 27 起（同比增加 8 起）' in text, text
+  assert '月度单量（12 个自然月）' in text, text
+  assert '1月：本年 10 起，去年 8 起（增加 2 起）' in text, text
+  assert '2月：本年 0 起，去年 4 起（减少 4 起）' in text, text
+  assert '本年峰值月：3月（20 起）' in text, text
+  assert '本年低谷月：2月（0 起）' in text, text
+  assert '本年无单月份：2月（共 1 个月，均为 0 起）' in text, text
+  assert '“重复率”分母＝当月单量，当月属于全年重复簇的单数 ÷ 当月单数' in text, text
+  assert '1月：验收超时率 10%、重复率 20%' in text, text
+  assert '2月：验收超时率 —、重复率 —' in text, text
+  assert '季度汇总（Q1–Q4）' in text, text
+  assert 'Q1：本年 30 起，去年 22 起（增加 8 起）' in text, text
+  assert 'Q2：本年 5 起，去年 5 起（持平）' in text, text
+
+  # 无去年数据：首句写明「去年无数据」，月/季只写本年、不写差值
+  no_prev = {**ms, 'prev': [], 'prev_total': 0}
+  nstats = {'window': {'period': 'yearly'}, 'month_series': no_prev,
+            'quarter_series': {**qs, 'prev': [], 'prev_total': 0}}
+  ntext = _assert_numbered(build_facts(nstats, EVENT_YEARLY_SPEC, 'month_trend'))
+  assert '本年共 35 起（去年无数据）' in ntext, ntext
+  assert '1月：本年 10 起' in ntext and '去年 8 起' not in ntext, ntext
+  assert 'Q1：本年 30 起' in ntext, ntext
+
+
+def test_year_repeat_facts_and_weekly_unchanged():
+  """年度 repeat 章：长期反复（跨月 ≥3 且全年 ≥3 次）+ 重复集中度；周报无该键不产事实。"""
+  yr = {
+    'long_term': [
+      {'name': 'X', 'count': 12, 'months': 5, 'parks': 2,
+       'first': '2026-01-01', 'last': '2026-05-04'},
+      {'name': 'Y', 'count': 4, 'months': 3, 'parks': 1,
+       'first': '2026-02-02', 'last': '2026-04-01'},
+    ],
+    'long_term_n': 2, 'rate': 87.5, 'top10_share': 75.0, 'class_n': 2,
+  }
+  stats = {'window': {'period': 'yearly'}, 'year_repeat': yr,
+           'repeat': [{'name': 'X', 'count': 12}, {'name': 'Y', 'count': 4}]}
+  text = _assert_numbered(build_facts(stats, EVENT_YEARLY_SPEC, 'repeat'))
+  assert '长期反复（跨月 ≥3 个月且全年 ≥3 次）共 2 类' in text, text
+  assert ('X：全年 12 次，涉及 5 个月、2 个园区，首次 2026-01-01，'
+          '末次 2026-05-04') in text, text
+  assert '重复集中度：全年重复簇 2 类、涉及 16 单（占全年 87.5%）；' in text, text
+  assert 'Top10 重复类目占全年单量 75%' in text, text
+  assert '全年不同名称（聚类键）共 2 个' in text, text
+
+  # 超过 10 类：只列前 10，并写明其余 N 类未列出
+  many = [{'name': f'N{i}', 'count': 20 - i, 'months': 4, 'parks': 1,
+           'first': '2026-01-01', 'last': '2026-06-01'} for i in range(12)]
+  mstats = {'window': {'period': 'yearly'},
+            'year_repeat': {'long_term': many, 'long_term_n': 12},
+            'repeat': [{'name': r['name'], 'count': r['count']} for r in many]}
+  mtext = _assert_numbered(build_facts(mstats, EVENT_YEARLY_SPEC, 'repeat'))
+  assert '共 12 类' in mtext and '其余 2 类长期反复未列出（表仅展示前 10 类）' in mtext, mtext
+  assert 'N10' not in mtext and 'N11' not in mtext, mtext
+  assert 'Top10 重复类目' not in mtext, mtext   # top10_share 缺失 → 不出该句
+
+  # 周报 stats 没有 year_repeat → repeat 角色零事实（输出逐字不变）
+  weekly = {'window': {'period': 'weekly'},
+            'repeat': [{'name': 'X', 'count': 3}]}
+  assert build_facts(weekly, EVENT_SPEC, 'repeat') == []
 
 
 def main() -> int:

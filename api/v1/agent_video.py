@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from config.settings import settings
 from core.rbac import require_permission
+from service.agent_video import cover
 from service.agent_video import service as video_service
 from service.agent_video import store
 
@@ -84,6 +85,22 @@ async def get_agent_video_task(task_id: str, request: Request):
     'pages': [{'index': p['index'], 'status': p.get('status'),
                'duration': p.get('duration', 0)} for p in pages],
   })
+
+
+@router.get('/{task_id}/cover')
+@require_permission('ai:video')
+async def get_agent_video_cover(task_id: str, request: Request):
+  """视频封面图（第一页页图生成的封面；旧任务回退页图，都没有 404 → 前端降级占位）。"""
+  task = await _load_owned_task(task_id, request)
+  raw = cover.resolve_cover(task)
+  if not raw:
+    raise HTTPException(404, '封面不存在')
+  path = Path(raw)
+  media_type = 'image/png' if path.suffix.lower() == '.png' else 'image/jpeg'
+  return FileResponse(
+    path, media_type=media_type,
+    headers={'Cache-Control': 'private, max-age=86400'},
+  )
 
 
 @router.get('/{task_id}/video')

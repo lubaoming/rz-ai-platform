@@ -39,6 +39,33 @@ def test_volume_verdict_directions():
   assert '规模扩大' in up['口径'] and '恶化' in up['口径']
 
 
+def test_volume_verdict_by_ticket_semantics():
+  """2026-12-17 用户要求：单量好坏按工单含义区分。
+  事件/故障单＝告警或故障触发，下降为正向；变更/问题/阈值单单量只反映规模，
+  增减本身不直接判好坏（但评分「规模控制」口径不变，不能与第 2 章矛盾）。"""
+  event = _volume_verdict(4, 8, '起', 'event')
+  breakdown = _volume_verdict(4, 8, '起', 'breakdown')
+  assert '下降为正向' in event['口径'] and '下降为正向' in breakdown['口径']
+  for ticket in ('change', 'question', 'threshold'):
+    verdict = _volume_verdict(4, 8, '单', ticket)
+    assert '不直接等于好坏' in verdict['口径'], (ticket, verdict['口径'])
+    assert '规模控制' in verdict['口径'], (ticket, verdict['口径'])
+    up = _volume_verdict(10, 8, '单', ticket)
+    assert '不直接等于好坏' in up['口径'], (ticket, up['口径'])
+
+
+def test_volume_verdict_calibers_per_ticket():
+  """2026-12-17 用户口径：中性口径的「单量是什么」按 ticket 专属说明。"""
+  change = _volume_verdict(4, 8, '单', 'change')['口径']
+  question = _volume_verdict(4, 8, '单', 'question')['口径']
+  threshold = _volume_verdict(4, 8, '单', 'threshold')['口径']
+  assert '设备或参数' in change, change
+  assert '人工发现' in question, question
+  assert '告警阈值' in threshold, threshold
+  for caliber in (change, question, threshold):
+    assert '不直接等于好坏' in caliber and '规模控制' in caliber, caliber
+
+
 def test_volume_verdict_skips_without_base():
   assert _volume_verdict(4, None) is None
   assert _volume_verdict(4, 0) is None
@@ -115,6 +142,79 @@ def test_trim_stats_carries_scorecard():
   assert rows and rows[0]['维度'] == '规模控制', rows
 
 
+def test_mom_decomp_brief_neutral_on_volume_change():
+  """2026-12-17 用户原句：事件单告警触发才建单，单量变少是好事、
+  月报却写「智能化专业的负向贡献」。brief 只谈规模变化与增量/减量贡献，
+  好坏按「报告对象含义」解读（不写死事件单语义，因为 brief 五类共用）。"""
+  brief = narrate._BRIEFS['mom_decomp']
+  for word in ('拖累', '负向', '正向贡献', '恶化', '失控'):
+    assert word not in brief, (word, brief)
+  assert '增量贡献' in brief and '减量贡献' in brief, brief
+  assert '报告对象含义' in brief and '规模扩大' in brief and '规模收缩' in brief, brief
+
+
+def test_normalize_negative_contribution_terms():
+  got = narrate._normalize_terms('智能化专业的负向贡献与反向拖累，供配电正向拉动明显')
+  assert '负向贡献' not in got and '反向拖累' not in got and '正向拉动' not in got, got
+  assert '减量贡献' in got and '增量拉动' in got, got
+  # 率值类的「恶化」是合法用法，不得被替换
+  assert narrate._normalize_terms('超时率恶化') == '超时率恶化'
+
+
+def test_ticket_meanings_injected_into_all_prompts():
+  """2026-12-17 用户原句：「有没有让模型真正明白这个单的意义」——
+  五类工单的报告对象含义必须进入章节 / 综合评价+行动计划 / 执行摘要三条链路。"""
+  for ticket in ('event', 'breakdown', 'change', 'question', 'threshold'):
+    assert narrate._ticket_meaning(ticket), ticket
+  assert '告警' in narrate._TICKET_MEANINGS['event']
+  assert '改善方向' in narrate._TICKET_MEANINGS['event']
+  assert '故障' in narrate._TICKET_MEANINGS['breakdown']
+  for ticket in ('change', 'question', 'threshold'):
+    assert '不直接等于好坏' in narrate._TICKET_MEANINGS[ticket], ticket
+  # 2026-12-17 用户口径：问题单＝由经常发生的事件或人工发现的问题建立；
+  # 变更单＝对设备或参数的调整；阈值单＝调整告警阈值
+  assert '经常发生' in narrate._TICKET_MEANINGS['question']
+  assert '人工发现' in narrate._TICKET_MEANINGS['question']
+  assert '设备或参数' in narrate._TICKET_MEANINGS['change']
+  assert '告警阈值' in narrate._TICKET_MEANINGS['threshold']
+  # 跨类关系只作背景、不得编造（与 spec.unavailable 一致）
+  for ticket in ('event', 'breakdown', 'change', 'question', 'threshold'):
+    assert '不得编造' in narrate._TICKET_MEANINGS[ticket], ticket
+  # 未登记类型不注入（不阻断解读）
+  assert narrate._ticket_meaning('') == '' and narrate._ticket_meaning('bogus') == ''
+  assert '本报告对象含义' not in narrate._summary_system('')
+  # 三条出口都真拿到了含义
+  section = narrate._SECTION_SYSTEM.format(
+    brief='x', ticket_meaning=narrate._ticket_meaning('event'))
+  assert '告警触发' in section and '改善方向' in section
+  assert '告警触发' in narrate._summary_system('event')
+  assert '告警触发' in narrate._action_system('monthly', 'event')
+  assert '不直接等于好坏' in narrate._summary_system('change')
+  assert '不直接等于好坏' in narrate._action_system('weekly', 'threshold')
+  # 年度分支同样带含义
+  assert '告警触发' in narrate._action_system('yearly', 'event')
+
+
+def test_ticket_meaning_cross_links_are_bounded():
+  """跨类关系只作业务背景（事件↔问题/变更/阈值、问题↔事件/变更/阈值），
+  但工单间无关联字段 → 必须明令不得编造跨类数量或因果。"""
+  assert '事件单' in narrate._TICKET_MEANINGS['question']
+  assert '人工发现' in narrate._TICKET_MEANINGS['question']
+  assert '问题单' in narrate._TICKET_MEANINGS['event']
+  assert '问题单' in narrate._TICKET_MEANINGS['breakdown']
+  assert '事件单' in narrate._TICKET_MEANINGS['threshold']
+  for ticket in ('event', 'breakdown', 'change', 'question', 'threshold'):
+    assert '不得编造' in narrate._TICKET_MEANINGS[ticket], ticket
+
+
+def test_threshold_prompts_use_real_intent_labels():
+  """阈值意图标签是 取消阈值/关闭屏蔽/恢复启用/提高阈值/降低阈值/常规修改/未识别，
+  「加电/下电」不是意图标签（只在常规修改的关键词里）。"""
+  for text in (narrate._BRIEFS['threshold_intent'], narrate._FOCUS['threshold']):
+    assert '加电' not in text and '下电' not in text, text
+    assert ('提高' in text or '关闭屏蔽' in text), text
+
+
 def test_prompts_no_longer_force_actions_on_every_bullet():
   assert '每档 3 条' not in narrate._ACTION_SYSTEM
   assert '不必硬凑动作' in narrate._SECTION_SYSTEM
@@ -127,7 +227,8 @@ def test_briefs_do_not_preset_anomaly():
   assert '体量不同' in narrate._BRIEFS['park']
   assert '针对性建议' not in narrate._BRIEFS['park']
   assert '指出哪项异常' not in narrate._BRIEFS['quality']
-  assert '单量下降是正向' in narrate._BRIEFS['trend']
+  assert '报告对象含义' in narrate._BRIEFS['trend']
+  assert '规模扩大' in narrate._BRIEFS['trend']
 
 
 def test_briefs_do_not_ask_for_recommendations():

@@ -60,7 +60,7 @@ domain: document
 6. **写回**：任务文件改成
    `{"cmd":"apply","src":"原件.docx","seg":"segments.json","trans":"translation.json","dst":"English.docx","clean_cjk_indent":true}`
    → 再跑 `<脚本>`
-7. **交付**：按返回的 artifacts 输出一行 `<file url="..." name="..."/>`（url 逐字复制）
+7. **交付**：按返回的 artifacts 输出一行 `<file url="..." name="..."/>`（带 url 须整段原样复制、禁止手改，写错会被服务端校验修正或降级；也可只写 `<file name="..."/>` 交由服务端解析，或不写、由服务端自动补卡片）
 
 **`seg` 必须指向本次 extract 产出的那个 segments.json**——它是 apply 的校验依据，
 换文件 / 用上一次的都会让 apply 报错（这正是设计目的，不是 bug）。

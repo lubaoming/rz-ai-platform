@@ -103,7 +103,9 @@ async def _finish_payload(task_id: str, timed_out: bool, extra: dict) -> str:
       'ppt_filename': await task_source_name(task_id),
       'video_url': video_service.sign_video_url(task_id),
       'next': '本工具已等到视频完成：**立刻**在回复里输出一行 '
-              '`<file url="上面 video_url" name="<文件名>.mp4"/>`（url 原样复制），'
+              '`<file url="上面 video_url" name="<文件名>.mp4"/>`'
+              '（带 url 须整段原样复制、禁止手改；也可只写 `<file name="<文件名>.mp4"/>` '
+              '交由服务端解析，或不写、由服务端自动补卡；url 写错会被服务端校验修正或降级），'
               '再配一两句说明即可，不要说"稍后给链接"',
       **extra,
     }, ensure_ascii=False)
@@ -160,7 +162,9 @@ async def video_create(
   """用会话里已上传的 PPT 生成一段讲解视频（每页配解说词与配音，输出 MP4）。
 
   **本工具会等到视频生成完再返回**（渲染页面 → 逐页写解说词 → 逐页配音 → 合成，通常几分钟）：
-  返回的 `video_url` 就是成品链接，收到后**立刻**在回复里输出 `<file url="…"/>`。
+  返回的 `video_url` 就是成品链接，收到后**立刻**在回复里输出 `<file url="…"/>`
+  （带 url 须整段原样复制、禁止手改；也可只写 `<file name="…"/>` 交服务端解析，或不写、
+  由服务端自动补卡；url 写错会被服务端校验修正或降级）。
   等待期间用户能看到实时进度。只有超过 20 分钟仍没跑完才会返回 `finished=false`（任务继续在
   后台跑，卡片稍后自己出现）。之后用 video_status 查进度、video_pages 看逐页文案。
 

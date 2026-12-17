@@ -18,7 +18,7 @@ domain: dashboard
 3. 调用 `skill.html_dashboard.dashboard_template` 获取完整模板与字段规范
 4. `analysis_write_file(dataset_id, 'dashboard.html', <模板填充后的自包含 HTML>)` 写入
 5. `analysis_exec(dataset_id, file='dashboard.html')` 执行 → 返回 `artifacts`（每条含 url 与 name）
-6. 对每个 artifact 原样输出一行 `<file url="..." name="..."/>`（禁止改写 url/name），并写一句「已在右侧看板面板渲染，可下载」
+6. 对每个 artifact 输出一行 `<file url="..." name="..."/>`（带 url 须整段原样复制、禁止手改；也可只写 `<file name="可读名"/>` 交由服务端解析，或不写、由服务端自动补卡片；写错会被服务端校验修正或降级），并写一句「已在右侧看板面板渲染，可下载」
 
 ## 硬性规范
 

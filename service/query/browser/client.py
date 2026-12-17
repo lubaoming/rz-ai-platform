@@ -271,7 +271,11 @@ async def call(capability_id: str, params: dict, *, on_behalf_of: str | None = N
   page = data.get('page') or {}
   tables = _shrink_tables(data.get('tables'))
   text = str(data.get('text') or '')[: _TEXT_LIMIT]
-  note = '截图已生成。要展示给用户时，用一行 <file url="…" name="…"/> 输出 artifacts[0] 的 url/name。'
+  note = (
+    '截图已生成。要展示给用户时，用一行 <file url="…" name="…"/> 输出 artifacts[0] 的 '
+    'url/name（带 url 须原样复制、禁止手改；也可只写 <file name="…"/> 交服务端解析，'
+    '或不写、由服务端自动补卡）。'
+  )
   if data.get('image_truncated'):
     note += '（页面过长，截图仅覆盖可视区；需要完整内容请用表格/正文。）'
 

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Eye, File as FileIcon, X } from 'lucide-react';
+import { Download, Eye, File as FileIcon, Loader2, Play, X } from 'lucide-react';
 import client from '../api/client';
 import * as agentVideoApi from '../api/agentVideo';
 import MarkdownContent from './MarkdownContent';
+import { ImageLightbox } from './ImageLightbox';
 import { cn } from '@/lib/utils';
 import { downloadArtifact } from '@/lib/artifact-download';
 import { useChatStore, normalizeArtifactUrl } from '../stores/chatStore';
@@ -32,6 +33,7 @@ export function FileCard({ url, name, size }: FileCardProps) {
   const sessionId = useChatStore((s) => s.currentSessionId);
   const pushArtifact = useChatStore((s) => s.pushArtifact);
   const [imgUrl, setImgUrl] = useState<string | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -84,32 +86,50 @@ export function FileCard({ url, name, size }: FileCardProps) {
   }, [safeUrl]);
   const [videoSrc, setVideoSrc] = useState('');
   const [videoErr, setVideoErr] = useState(false);
+  const [videoStarting, setVideoStarting] = useState(false);
+  const [coverUrl, setCoverUrl] = useState<string | null>(null);
   const retriedRef = useRef(0);
 
-  const refreshVideoUrl = useCallback(async (): Promise<boolean> => {
-    if (!videoTaskId) return false;
+  // 换一条新签名播放链接；失败返回空串（调用方决定是否退回原链接）
+  const refreshVideoUrl = useCallback(async (): Promise<string> => {
+    if (!videoTaskId) return '';
     try {
       const fresh = await agentVideoApi.getAgentVideoTask(videoTaskId);
       if (fresh?.video_url) {
         setVideoErr(false);
-        setVideoSrc(fresh.video_url);
-        return true;
+        return fresh.video_url;
       }
     } catch { /* 换不到就退回原链接 */ }
-    return false;
+    return '';
   }, [videoTaskId]);
 
+  // 封面懒加载：挂载只拉封面（小图、可缓存），不再一挂载就换签名链接
   useEffect(() => {
-    // 只有「讲解视频」有签名直链；webm 录屏走下面的 blob 分支
     if (!videoTaskId) return;
     let cancelled = false;
-    void refreshVideoUrl().then((ok) => {
-      // 换不到（接口失败）才退回消息里的原链接；**已有链接不覆盖**，
-      // 否则并发/重复渲染时会把刚换到的新签名冲掉，又变回过期那条
-      if (!cancelled && !ok) setVideoSrc((prev) => prev || safeUrl);
-    });
-    return () => { cancelled = true; };
-  }, [videoTaskId, safeUrl, refreshVideoUrl]);
+    let objectUrl: string | null = null;
+    client.get(`/chat/agent-video/${videoTaskId}/cover`, { responseType: 'blob' })
+      .then((resp) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(resp.data);
+        setCoverUrl(objectUrl);
+      })
+      .catch(() => { /* 无封面静默，降级为深色播放占位 */ });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [videoTaskId]);
+
+  /** 点击封面/占位后播放：此时才换签名链接，失败退回消息里的原链接 */
+  async function startPlay() {
+    if (videoStarting || videoSrc) return;
+    setVideoStarting(true);
+    setVideoErr(false);
+    const fresh = await refreshVideoUrl();
+    setVideoSrc(fresh || safeUrl);
+    setVideoStarting(false);
+  }
 
   // 浏览录屏的 webm：safeUrl 直接给 <video> 带不上 Bearer → 401，必须走鉴权端点 blob
   useEffect(() => {
@@ -133,16 +153,28 @@ export function FileCard({ url, name, size }: FileCardProps) {
   /** 播放失败：讲解视频多半是签名过期 → 换一条新的重试（最多 2 次）；
       webm 录屏是 blob，没有签名可换，直接落到错误态 */
   async function handleVideoError() {
-    setVideoErr(true);
-    if (!videoTaskId || retriedRef.current >= 2) return;
+    if (!videoTaskId || retriedRef.current >= 2) {
+      setVideoErr(true);
+      return;
+    }
     retriedRef.current += 1;
-    await refreshVideoUrl();
+    const fresh = await refreshVideoUrl();
+    if (fresh) {
+      setVideoErr(false);
+      setVideoSrc(fresh);
+    } else {
+      setVideoErr(true);
+    }
   }
 
   /** 手动重试：清掉计数再来一轮（给"链接过期 / 网络抖动"一个出口） */
   async function retryVideo() {
     retriedRef.current = 0;
-    if (!(await refreshVideoUrl())) setVideoErr(true);
+    setVideoErr(false);
+    setVideoStarting(true);
+    const fresh = await refreshVideoUrl();
+    setVideoSrc(fresh || safeUrl);
+    setVideoStarting(false);
   }
 
   // 图片仍走 blob（体积小、且要避免 token 出现在 img src 里）
@@ -165,15 +197,19 @@ export function FileCard({ url, name, size }: FileCardProps) {
 
   async function handleDownload() {
     // 视频：mp4 用签名直链原生流式下载（blob 会先把 150MB 拉进内存）；
-    // webm 录屏已是 ≤30MB 的 blob URL，直接下载即可
-    if (isVideo && videoSrc) {
-      const a = document.createElement('a');
-      a.href = videoSrc;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      return;
+    // 还没播放过时先换一条新签名（拿不到就退回原链接）；webm 录屏用已加载的 blob URL
+    if (isVideo) {
+      let href = videoSrc;
+      if (!href && videoTaskId) href = (await refreshVideoUrl()) || safeUrl;
+      if (href) {
+        const a = document.createElement('a');
+        a.href = href;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        return;
+      }
     }
     // 交互表格（/records）的数据源是 JSON；导出时追加 format=xlsx 让服务端出 Excel
     if (isRecords) {
@@ -231,26 +267,13 @@ export function FileCard({ url, name, size }: FileCardProps) {
           <img
             src={imgUrl}
             alt={name}
-            className="max-h-52 rounded border border-border object-contain"
+            onClick={() => setLightboxOpen(true)}
+            className="max-h-52 cursor-zoom-in rounded border border-border object-contain"
           />
-        ) : isVideo && videoSrc ? (
-          /* 讲解视频：带签名的直链内联播放（浏览器自动 Range 边下边播，不预载整个文件）；
-             播放失败多为签名过期 → onError 里换一条新签名重试一次 */
-          <video
-            src={videoSrc}
-            controls
-            preload="metadata"
-            onError={handleVideoError}
-            className="max-h-72 w-full rounded border border-border bg-black"
-          />
-        ) : isVideo ? (
+        ) : isVideo && videoErr ? (
           <div className="flex h-24 flex-col items-center justify-center gap-2 rounded border border-border bg-black/40 text-xs text-muted-foreground">
-            <span>
-              {videoErr
-                ? (videoTaskId ? '视频加载失败（播放链接可能已过期）' : '视频加载失败')
-                : '正在获取播放链接…'}
-            </span>
-            {videoErr && videoTaskId && (
+            <span>{videoTaskId ? '视频加载失败（播放链接可能已过期）' : '视频加载失败'}</span>
+            {videoTaskId && (
               <button
                 onClick={retryVideo}
                 className="rounded bg-muted px-2 py-1 text-[11px] text-foreground hover:bg-muted/70"
@@ -258,6 +281,49 @@ export function FileCard({ url, name, size }: FileCardProps) {
                 重新加载
               </button>
             )}
+          </div>
+        ) : isVideo && videoSrc ? (
+          /* 讲解视频：带签名的直链内联播放（浏览器自动 Range 边下边播，不预载整个文件）；
+             播放失败多为签名过期 → onError 里换一条新签名重试一次 */
+          <video
+            src={videoSrc}
+            controls
+            autoPlay
+            poster={coverUrl || undefined}
+            onError={handleVideoError}
+            className="max-h-72 w-full rounded border border-border bg-black"
+          />
+        ) : isVideo && videoTaskId ? (
+          /* 静止态：封面图 + 播放按钮，点击才开始换签名加载播放 */
+          <button
+            type="button"
+            onClick={startPlay}
+            title="点击播放"
+            className="relative flex max-h-72 w-full items-center justify-center overflow-hidden rounded border border-border bg-black"
+          >
+            {coverUrl ? (
+              <img src={coverUrl} alt={name} className="max-h-72 w-full object-contain" />
+            ) : (
+              <span className="flex h-40 w-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Play className="size-6 text-white/70" />
+                <span className="max-w-[80%] truncate">{name}</span>
+              </span>
+            )}
+            {(coverUrl || videoStarting) && (
+              <span className="absolute inset-0 flex items-center justify-center bg-black/25">
+                {videoStarting ? (
+                  <Loader2 className="size-9 animate-spin text-white/90" />
+                ) : (
+                  <span className="flex size-12 items-center justify-center rounded-full bg-black/55 text-white">
+                    <Play className="size-6" />
+                  </span>
+                )}
+              </span>
+            )}
+          </button>
+        ) : isVideo ? (
+          <div className="flex h-40 w-full items-center justify-center rounded border border-border bg-black/40">
+            <Loader2 className="size-6 animate-spin text-muted-foreground" />
           </div>
         ) : (
           <div className="flex items-center gap-2">
@@ -330,6 +396,9 @@ export function FileCard({ url, name, size }: FileCardProps) {
         </div>
       </div>
     </div>
+    {lightboxOpen && imgUrl && (
+      <ImageLightbox src={imgUrl} alt={name} onClose={() => setLightboxOpen(false)} />
+    )}
     {(previewUrl || previewText !== null) && (
       <div className="fixed inset-0 z-[60] flex flex-col bg-background">
         <div className="flex items-center gap-2 border-b border-border px-4 py-2.5">

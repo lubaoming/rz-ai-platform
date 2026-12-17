@@ -43,6 +43,27 @@ def impact_level(stats: dict | None, details: dict | None) -> dict | None:
   return bl if bl.get('levels') and bl.get('matrix') else None
 
 
+def _is_yearly(stats: dict | None, spec) -> bool:
+  """按 spec.period（缺省读 stats.window.period）判年度；两处都缺按周报。"""
+  period = getattr(spec, 'period', '') or (
+      ((stats or {}).get('window') or {}).get('period') or '')
+  return period == 'yearly'
+
+
+def _is_non_weekly(stats: dict | None, spec) -> bool:
+  return _is_yearly(stats, spec) or getattr(spec, 'period', '') == 'monthly'
+
+
+def _change_word(delta, unit: str) -> str:
+  """增减量文案（增加 N 起 / 减少 N 起 / 持平）—— 与 `_trend_facts` 同口径。"""
+  d = int(delta or 0)
+  if d > 0:
+    return f'增加 {d} {unit}'
+  if d < 0:
+    return f'减少 {abs(d)} {unit}'
+  return '持平'
+
+
 def _has_chart(spec, key: str, role: str | None = None) -> bool:
   """本章规格是否声明了某张图 —— 事实只服务**报告真会画出来的图**（见 build_facts 说明）。
 
@@ -77,6 +98,7 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
   `details` 只有「影响时长（详情口径）」用得上（`details['impact']`）；不传即无影响时长事实。
   """
   lines: list[str] = []
+  yearly = _is_yearly(stats, spec)
   if role == 'trend':
     lines += _trend_facts(stats.get('trend'), spec)
     # 月报专属（周报不写这两个键 → 这里拿到 None/缺省，两个函数各自早退）
@@ -90,6 +112,23 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
     # 单园区报告的部门维度（全国级不写该键 → 事实为空，输出逐字不变）
     if _has_chart(spec, 'dept', role):
       lines += _dept_facts(stats.get('dept'))
+  # ---- 月报 / 年度专属章（周报没有这些角色）----
+  elif role == 'mom_decomp':
+    lines += _mom_decomp_facts(stats.get('mom_decomp'), spec)
+  elif role == 'mix_shift':
+    lines += _mix_shift_facts(stats.get('mix_shift'), spec, yearly)
+  elif role == 'week_trend':
+    lines += _week_trend_facts(stats.get('week_metrics'), spec)
+  elif role == 'month_trend':
+    lines += _month_trend_facts(
+      stats.get('month_series'), stats.get('quarter_series'), spec)
+  elif role == 'repeat':
+    if stats.get('year_repeat'):
+      lines += _year_repeat_facts(stats, spec)
+  elif role == 'equipment':
+    # 周报基线不出事实（保持周报逐字不变）；月报/年度补设备类型帕累托事实
+    if _is_non_weekly(stats, spec):
+      lines += _pareto_facts(stats.get('equipment'))
   elif role == 'equipment_specialty':
     lines += _matrix_facts(stats.get('park_specialty'), 'parks', 'specialties', '园区×专业')
     lines += _pareto_facts(stats.get('equipment'))
@@ -491,4 +530,204 @@ def _hist_facts(accept: dict | None, spec) -> list[str]:
     return []
   out = [f'{spec.duration_label}区间分布（共 {len(labels)} 档）']
   out += [f'{lab} {counts[i] if i < len(counts) else 0} 单' for i, lab in enumerate(labels)]
+  return out
+
+
+def _mom_decomp_facts(md: dict | None, spec) -> list[str]:
+  """月报「环比变化归因」→ 总量变化 + 各维度逐项增减与贡献占比（全部平台算好）。"""
+  if not md:
+    return []
+  unit = getattr(spec, 'count_unit', '起')
+  cur = int(md.get('cur_total') or 0)
+  prev = int(md.get('prev_total') or 0)
+  delta = int(md.get('delta') or (cur - prev))
+  out = [f'本月共 {cur} {unit}，上月 {prev} {unit}（{_change_word(delta, unit)}）；'
+         '贡献占比＝该项增减 ÷ 总变化量绝对值（正号为增量贡献、负号为减量贡献）']
+  dims = md.get('dims') or {}
+  primary = md.get('primary')
+  order = ([primary] if primary else []) + [k for k in dims if k != primary]
+  for dim in order:
+    rows = dims.get(dim) or []
+    if not rows:
+      continue
+    out.append(f'{dim}对总量变化的归因（按增减绝对值降序）')
+    for r in rows:
+      share = r.get('贡献占比')
+      tail = (f'，贡献占比 {_pct_text(share, signed=True)}'
+              if share is not None else '，总变化量为 0 不计算贡献占比')
+      out.append(f'{dim}「{r["项目"]}」：本期 {r["本期"]} {unit}，上一期 {r["上一期"]} '
+                 f'{unit}（{_change_word(r["增减"], unit)}{tail}）')
+  return out
+
+
+def _mix_shift_facts(ms: dict | None, spec, yearly: bool) -> list[str]:
+  """结构占比迁移（vs 上月 / 去年）→ 各维度逐项目：本期/上期占比、占比变化、单量增减。"""
+  if not ms:
+    return []
+  dims = ms.get('dims') or {}
+  if not dims:
+    return []
+  unit = getattr(spec, 'count_unit', '起')
+  cur_w, prev_w = ('本年', '去年') if yearly else ('本期', '上一期')
+  out: list[str] = []
+  for dim, rows in dims.items():
+    if not rows:
+      continue
+    out.append(f'{dim}结构占比迁移（按{cur_w}单量降序）')
+    for r in rows:
+      name = r.get('项目')
+      cur_c = int(r.get('本期') or 0)
+      cur_pct = _pct_text(r.get('本期占比'))
+      if r.get('上期') is None or r.get('占比变化') is None:
+        out.append(f'{dim}「{name}」：{cur_w} {cur_c} {unit}（占 {cur_pct}），无{prev_w}数据')
+        continue
+      prev_c = int(r.get('上期') or 0)
+      prev_pct = _pct_text(r.get('上期占比'))
+      pp = _pct_text(r.get('占比变化'), signed=True).rstrip('%')
+      out.append(
+        f'{dim}「{name}」：{cur_w} {cur_c} {unit}（占 {cur_pct}），'
+        f'{prev_w} {prev_c} {unit}（占 {prev_pct}），'
+        f'单量{_change_word(r.get("增减"), unit)}，占比变化 {pp} 个百分点')
+  movers = (ms.get('movers') or [])[:5]
+  if movers:
+    parts = [f'{m["维度"]}「{m["项目"]}」'
+             f'{_pct_text(m.get("占比变化"), signed=True).rstrip("%")} 个百分点'
+             for m in movers]
+    out.append('占比变化最大的项：' + '、'.join(parts))
+  return out
+
+
+def _week_trend_facts(wm: dict | None, spec) -> list[str]:
+  """月报「月内周次」→ 逐周单量/天数/日均 + 各周关键率值（周与率名都写全）。"""
+  if not wm:
+    return []
+  unit = getattr(spec, 'count_unit', '起')
+  s = wm.get('series') or {}
+  labels = [str(x) for x in (s.get('labels') or [])]
+  out: list[str] = []
+  if labels:
+    out.append('月内按自然周分桶（从当月 1 日起每 7 天一段）；末周天数可能不足 7 天，'
+               '比较各周只看日均、不比单量')
+    ranges = s.get('ranges') or []
+    days = s.get('days') or []
+    counts = s.get('counts') or []
+    avgs = s.get('avg') or []
+    for i, lab in enumerate(labels):
+      rg = ranges[i] if i < len(ranges) else ''
+      d = int(days[i]) if i < len(days) else 0
+      c = int(counts[i]) if i < len(counts) else 0
+      a = avgs[i] if i < len(avgs) else 0
+      out.append(f'{lab}（{rg}，{d} 天）：{c} {unit}，日均 {_num_text(a)} {unit}')
+  rates = wm.get('rates') or {}
+  names = [k for k in rates if any(v is not None for v in (rates.get(k) or []))]
+  if names:
+    out.append('各周关键率值（按当周工单重新计算，各周不可相加）')
+    for i, lab in enumerate(labels):
+      parts = []
+      for name in names:
+        vals = rates.get(name) or []
+        v = vals[i] if i < len(vals) else None
+        parts.append(f'{name} {_pct_text(v)}' if v is not None else f'{name} —')
+      out.append(f'{lab}：' + '、'.join(parts))
+  return out
+
+
+def _month_trend_facts(ms: dict | None, qs: dict | None, spec) -> list[str]:
+  """年度「规模与节奏」→ 全年同比 + 12 月单量/各月关键率值 + 峰谷/零单月 + 季度汇总。"""
+  if not ms or not ms.get('labels'):
+    return []
+  unit = getattr(spec, 'count_unit', '起')
+  labels = [str(x) for x in (ms.get('labels') or [])]
+  cur = [int(v or 0) for v in (ms.get('cur') or [])]
+  prev = [int(v or 0) for v in (ms.get('prev') or [])]
+  n = len(labels)
+  cur_total = int(ms.get('cur_total') or sum(cur))
+  prev_total = int(ms.get('prev_total') or sum(prev))
+  has_prev = prev_total > 0
+  out: list[str] = []
+  if has_prev:
+    out.append(f'本年共 {cur_total} {unit}，去年 {prev_total} {unit}'
+               f'（同比{_change_word(cur_total - prev_total, unit)}）')
+  else:
+    out.append(f'本年共 {cur_total} {unit}（去年无数据）')
+  out.append('月度单量（12 个自然月）')
+  for i, lab in enumerate(labels):
+    c = cur[i] if i < len(cur) else 0
+    if has_prev:
+      p = prev[i] if i < len(prev) else 0
+      out.append(f'{lab}：本年 {c} {unit}，去年 {p} {unit}'
+                 f'（{_change_word(c - p, unit)}）')
+    else:
+      out.append(f'{lab}：本年 {c} {unit}')
+  peaks = ms.get('peaks') or []
+  if peaks:
+    out.append('本年峰值月：' + '、'.join(
+      f'{p["label"]}（{p["count"]} {unit}）' for p in peaks))
+  troughs = ms.get('troughs') or []
+  if troughs:
+    out.append('本年低谷月：' + '、'.join(
+      f'{p["label"]}（{p["count"]} {unit}）' for p in troughs))
+  zeros = [str(z) for z in (ms.get('zero_months') or [])]
+  if zeros:
+    out.append(f'本年无单月份：{"、".join(zeros)}（共 {len(zeros)} 个月，均为 0 {unit}）')
+  rates = ms.get('rates') or {}
+  names = [k for k in rates if any(v is not None for v in (rates.get(k) or []))]
+  if names:
+    note = '各月关键率值（%，按当月工单重新计算，各月不可相加'
+    if '重复率' in names:
+      note += '；“重复率”分母＝当月单量，当月属于全年重复簇的单数 ÷ 当月单数'
+    out.append(note + '）')
+    for i, lab in enumerate(labels):
+      parts = []
+      for name in names:
+        vals = rates.get(name) or []
+        v = vals[i] if i < len(vals) else None
+        parts.append(f'{name} {_pct_text(v)}' if v is not None else f'{name} —')
+      out.append(f'{lab}：' + '、'.join(parts))
+  qs = qs or {}
+  q_labels = [str(x) for x in (qs.get('labels') or [])]
+  if q_labels:
+    qc = [int(v or 0) for v in (qs.get('cur') or [])]
+    qp = [int(v or 0) for v in (qs.get('prev') or [])]
+    q_has_prev = int(qs.get('prev_total') or 0) > 0
+    out.append('季度汇总（Q1–Q4）')
+    for i, lab in enumerate(q_labels):
+      c = qc[i] if i < len(qc) else 0
+      if q_has_prev:
+        p = qp[i] if i < len(qp) else 0
+        out.append(f'{lab}：本年 {c} {unit}，去年 {p} {unit}'
+                   f'（{_change_word(c - p, unit)}）')
+      else:
+        out.append(f'{lab}：本年 {c} {unit}')
+  return out
+
+
+def _year_repeat_facts(stats: dict, spec) -> list[str]:
+  """年度「长期反复」→ 长期反复类目（跨月 ≥3 且全年 ≥3 次）+ 重复集中度事实。"""
+  yr = stats.get('year_repeat') or {}
+  if not yr:
+    return []
+  out: list[str] = []
+  lt = yr.get('long_term') or []
+  total_n = int(yr.get('long_term_n') or len(lt))
+  out.append(f'长期反复（跨月 ≥3 个月且全年 ≥3 次）共 {total_n} 类')
+  for r in lt[:10]:
+    out.append(f'{r["name"]}：全年 {r["count"]} 次，涉及 {r["months"]} 个月、'
+               f'{r["parks"]} 个园区，首次 {r["first"]}，末次 {r["last"]}')
+  if total_n > 10:
+    out.append(f'其余 {total_n - 10} 类长期反复未列出（表仅展示前 10 类）')
+  repeat_rows = stats.get('repeat') or []
+  rep_n = sum(int(r.get('count', 0) or 0) for r in repeat_rows)
+  facts = []
+  if repeat_rows:
+    head = f'全年重复簇 {len(repeat_rows)} 类、涉及 {rep_n} 单'
+    if yr.get('rate') is not None:
+      head += f'（占全年 {_pct_text(yr["rate"])}）'
+    facts.append(head)
+  if yr.get('top10_share') is not None:
+    facts.append(f'Top10 重复类目占全年单量 {_pct_text(yr["top10_share"])}')
+  if yr.get('class_n'):
+    facts.append(f'全年不同名称（聚类键）共 {yr["class_n"]} 个')
+  if facts:
+    out.append('重复集中度：' + '；'.join(facts))
   return out

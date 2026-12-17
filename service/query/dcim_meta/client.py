@@ -1338,6 +1338,9 @@ def _query_alarms(params: dict) -> dict:
 
   `unresponded_min=N` = **发生超过 N 分钟、仍未解除、且没有任何处置工单**的告警
   （= 还没人响应）。与 `query_alarm_orders.response_timeout_min`（已响应但慢）是两回事。
+
+  `shield_alarm` = 屏蔽告警筛选（`true`/`屏蔽` → 屏蔽 / `false`/`未屏蔽` / `all` 不过滤）。
+  返回的 `shield_alarm` 已解码成中文（`屏蔽告警`/`未屏蔽`）；NULL = 老数据未上报，**不是未屏蔽**。
   """
   cluster = _scope(params)
   limit, offset = _page(params, default_size=200)
@@ -1347,6 +1350,7 @@ def _query_alarms(params: dict) -> dict:
   keyword = str(params['keyword']) if params.get('keyword') else None
   level = str(params['level']) if params.get('level') else None
   status = str(params['status']) if params.get('status') else 'active'
+  shield_alarm = str(params['shield_alarm']) if params.get('shield_alarm') else None
   # 列是**epoch 秒**（DDL 注释曾误写"毫秒"），入参统一归一到秒
   start_s = _epoch_seconds(params.get('start_ms'))
   end_s = _epoch_seconds_end(params.get('end_ms'))
@@ -1361,12 +1365,13 @@ def _query_alarms(params: dict) -> dict:
     total = b.pg.count_alarms(
       cluster, space_guid=space_guid, device_guid=device_guid, keyword=keyword,
       level=level, status=status, start_ms=start_s, end_ms=end_s,
-      unresponded_min=unresponded_min,
+      unresponded_min=unresponded_min, shield_alarm=shield_alarm,
     )
     records = b.pg.find_alarms(
       cluster, space_guid=space_guid, device_guid=device_guid, keyword=keyword,
       level=level, status=status, start_ms=start_s, end_ms=end_s,
-      unresponded_min=unresponded_min, limit=limit, offset=offset,
+      unresponded_min=unresponded_min, shield_alarm=shield_alarm,
+      limit=limit, offset=offset,
     )
   for r in records:
     _attach_work_order(r)                   # 用原始秒算响应时长，须在渲染之前

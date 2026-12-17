@@ -29,6 +29,7 @@ const TICKET_OPTS: Opt[] = [
 const PARK_PREFIX = 'park:';
 const PERIOD_OPTS: Opt[] = [
   { value: '', label: '全部周期' }, { value: 'weekly', label: '每周' }, { value: 'monthly', label: '每月' },
+  { value: 'yearly', label: '每年' },
 ];
 const DAYS_OPTS: Opt[] = [
   { value: 0, label: '全部时间' }, { value: 30, label: '近 1 个月' },
@@ -37,7 +38,9 @@ const DAYS_OPTS: Opt[] = [
 
 const PAGE_SIZE = 20;
 
-/** 执行清单按工单类型分组（组内是「全国 / 各园区 × 周/月」）。 */
+const PERIOD_RANK: Record<string, number> = { weekly: 0, monthly: 1, yearly: 2 };
+
+/** 执行清单按工单类型分组（组内是「全国 / 各园区 × 周/月/年」）。 */
 function groupPresets(presets: ReportPreset[]): [string, ReportPreset[]][] {
   const groups = new Map<string, ReportPreset[]>();
   for (const p of presets) {
@@ -48,7 +51,7 @@ function groupPresets(presets: ReportPreset[]): [string, ReportPreset[]][] {
     items.sort((a, b) =>
       (a.space === b.space ? 0 : a.space === 'nationwide' ? -1 : 1)
       || a.space_label.localeCompare(b.space_label, 'zh')
-      || (a.period === b.period ? 0 : a.period === 'weekly' ? -1 : 1));
+      || (a.period === b.period ? 0 : PERIOD_RANK[a.period] - PERIOD_RANK[b.period]));
   }
   return [...groups.entries()];
 }
@@ -70,13 +73,15 @@ function fmtTime(iso: string | null | undefined): string {
  *  `period_label` 在老数据的兜底路径上可能是「每周/每月」（频率不是期号），要跳过；
  *  再退回解析 `period_key`，最后才退回频率。 */
 function periodIssue(r: PresetRun): string {
-  const FREQ = ['每周', '每月'];
+  const FREQ = ['每周', '每月', '每年'];
   if (r.period_label && !FREQ.includes(r.period_label)) return r.period_label;
   const key = r.period_key || '';
   const week = key.match(/^(\d{4})-W(\d{1,2})$/);
   if (week) return `${week[1]} 第 ${Number(week[2])} 周`;
   const month = key.match(/^(\d{4})-(\d{1,2})$/);
   if (month) return `${month[1]} 年 ${Number(month[2])} 月`;
+  const year = key.match(/^(\d{4})$/);
+  if (year) return `${year[1]} 年度`;
   return r.period_type_label || '';
 }
 

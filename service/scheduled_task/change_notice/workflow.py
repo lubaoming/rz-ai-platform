@@ -353,9 +353,9 @@ def _is_empty_event(event: dict) -> bool:
   ))
 
 
-def _parse_rows(start_s: int, end_s: int,
-                parks: list[str] | None = None) -> list[dict]:
-  """读库 → 确定性解析（同步；不调模型、不配对）。口径按**每条消息的归属日**分流。
+def parse_message_rows(rows: list[dict],
+                       chat_to_park: dict[str, str]) -> list[dict]:
+  """逐行确定性解析（同步；不调模型、不配对）。口径按**每条消息的归属日**分流。
 
   - **2026-12-08 及以后**（`create_time >= CARD_ONLY_FROM_S`）：**只统计交互卡片**
     （`msg_type='interactive'`）——手发的纯文本报文（`lf`/`bracket`/`plain`/`repair`/`part`
@@ -366,14 +366,8 @@ def _parse_rows(start_s: int, end_s: int,
     空事件过滤，只要 `parse_message` 能解析出事件就保留。口径切换**不回头改写历史**（否则历史
     那些纯文本报文会被滤掉整段变 0）。
   """
-  mapping = config.park_chat_map(parks)
-  if not mapping:
-    raise RuntimeError('未配置 CHANGE_NOTICE_FEISHU_PARK_CHATS')
-  _ensure_schema()
-  chat_to_park = {chat_id: park for park, chat_id in mapping.items()}
-  messages = change_source.load_messages(start_s, end_s, chat_ids=list(chat_to_park))
   parsed: list[dict] = []
-  for row in messages:
+  for row in rows:
     park = chat_to_park.get(row.get('chat_id') or '', '')
     text = row.get('text') or ''
     if not text:
@@ -405,6 +399,18 @@ def _parse_rows(start_s: int, end_s: int,
     event['message_id'] = (row.get('message_id') or '').strip()
     parsed.append(event)
   return parsed
+
+
+def _parse_rows(start_s: int, end_s: int,
+                parks: list[str] | None = None) -> list[dict]:
+  """读库（时间窗）→ `parse_message_rows` 逐行解析。"""
+  mapping = config.park_chat_map(parks)
+  if not mapping:
+    raise RuntimeError('未配置 CHANGE_NOTICE_FEISHU_PARK_CHATS')
+  _ensure_schema()
+  chat_to_park = {chat_id: park for park, chat_id in mapping.items()}
+  messages = change_source.load_messages(start_s, end_s, chat_ids=list(chat_to_park))
+  return parse_message_rows(messages, chat_to_park)
 
 
 async def _compute(start_s: int, end_s: int,

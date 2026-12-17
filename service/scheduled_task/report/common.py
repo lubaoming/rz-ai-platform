@@ -639,13 +639,34 @@ def _scale_score(total, prev_total) -> float:
   return 100.0 - max(0.0, growth)
 
 
-def _volume_verdict(total, prev_total, unit: str = '起') -> dict | None:
+# 单量增减的极性按「报告对象含义」区分（与 narrate._TICKET_MEANINGS 同源）：
+# 事件 / 故障单由告警或故障触发，单量减少是改善方向；变更 / 问题 / 阈值单单量只反映
+# 活动或需求规模，增减本身不直接判好坏（口径按 ticket 给专属说明）。评分「规模控制」
+# 口径不变（增长扣分、持平或下降满分）。
+_GOOD_WHEN_DOWN = {'event', 'breakdown'}
+# 中性口径的「单量是什么」按 ticket 专属描述（2026-12-17 用户口径）：
+# 变更＝对设备或参数的调整次数；问题＝由经常发生的事件或人工发现的问题建立的新登记问题数；
+# 阈值＝调整告警阈值的申请数。
+_NEUTRAL_VOLUME_CALIBER = {
+  'change': '单量＝对设备或参数的调整次数，反映调整活动规模',
+  'question': '单量＝由经常发生的事件或人工发现的问题建立、本期新登记的问题数',
+  'threshold': '单量＝调整告警阈值的申请数',
+}
+_NEUTRAL_CALIBER_DEFAULT = '单量反映活动或需求规模'
+
+
+def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '') -> dict | None:
   """单量方向判据（确定性）：下降 / 上升 / 持平 + 口径说明。
 
   为什么要有：解读层只拿到「环比 −4」这类**无极性**差值时，会按运维报告的先验把它当
   异常去解释（2026-10-27 实测：26/51 份报告把单量下降写成「疑似漏报/采集失效」，而同页
   「规模控制」评分是 100）。这里把平台**已有**的口径直接告诉模型——与 `_scale_score`
   同源（增长扣分、持平或下降满分），**不新增判断标准**。
+
+  `ticket` 为空或事件 / 故障单时按「下降为正向」口径（单量＝告警或故障触发的事件数，
+  减少是改善方向）；变更 / 问题 / 阈值单给出中性口径（按 `_NEUTRAL_VOLUME_CALIBER`
+  写明该类单的量是什么，增减本身不直接判好坏），但仍注明评分维度「规模控制」口径不变，
+  避免与第 2 章矛盾。
 
   无上期基数（或基数 ≤ 0）返回 `None`：没有对比就不评判，避免"无对比也说改善"。
   """
@@ -664,11 +685,19 @@ def _volume_verdict(total, prev_total, unit: str = '起') -> dict | None:
     direction, word = '持平', '持平'
   detail = (f'本期 {cur} {unit}，与上一期 {prev} {unit} 持平' if delta == 0
             else f'本期 {cur} {unit}，较上一期 {prev} {unit}{word} {abs(delta)} {unit}')
+  neutral = (ticket and ticket not in _GOOD_WHEN_DOWN and ticket != '')
+  if neutral:
+    caliber = (f'{_NEUTRAL_VOLUME_CALIBER.get(ticket, _NEUTRAL_CALIBER_DEFAULT)}，'
+               '增减本身不直接等于好坏（如实写「规模扩大 / 收缩」）；'
+               '第 2 章综合评分「规模控制」口径不变：增长扣分、持平或下降满分；'
+               '不写成「恶化」')
+  else:
+    caliber = ('单量下降为正向（与第 2 章综合评分「规模控制」同口径：增长扣分、持平或下降满分）；'
+               '增长如实写「规模扩大」，不写成「恶化」')
   return {
     '方向': direction,
     '说明': detail,
-    '口径': ('单量下降为正向（与第 2 章综合评分「规模控制」同口径：增长扣分、持平或下降满分）；'
-             '增长如实写「规模扩大」，不写成「恶化」'),
+    '口径': caliber,
   }
 
 
@@ -890,3 +919,526 @@ def _matrix_counts(row_vals, col_vals, row_labels: list,
     if i is not None and j is not None:
       matrix[i][j] += 1
   return matrix
+
+
+# ---------------------------------------------------------------------------
+# 月报 / 年度报告专属统计助手（纯函数，沙箱可执行）
+# ---------------------------------------------------------------------------
+
+_MONTH_LABELS = [f'{m}月' for m in range(1, 13)]
+_QUARTER_LABELS = ['Q1', 'Q2', 'Q3', 'Q4']
+
+
+def _dt_series(ms_series):
+  """毫秒时间戳 → 上海本地时间（无时区）；不可解析为 NaT。"""
+  return pd.to_datetime(
+      pd.to_numeric(ms_series, errors='coerce'), unit='ms', utc=True,
+      errors='coerce').dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
+
+
+def _window_bounds(window, which='cur'):
+  """window[which] 的 ['YYYY-MM-DD', …] → (start, end) Timestamp；非法返回 (None, None)。"""
+  win = (window or {}).get(which) or []
+  if not isinstance(win, (list, tuple)) or len(win) < 2:
+    return None, None
+  try:
+    start = pd.Timestamp(str(win[0])[:10])
+    end = pd.Timestamp(str(win[1])[:10])
+  except (ValueError, TypeError):
+    return None, None
+  if pd.isna(start) or pd.isna(end) or end < start:
+    return None, None
+  return start, end
+
+
+def _empty_masks(df, n):
+  idx = df.index if df is not None and hasattr(df, 'index') else pd.Index([])
+  return [pd.Series(False, index=idx, dtype=bool) for _ in range(n)]
+
+
+def _day_mask(dt, start, end):
+  """日期级布尔掩码：[start, end] 闭区间（dt 为无时区时间序列）。"""
+  if dt is None or start is None or end is None or len(dt) == 0:
+    idx = dt.index if dt is not None and hasattr(dt, 'index') else pd.Index([])
+    return pd.Series(False, index=idx, dtype=bool)
+  day = dt.dt.normalize()
+  return (day >= start) & (day <= end)
+
+
+def _month_masks(df, dt_col, window=None, which='cur'):
+  """12 个自然月掩码（1 月..12 月）；window 给定时先裁到该侧窗口内。"""
+  if df is None or len(df) == 0 or dt_col not in getattr(df, 'columns', ()):
+    return _empty_masks(df, 12)
+  dt = _dt_series(df[dt_col])
+  if window is None:
+    inw = pd.Series(True, index=df.index, dtype=bool)
+  else:
+    start, end = _window_bounds(window, which)
+    if start is None:
+      return _empty_masks(df, 12)
+    inw = _day_mask(dt, start, end)
+  month = dt.dt.month
+  return [inw & (month == m) for m in range(1, 13)]
+
+
+def _week_masks(df, dt_col, window):
+  """月内自然周桶掩码（1-7 / 8-14 / …，从窗口首日起每 7 天切，不用 ISO 周）。"""
+  if df is None or len(df) == 0 or dt_col not in getattr(df, 'columns', ()):
+    return []
+  start, end = _window_bounds(window, 'cur')
+  if start is None:
+    return []
+  dt = _dt_series(df[dt_col])
+  inw = _day_mask(dt, start, end)
+  day_idx = (dt.dt.normalize() - start).dt.days.fillna(-1)
+  n_weeks = int((end - start).days // 7) + 1
+  return [inw & (day_idx // 7 == i) for i in range(n_weeks)]
+
+
+def _month_series(df_cur, df_prev, dt_col, window=None):
+  """12 月对齐单量序列（本年 / 去年）+ 峰谷月 + 零单月。"""
+  cur_masks = _month_masks(df_cur, dt_col, window, 'cur')
+  prev_masks = _month_masks(df_prev, dt_col, window, 'prev')
+  cur = [int(m.sum()) for m in cur_masks]
+  prev = [int(m.sum()) for m in prev_masks]
+  nonzero = [(lbl, n) for lbl, n in zip(_MONTH_LABELS, cur) if n > 0]
+  peaks, troughs = [], []
+  if len(nonzero) >= 2:
+    hi = max(n for _, n in nonzero)
+    lo = min(n for _, n in nonzero)
+    if hi > lo:
+      peaks = [{'label': lbl, 'count': n} for lbl, n in nonzero if n == hi]
+      troughs = [{'label': lbl, 'count': n} for lbl, n in nonzero if n == lo]
+  zero_months = [lbl for lbl, n in zip(_MONTH_LABELS, cur) if n == 0]
+  return {'labels': list(_MONTH_LABELS), 'cur': cur, 'prev': prev,
+          'cur_total': sum(cur), 'prev_total': sum(prev),
+          'peaks': peaks, 'troughs': troughs, 'zero_months': zero_months}
+
+
+def _quarter_series(df_cur, df_prev, dt_col, window=None):
+  """Q1–Q4 单量（本年 / 去年）。"""
+
+  def _q(df, which):
+    if df is None or len(df) == 0 or dt_col not in getattr(df, 'columns', ()):
+      return [0, 0, 0, 0]
+    dt = _dt_series(df[dt_col])
+    if window is None:
+      inw = pd.Series(True, index=df.index, dtype=bool)
+    else:
+      start, end = _window_bounds(window, which)
+      if start is None:
+        return [0, 0, 0, 0]
+      inw = _day_mask(dt, start, end)
+    q = (dt.dt.month - 1) // 3 + 1
+    return [int((inw & (q == i)).sum()) for i in range(1, 5)]
+
+  cur, prev = _q(df_cur, 'cur'), _q(df_prev, 'prev')
+  return {'labels': list(_QUARTER_LABELS), 'cur': cur, 'prev': prev,
+          'cur_total': sum(cur), 'prev_total': sum(prev)}
+
+
+def _week_series(df, dt_col, window):
+  """月内自然周桶（7 天一段，起点=窗口首日）：单量 / 天数 / 日均。"""
+  if df is None or len(df) == 0 or dt_col not in getattr(df, 'columns', ()):
+    return {}
+  start, end = _window_bounds(window, 'cur')
+  if start is None:
+    return {}
+  masks = _week_masks(df, dt_col, window)
+  if not masks:
+    return {}
+  labels, ranges, days, counts, avgs = [], [], [], [], []
+  for i, mask in enumerate(masks):
+    s = start + pd.Timedelta(days=7 * i)
+    e = min(s + pd.Timedelta(days=6), end)
+    n_days = int((e - s).days) + 1
+    c = int(mask.sum())
+    labels.append(f'第{i + 1}周')
+    ranges.append(f'{s.strftime("%m-%d")}~{e.strftime("%m-%d")}')
+    days.append(n_days)
+    counts.append(c)
+    avgs.append(round(c / n_days, 1) if n_days else 0)
+  return {'labels': labels, 'ranges': ranges, 'days': days, 'counts': counts,
+          'avg': avgs, 'total': sum(counts), 'total_days': sum(days)}
+
+
+def _rate_value(fn, sub):
+  """子集 → 单个率值（0~100，1 位小数）；空子集 / 异常 / None / NaN 返回 None。"""
+  if sub is None or len(sub) == 0:
+    return None
+  try:
+    value = fn(sub)
+  except Exception:
+    return None
+  if value is None:
+    return None
+  try:
+    f = float(value)
+  except (TypeError, ValueError):
+    return None
+  if pd.isna(f):
+    return None
+  return round(f, 1)
+
+
+def _rates_by_subset(df, masks, rate_specs):
+  """按掩码逐桶复算关键率值；rate_specs = [(名称, fn(sub) → 0~100), …]。"""
+  out = {}
+  for name, fn in rate_specs:
+    out[name] = [_rate_value(fn, df[m]) for m in masks]
+  return out
+
+
+def _month_rates(df, dt_col, rate_specs, window=None, which='cur'):
+  masks = _month_masks(df, dt_col, window, which)
+  return _rates_by_subset(df, masks, rate_specs)
+
+
+def _week_rates(df, dt_col, window, rate_specs):
+  masks = _week_masks(df, dt_col, window)
+  if not masks:
+    return {name: [] for name, _ in rate_specs}
+  return _rates_by_subset(df, masks, rate_specs)
+
+
+def _mix_shift(dims, prev_total=None, top=8):
+  """结构占比迁移：各维度逐项目算本期/上期占比与变化（百分点）。
+
+  dims = [(维度名, 本期行, 去年行=可选), …]；行取 label/name + count。
+  去年行缺省时取本期行的 prev 键（无该键视为无去年数据，差值一律 None）。
+  """
+  out_dims = {}
+  movers = []
+  for entry in dims:
+    if len(entry) == 2:
+      dim, cur_rows = entry
+      prev_rows = None
+    else:
+      dim, cur_rows, prev_rows = entry
+    cur_rows = list(cur_rows or [])
+    cur_map = {}
+    for row in cur_rows:
+      name = str(row.get('label', row.get('name', '')) or '')
+      if name:
+        cur_map[name] = int(row.get('count', 0) or 0)
+    prev_map = {}
+    if prev_rows is not None:
+      for row in prev_rows:
+        name = str(row.get('label', row.get('name', '')) or '')
+        if name:
+          prev_map[name] = int(row.get('count', 0) or 0)
+    elif any('prev' in row for row in cur_rows):
+      for row in cur_rows:
+        name = str(row.get('label', row.get('name', '')) or '')
+        raw = row.get('prev')
+        if name and raw is not None:
+          prev_map[name] = int(raw or 0)
+    cur_base = sum(cur_map.values())
+    has_prev = bool(prev_map)
+    prev_base = int(prev_total) if prev_total else (
+        sum(prev_map.values()) if has_prev else 0)
+    names = sorted(cur_map, key=lambda n: (-cur_map[n], n))
+    names += sorted(n for n in prev_map if n not in cur_map)
+    rows = []
+    for name in names:
+      c = cur_map.get(name, 0)
+      cur_pct = _pct(c, cur_base) if cur_base else 0
+      if has_prev and prev_base:
+        p = prev_map.get(name, 0)
+        prev_pct = _pct(p, prev_base)
+        rows.append({
+            '项目': name, '本期': c, '上期': p, '本期占比': cur_pct,
+            '上期占比': prev_pct, '占比变化': round(cur_pct - prev_pct, 1),
+            '增减': c - p})
+      else:
+        rows.append({
+            '项目': name, '本期': c, '上期': None, '本期占比': cur_pct,
+            '上期占比': None, '占比变化': None, '增减': None})
+    out_dims[dim] = rows
+    for row in rows:
+      if row['占比变化'] is not None:
+        movers.append({'维度': dim, **row})
+  movers.sort(key=lambda r: (-abs(r['占比变化']), r['维度'], r['项目']))
+  if top:
+    movers = movers[:top]
+  return {'dims': out_dims, 'movers': movers}
+
+
+def _delta_attribution(rows, cur_total, prev_total, top=None):
+  """环比变化归因：总变化量下各项目增减与贡献占比（%，正号为增量贡献、负号为减量贡献）。"""
+  cur_total = int(cur_total or 0)
+  prev_total = int(prev_total or 0)
+  total_delta = cur_total - prev_total
+  out = []
+  for row in rows or []:
+    prev = row.get('prev')
+    if prev is None:
+      continue
+    name = str(row.get('label', row.get('name', '')) or '')
+    count = int(row.get('count', 0) or 0)
+    prev_n = int(prev or 0)
+    if not name or (count == 0 and prev_n == 0):
+      continue
+    delta = count - prev_n
+    share = round(delta / abs(total_delta) * 100, 1) if total_delta else None
+    out.append({'项目': name, '本期': count, '上一期': prev_n,
+                '增减': delta, '贡献占比': share})
+  out.sort(key=lambda r: (-abs(r['增减']), r['项目']))
+  if top:
+    out = out[:top]
+  return out
+
+
+def _diverging_bar(ax, labels, values):
+  """发散条：蓝=增加、橙=减少、0 轴居中；图上不加任何文字/数字标签。"""
+  from matplotlib.patches import Patch
+
+  ys = list(range(len(labels)))[::-1]
+  vals = [float(v or 0) for v in values]
+  ax.barh(ys, vals, height=0.5,
+          color=['#134b70' if v >= 0 else '#d98c2a' for v in vals])
+  ax.set_yticks(ys)
+  ax.set_yticklabels(list(labels))
+  ax.axvline(0, color='#8a97a6', linewidth=1)
+  ax.grid(True, axis='x')
+  ax.grid(False, axis='y')
+  _legend_below(ax, ncol=2, handles=[
+      Patch(color='#134b70', label='增加'),
+      Patch(color='#d98c2a', label='减少')], labels=['增加', '减少'])
+
+
+def _mix_composition(row_vals, seg_vals, row_labels, seg_labels):
+  """行 × 段 的 100% 构成百分比矩阵（行内归一）。"""
+  matrix = _matrix_counts(row_vals, seg_vals, row_labels, seg_labels)
+  out = []
+  for row in matrix:
+    base = sum(row)
+    out.append([round(v * 100.0 / base, 1) if base else 0 for v in row])
+  return out
+
+
+def _composition_barh(ax, rows, cols, pct, colors, ncol=4):
+  """100% 横向堆叠条（行=rows，列=cols）；图上不加任何文字/数字标签。"""
+  from matplotlib.patches import Patch
+
+  y = list(range(len(rows)))[::-1]
+  left = [0.0] * len(rows)
+  for j, col in enumerate(cols):
+    vals = [pct[i][j] if i < len(pct) and j < len(pct[i]) else 0
+            for i in range(len(rows))]
+    ax.barh(y, vals, left=left, height=0.52,
+            color=colors[j % len(colors)], label=col,
+            edgecolor='white', linewidth=1.6)
+    left = [l + v for l, v in zip(left, vals)]
+  ax.set_yticks(y)
+  ax.set_yticklabels(list(rows))
+  ax.set_xlim(0, 100)
+  ax.set_xlabel('占比（%）')
+  ax.grid(False, axis='y')
+  ax.legend(handles=[Patch(color=colors[j % len(colors)], label=c)
+                     for j, c in enumerate(cols)],
+            loc='upper center', bbox_to_anchor=(0.5, -0.20), ncol=ncol,
+            frameon=False)
+
+
+def _cum_trend(trend):
+  """日趋势 → 月内累计单量进度（上期只截有对位日期的前缀）。"""
+  trend = trend or {}
+  labels = list(trend.get('labels') or [])
+  cur = list(trend.get('cur') or [])
+  prev = list(trend.get('prev') or [])
+  prev_days = list(trend.get('prev_days') or [])
+  n = min(len(labels), len(cur))
+  cum_cur, acc = [], 0
+  for i in range(n):
+    acc += int(cur[i] or 0)
+    cum_cur.append(acc)
+  if not prev_days:
+    m = min(n, len(prev))
+  else:
+    m = 0
+    while m < min(n, len(prev), len(prev_days)) and prev_days[m] != '':
+      m += 1
+  cum_prev, acc = [], 0
+  for i in range(m):
+    acc += int(prev[i] or 0)
+    cum_prev.append(acc)
+  return {'labels': labels[:n], 'cur': cum_cur, 'prev': cum_prev}
+
+
+_SEVERITY_COLORS = ('#CB2920', '#EC7743', '#E8B33F', '#80B2D3', '#3561A7')
+
+
+def _severity_colors(n: int = 5) -> list[str]:
+  """严重级别顺序色：**数字越小级别越高（0 级最高）= 最暖红 → 数字越大越冷蓝**。
+
+  0–4 五档各一色（红/橙/黄/浅蓝/蓝）；与 `_level_palette` 的升序冷→暖方向相反，
+  只用于事件严重级别（0 级最高、含 0 级），变更等级（1 低→3 高）仍走 `RZ_LEVEL_COLORS`。
+  """
+  palette = list(_SEVERITY_COLORS)
+  if n <= 0:
+    return []
+  if n <= len(palette):
+    return palette[:n]
+  return [palette[round(i * (len(palette) - 1) / (n - 1))] for i in range(n)]
+
+
+def _year_repeat_block(dt, names, repeat, total, repeat_rate=None):
+  """年度长期反复：跨月 ≥3 且 全年 ≥3 次的重复类目 + 集中度。
+
+  `dt` = 当年的日期 Series（`_dt_series` 产物，可按原索引）；`names` = 同一帧的
+  去空白名称 Series（重复聚类用的键）；`repeat` = 该帧的重复类目行（`name`/`count`/
+  `parks` 为园区列表）；`total` = 全年单量；`repeat_rate` = 该类型已有的重复率。
+  `top10_share` = Top10 重复类目次数占**全年单量**（%，非占重复量）。
+  """
+  total = int(total or 0)
+  repeat = list(repeat or [])
+  name_s = (names.astype(str).str.strip().reset_index(drop=True)
+            if names is not None else None)
+  dt_s = dt.reset_index(drop=True) if dt is not None else None
+  class_n = int(name_s.nunique()) if name_s is not None else 0
+  top10_share = (round(sum(int(r.get('count', 0) or 0) for r in repeat[:10])
+                       / total * 100, 1) if total else None)
+  long_term = []
+  for row in repeat:
+    count = int(row.get('count', 0) or 0)
+    name = row.get('name')
+    if count < 3 or not name or name_s is None or dt_s is None:
+      continue
+    hit = dt_s[name_s == name].dropna()
+    months = int(hit.dt.to_period('M').nunique()) if len(hit) else 0
+    if months < 3:
+      continue
+    parks = row.get('parks')
+    long_term.append({
+      'name': name, 'count': count, 'months': months,
+      'parks': len(parks) if isinstance(parks, (list, tuple, set)) else int(parks or 0),
+      'first': hit.min().strftime('%Y-%m-%d'),
+      'last': hit.max().strftime('%Y-%m-%d')})
+  long_term.sort(key=lambda r: (-r['count'], -r['months'], r['name']))
+  return {'long_term': long_term, 'long_term_n': len(long_term),
+          'rate': repeat_rate, 'top10_share': top10_share, 'class_n': class_n}
+
+
+def _draw_mom_contrib(rows, name, plt, rz_save, unit='起'):
+  """月报环比变化归因发散条：行来自 `_delta_attribution`（项目/增减）。"""
+  rows = list(rows or [])
+  if not rows:
+    return
+  labels = [str(r['项目']) for r in rows]
+  values = [r['增减'] for r in rows]
+  h = min(6.0, max(4.8, 0.42 * len(rows) + 1.8))
+  fig, ax = plt.subplots(figsize=(8.2, h))
+  _diverging_bar(ax, labels, values)
+  ax.set_xlabel(f'单量变化（本月 − 上月，{unit}）')
+  _int_ticks(ax, 'x')
+  _emit(fig, name, plt, rz_save)
+
+
+def _draw_week_metrics(wm, name, plt, rz_save):
+  """月报周内关键率值折线：wm = {'series': _week_series(...), 'rates': {...}}。"""
+  wm = wm or {}
+  labels = list((wm.get('series') or {}).get('labels') or [])
+  rates = wm.get('rates') or {}
+  if not labels or not rates:
+    return
+  colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+  fig, ax = plt.subplots()
+  xs = list(range(len(labels)))
+  for j, (series_name, vals) in enumerate(rates.items()):
+    ys = [None if v is None else float(v) for v in (vals or [])]
+    ax.plot(range(len(ys)), ys, marker='o', markersize=5, linewidth=2.0,
+            color=colors[j % len(colors)], label=series_name)
+  ax.set_xticks(xs)
+  ax.set_xticklabels(labels)
+  ax.set_xlabel('月内周次（按自然周）')
+  ax.set_ylabel('比率（%）')
+  ax.grid(True, axis='y')
+  ax.grid(False, axis='x')
+  _legend_below(ax, ncol=min(3, len(rates)))
+  _emit(fig, name, plt, rz_save)
+
+
+def _draw_cum_trend(trend, name, plt, rz_save, unit='起'):
+  """月报累计单量进度：本月实线 vs 上月同期虚灰线。"""
+  cum = _cum_trend(trend)
+  labels, cur, prev = cum['labels'], cum['cur'], cum['prev']
+  if not labels or not cur:
+    return
+  colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+  fig, ax = plt.subplots()
+  if prev:
+    ax.plot(range(len(prev)), prev, color='#8a97a6', linewidth=1.8,
+            linestyle='--', label='上月同期累计')
+  ax.plot(range(len(cur)), cur, color=colors[0], linewidth=2.2,
+          label='本月累计')
+  _date_axis(ax, labels)
+  ax.set_xlabel('日期')
+  ax.set_ylabel(f'累计单量（{unit}）')
+  ax.grid(True, axis='y')
+  _int_ticks(ax)
+  _legend_below(ax, ncol=2)
+  _emit(fig, name, plt, rz_save)
+
+
+def _draw_month_trend(ms, name, plt, rz_save, unit='起'):
+  """年度月度单量走势：本年实线 vs 去年虚灰线（12 月对齐）。"""
+  ms = ms or {}
+  labels = list(ms.get('labels') or _MONTH_LABELS)
+  cur = list(ms.get('cur') or [])
+  prev = list(ms.get('prev') or [])
+  if not cur:
+    return
+  colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+  fig, ax = plt.subplots(figsize=(8.2, 4.8))
+  xs = list(range(len(labels)))
+  if len(prev) >= len(cur):
+    ax.plot(xs, prev[:len(xs)], color='#8a97a6', linewidth=1.8,
+            linestyle='--', marker='o', markersize=4, label='去年')
+  ax.plot(xs, cur, color=colors[0], linewidth=2.2, marker='o',
+          markersize=5, label='本年')
+  ax.set_xticks(xs)
+  ax.set_xticklabels(labels)
+  ax.set_xlabel('月份')
+  ax.set_ylabel(f'单量（{unit}）')
+  ax.grid(True, axis='y')
+  ax.grid(False, axis='x')
+  _int_ticks(ax)
+  _legend_below(ax, ncol=2)
+  _emit(fig, name, plt, rz_save)
+
+
+def _draw_month_rates(ms, name, plt, rz_save):
+  """年度各月关键率值折线：ms['rates'] = {率名: [12 个月]}。"""
+  ms = ms or {}
+  labels = list(ms.get('labels') or _MONTH_LABELS)
+  rates = ms.get('rates') or {}
+  rates = {k: v for k, v in rates.items() if v and any(x is not None for x in v)}
+  if not rates:
+    return
+  colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+  fig, ax = plt.subplots(figsize=(8.2, 4.8))
+  xs = list(range(len(labels)))
+  for j, (series_name, vals) in enumerate(rates.items()):
+    ys = [None if v is None else float(v) for v in (vals or [])]
+    ax.plot(range(len(ys)), ys, marker='o', markersize=5, linewidth=2.0,
+            color=colors[j % len(colors)], label=series_name)
+  ax.set_xticks(xs)
+  ax.set_xticklabels(labels)
+  ax.set_xlabel('月份')
+  ax.set_ylabel('当月比率（%）')
+  ax.grid(True, axis='y')
+  ax.grid(False, axis='x')
+  _legend_below(ax, ncol=min(3, len(rates)))
+  _emit(fig, name, plt, rz_save)
+
+
+def _draw_mix_comp(rows, cols, pct, colors, name, plt, rz_save, ncol=None):
+  """100% 横向堆叠构成图（结构占比迁移）。"""
+  if not rows or not cols:
+    return
+  h = min(6.0, max(4.8, 0.42 * len(rows) + 1.8))
+  fig, ax = plt.subplots(figsize=(8.2, h))
+  _composition_barh(ax, rows, cols, pct, colors,
+                    ncol=ncol or min(max(len(cols), 2), 4))
+  _emit(fig, name, plt, rz_save)

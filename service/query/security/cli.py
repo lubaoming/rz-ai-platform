@@ -15,7 +15,20 @@
   # 抓拍并按问题做视觉分析
   python -m service.query.security.cli --analyze "A1东门摄像头" --question "门口有没有人"
 
-抓拍/分析会把图落到会话目录 `{thread}/security/`（thread_id=security-cli），
+  # 录像查询 / 截取回放片段 / 实时录一段 / 视频内容分析
+  python -m service.query.security.cli --recordings "A1东门摄像头" \\
+    --start "2026-12-15 08:30" --end "2026-12-15 08:31"
+  python -m service.query.security.cli --clip "A1东门摄像头" \\
+    --start "2026-12-15 08:30" --end "2026-12-15 08:31" --seconds 15
+  python -m service.query.security.cli --live-clip "A1东门摄像头" --seconds 10
+  python -m service.query.security.cli --analyze-video "A1东门摄像头" \\
+    --question "描述画面里发生了什么" --seconds 10
+
+  # 本地 mp4 直连 Mage-VL（核对鉴权与入参形态）
+  python -m service.query.security.cli --mage-probe /tmp/clip.mp4 \\
+    --question "描述画面内容，200字以内"
+
+抓拍/录制/分析会把产物落到会话目录 `{thread}/security/`（thread_id=security-cli），
 打印可访问的 URL 与本地路径。
 """
 
@@ -24,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from pathlib import Path
 
 from core.agent.user_context import set_current_thread_id
 from service.query.security import client
@@ -103,20 +117,135 @@ async def _analyze(args) -> int:
   return 0
 
 
+def _time_params(args) -> dict:
+  params = {}
+  if args.start:
+    params['start_time'] = args.start
+  if args.end:
+    params['end_time'] = args.end
+  return params
+
+
+def _print_artifacts(artifacts) -> None:
+  for art in artifacts or []:
+    print(f"  URL：{art.get('url')}")
+    print(f"  本地：{_local_path(art)}  （{art.get('size')} 字节）")
+
+
+async def _recordings(args) -> int:
+  params = {'camera': args.recordings, **_time_params(args)}
+  if args.instance:
+    params['instance'] = args.instance
+  out = await client.call('security.query_camera_recordings', params)
+  print(f"监控点：{out.get('camera')}（{out.get('camera_id')}）")
+  print(f"时间窗：{out.get('start_time')} ~ {out.get('end_time')}")
+  print(f"有录像：{out.get('has_recording')}  片段数：{out.get('total')}")
+  for seg in out.get('records') or []:
+    print(f"  {seg.get('begin_time')} ~ {seg.get('end_time')}  "
+          f"size={seg.get('size')}  lock={seg.get('lock_type')}")
+  return 0
+
+
+async def _clip(args) -> int:
+  set_current_thread_id(_THREAD)
+  params = {'cameras': args.clip, **_time_params(args)}
+  if args.seconds:
+    params['max_seconds'] = args.seconds
+  if args.instance:
+    params['instance'] = args.instance
+  out = await client.call('security.fetch_recording_clip', params)
+  for clip in out.get('clips') or []:
+    if clip.get('status') == 'ok':
+      print(f"[OK] {clip.get('camera')}  window={clip.get('window')}  "
+            f"seconds={clip.get('seconds')}")
+      _print_artifacts(clip.get('artifacts'))
+    else:
+      print(f"[!!] {clip.get('camera')}  失败：{clip.get('error')}")
+  return 0 if out.get('artifacts') else 1
+
+
+async def _live_clip(args) -> int:
+  set_current_thread_id(_THREAD)
+  params = {'cameras': args.live_clip}
+  if args.seconds:
+    params['seconds'] = args.seconds
+  if args.instance:
+    params['instance'] = args.instance
+  out = await client.call('security.record_live_clip', params)
+  for clip in out.get('clips') or []:
+    if clip.get('status') == 'ok':
+      print(f"[OK] {clip.get('camera')}  seconds={clip.get('seconds')}")
+      _print_artifacts(clip.get('artifacts'))
+    else:
+      print(f"[!!] {clip.get('camera')}  失败：{clip.get('error')}")
+  return 0 if out.get('artifacts') else 1
+
+
+async def _analyze_video(args) -> int:
+  set_current_thread_id(_THREAD)
+  params = {
+    'camera': args.analyze_video,
+    'question': args.question or '请描述这段视频画面里的内容。',
+    **_time_params(args),
+  }
+  if args.seconds:
+    params['seconds'] = args.seconds
+  if args.max_seconds:
+    params['max_seconds'] = args.max_seconds
+  if args.instance:
+    params['instance'] = args.instance
+  out = await client.call('security.analyze_video_clip', params)
+  print(f"监控点：{out.get('camera')}  模式：{out.get('mode')}  "
+        f"时长：{out.get('seconds')}s")
+  print(f"问题：{out.get('question')}")
+  print(f"结论：{out.get('answer')}")
+  _print_artifacts(out.get('artifacts'))
+  return 0
+
+
+async def _mage_probe(args) -> int:
+  from service.query.security import video_vision
+  raw = Path(args.mage_probe).read_bytes()
+  answer = await video_vision.analyze(
+    raw, args.question or '请描述这段视频画面里的内容。')
+  print(f"文件：{args.mage_probe}（{len(raw)} 字节）")
+  print(f"结论：{answer}")
+  return 0
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description='安防平台本机核对')
   group = parser.add_mutually_exclusive_group(required=True)
   group.add_argument('--check', action='store_true', help='逐能力发真实请求')
   group.add_argument('--snapshot', metavar='CAMERA', help='抓拍指定监控点')
   group.add_argument('--analyze', metavar='CAMERA', help='抓拍并按 --question 做视觉分析')
+  group.add_argument('--recordings', metavar='CAMERA', help='查录像片段清单')
+  group.add_argument('--clip', metavar='CAMERA', help='截取回放片段（支持逗号多路）')
+  group.add_argument('--live-clip', metavar='CAMERA', help='实时录一段（支持逗号多路）')
+  group.add_argument('--analyze-video', metavar='CAMERA', help='录片段并按 --question 做视频分析')
+  group.add_argument('--mage-probe', metavar='MP4', help='本地 mp4 直连 Mage-VL')
   parser.add_argument('--instance', default='', help='园区/地点名（多实例必填）')
-  parser.add_argument('--question', default='', help='--analyze 的问题')
+  parser.add_argument('--question', default='', help='--analyze/--analyze-video/--mage-probe 的问题')
+  parser.add_argument('--start', default='', help='起始时间（YYYY-MM-DD 或 ISO8601）')
+  parser.add_argument('--end', default='', help='结束时间（YYYY-MM-DD 或 ISO8601）')
+  parser.add_argument('--seconds', type=int, default=0, help='录/分析时长（秒）')
+  parser.add_argument('--max-seconds', type=int, default=0, help='分析片段时长上限（秒）')
   args = parser.parse_args()
 
   if args.check:
     sys.exit(1 if asyncio.run(_check(args)) else 0)
   if args.snapshot:
     sys.exit(asyncio.run(_snapshot(args)))
+  if args.recordings:
+    sys.exit(asyncio.run(_recordings(args)))
+  if args.clip:
+    sys.exit(asyncio.run(_clip(args)))
+  if args.live_clip:
+    sys.exit(asyncio.run(_live_clip(args)))
+  if args.analyze_video:
+    sys.exit(asyncio.run(_analyze_video(args)))
+  if args.mage_probe:
+    sys.exit(asyncio.run(_mage_probe(args)))
   sys.exit(asyncio.run(_analyze(args)))
 
 

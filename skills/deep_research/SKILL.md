@@ -119,7 +119,7 @@ domain: research
 analysis_write_file(dataset_id='workspace', path='调研报告.md', content=<完整 Markdown>)
 ```
 
-返回值里带服务端生成的 `url`，**逐字符复制**它输出一行：
+返回值里带服务端生成的 `url`，**整段原样复制**它输出一行（也可只写 `<file name="调研报告"/>` 交由服务端解析，或不写、由服务端自动补卡片；url 写错会被服务端校验修正或降级）：
 
 ```
 <file url="<上面返回的 url>" name="调研报告"/>

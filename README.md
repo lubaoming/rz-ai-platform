@@ -62,6 +62,9 @@ cd web && npm run lint && npm run build
 
 # 典型自检（改到对应模块时跑）
 python -m service.scheduled_task.report.tests.test_report_spec
+python -m service.scheduled_task.report.tests.test_period_analytics
+python -m service.scheduled_task.report.tests.test_narrate_guards
+python -m service.scheduled_task.report.tests.test_alarm_link
 python -m service.scheduled_task.compliance.tests.test_compliance
 python -m service.infrared_quality.tests.test_infrared_quality
 python -m service.drill_audit.tests.test_drill_audit
@@ -192,7 +195,8 @@ Redis 不可用 / 调度器禁用时降级为本地信号量。
 ```
 
 - 五类工单报告（事件 / 故障 / 变更 / 问题 / 阈值）走**声明式规格**（`report/spec.py` 的 `ReportSpec` + 每类一份 `<ticket>_compute.py`），一条流水线、每类只换规格：统计与图两次运行逐字节一致，一份报告 80~95 秒、8 次模型调用。
-- 系统预设全平台只跑一份、所有人看同一份（全国 + 各园区 × 周/月），挂在 `/analysis-reports` 页面；用户自定义任务按创建人隔离。
+- 系统预设全平台只跑一份、所有人看同一份（全国 + 各园区 × 周/月/年，共 70 条），挂在 `/analysis-reports` 页面；用户自定义任务按创建人隔离。
+- 月报/年度按周期给不同视角（`spec.py` 的 `_PERIOD_SPECS`）：月报加环比变化归因、结构占比迁移、周内关键率值；年度只回答 4 个结论（规模与年内走势 / 结构迁移 / 处置时效 / 长期反复与期末存量），全国年度重复章不带附录；口径见 `docs/features/report-statistics-calibers.md`。
 - 解读层（分章要点 / 图表解析 / 行动计划 / 执行摘要）有多道确定性闸：数值类的 `trend_guard` / `compare_guard` / `speculation_guard` / `meta_guard` 会丢句，`name_guard` 与「依据」校验只记日志。
 
 ### 8. 运营监控中心（`/compliance`）
@@ -250,7 +254,7 @@ Kafka（配置类每小时全量重推 + 实时采样 + 告警/工单）
 | `ai:risk` | 隐患识别 |
 | `ai:fire_safety` | 消防配置 |
 | `ai:video` | 视频生成 |
-| `ai:analysis_report` | 分析报告（六类工单周报/月报） |
+| `ai:analysis_report` | 分析报告（五类工单周报/月报/年报 + 变更统计报告） |
 | `ai:change_notice` | 日常运维 · 变更统计 |
 | `ai:incident_stats` | 日常运维 · 事件统计 |
 | `ai:change_forecast` | 日常运维 · 变更预报 |

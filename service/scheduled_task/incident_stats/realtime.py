@@ -46,11 +46,13 @@ def ingest_chat_ids() -> list[str]:
 
 
 def should_ingest(chat_id: str) -> bool:
-  """是否入库：开关 + 白名单（纯函数，便于离线断言）。"""
+  """是否入库：开关 + 白名单（含仅查询群；纯函数，便于离线断言）。"""
   if not settings.FEISHU_GROUP_INGEST_ENABLED:
     return False
   chat_id = (chat_id or '').strip()
-  return bool(chat_id) and chat_id in ingest_chat_ids()
+  if not chat_id:
+    return False
+  return chat_id in ingest_chat_ids() or feishu.is_query_chat(chat_id)
 
 
 def is_bot_sender(sender_type: str, open_id: str, app_id: str) -> bool:
@@ -155,6 +157,20 @@ async def _ingest_one(*, chat_id: str, message_id: str, create_s: int | None,
       return
     logger.info('[ChangeNotice] 实时入库 chat=%s msg=%s kind=%s',
                 chat_id, message_id, row['kind'])
+    return
+  if not park and feishu.is_query_chat(chat_id):
+    # 仅查询群：只入库供 group_message_search 检索；强制 other / cluster 空，
+    # 不调模型补抽、不触发告警匹配、不进变更表（不接其他任何业务）
+    row['kind'] = 'other'
+    row['cluster'] = None
+    try:
+      await asyncio.to_thread(source.save_reports, [row])
+    except Exception as e:
+      logger.warning('[Incident] 查询群实时入库失败 chat=%s msg=%s: %s',
+                     chat_id, message_id, e)
+      return
+    logger.info('[Incident] 实时入库 chat=%s msg=%s kind=other cluster=-',
+                chat_id, message_id)
     return
   row['cluster'] = park or None
   # 确定性解析没拿到发生时间/告警值时让模型补一次（单条上限 1 次，失败照常入库）
@@ -277,7 +293,9 @@ async def start() -> None:
   if not settings.LARK_ENABLED:
     logger.warning('[Incident] 实时入库需要 LARK_ENABLED=true（WS 是唯一入口），已跳过')
     return
-  chats = ingest_chat_ids()
+  query_chats = feishu.query_chat_map()
+  query_ids = list(dict.fromkeys(query_chats.values()))
+  chats = list(dict.fromkeys(ingest_chat_ids() + query_ids))
   if not chats:
     logger.warning('[Incident] FEISHU_GROUP_INGEST_CHATS 为空，实时入库 fail-closed 不生效')
     return
@@ -293,29 +311,35 @@ async def start() -> None:
 
   await _refresh_cluster_cache()
   change_chats = feishu._change_chat_ids()
-  missing = [c for c in chats if c not in _cluster_cache and c not in change_chats]
+  query_set = set(query_ids)
+  missing = [c for c in chats
+             if c not in _cluster_cache and c not in change_chats and c not in query_set]
   if missing:
     logger.warning('[Incident] 以下入库白名单群没有园区映射（INCIDENT_FEISHU_PARK_CHATS），'
                    '能入库但配不上告警: %s', missing)
   overlap = [c for c in change_chats if c in _cluster_cache]
   if overlap:
     logger.warning('[Incident] 以下群同时配置在应急群与日常运维群里，按应急处理: %s', overlap)
+  query_overlap = [c for c in query_ids if c in change_chats or c in _cluster_cache]
+  if query_overlap:
+    logger.warning('[Incident] 以下群同时配置在仅查询群与应急/日常运维群里，按应急/日常处理: %s',
+                   query_overlap)
   outside = [c for c in _cluster_cache if c not in chats]
   if outside:
     logger.warning('[Incident] 园区映射里的群不在入库白名单（FEISHU_GROUP_INGEST_CHATS），'
                    '收不到实时推送、只能靠 %d 分钟回补: %s',
                    settings.FEISHU_GROUP_INGEST_BACKFILL_MINUTES, outside)
-  # 补偿循环按园区群整段重拉，没有园区配置就没有可补的窗口
-  if (settings.INCIDENT_FEISHU_PARK_CHATS or '').strip():
+  # 补偿循环按园区群/仅查询群整段重拉，都没有就没有可补的窗口
+  if (settings.INCIDENT_FEISHU_PARK_CHATS or '').strip() or query_ids:
     if _backfill_task is None or _backfill_task.done():
       _backfill_task = asyncio.create_task(_backfill_loop())
   else:
     logger.warning('[Incident] 未配置 INCIDENT_FEISHU_PARK_CHATS，跳过断线补偿循环')
   # 实时入库开启而 INCIDENT_STATS_ENABLED 关闭时，由这里启动卡片进展回捞（幂等）
   await sync.start_card_refresh()
-  logger.info('[Incident] 飞书群实时入库已启用：%d 个群（其中日常运维群 %d 个），'
+  logger.info('[Incident] 飞书群实时入库已启用：%d 个群（其中日常运维群 %d 个、仅查询群 %d 个），'
               '补偿窗口 %d 分钟',
-              len(chats), len(change_chats & set(chats)),
+              len(chats), len(change_chats & set(chats)), len(query_ids),
               settings.FEISHU_GROUP_INGEST_BACKFILL_MINUTES)
 
 

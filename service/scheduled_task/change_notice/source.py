@@ -77,6 +77,32 @@ def load_messages(start_s: int, end_s: int,
     repo.close()
 
 
+def load_messages_by_ids(message_ids: list[str],
+                         chat_ids: list[str] | None = None) -> list[dict]:
+  """按 message_id 取行（不限时间窗），给提醒对账回查窗口外来源消息用。"""
+  ids = [m for m in (message_ids or []) if m]
+  if not ids:
+    return []
+  sql = (
+    'SELECT id, chat_id, message_id, kind, title, create_time, text, raw,'
+    '       sender, sender_id, sender_id_type'
+    f'  FROM {TABLE}'
+    ' WHERE message_id = ANY(%s)'
+  )
+  args: list = [ids]
+  if chat_ids:
+    sql += ' AND chat_id = ANY(%s)'
+    args.append(list(chat_ids))
+  sql += ' ORDER BY create_time'
+  repo = _repo()
+  try:
+    with repo.conn.cursor() as cur:
+      cur.execute(sql, args)
+      return list(cur.fetchall())
+  finally:
+    repo.close()
+
+
 def message_stats(start_s: int, end_s: int,
                   chat_ids: list[str] | None = None) -> tuple[int, int, str]:
   """窗口内消息数、最大自增 id、正文内容指纹（作结果缓存的水位）。

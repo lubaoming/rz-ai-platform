@@ -70,6 +70,8 @@ CAPABILITIES: tuple[Capability, ...] = (
       '查询门禁通行/开门/刷卡记录（事件）。可按时间窗、门禁点名称、人员姓名、'
       '事件类型筛选。门禁事件量大，**必须带时间窗**（默认今天 00:00 至现在），'
       '需要全量统计请走 analysis_load + 沙箱。'
+      '返回的记录须逐条列出（含重复的系统事件，不得合并、去重、折叠成时间区间），'
+      '明细行数必须等于返回条数。'
     ),
     params=_params({
       'start_time': _TIME_START,
@@ -114,7 +116,11 @@ CAPABILITIES: tuple[Capability, ...] = (
   Capability(
     id='security.query_elevator_events',
     name='梯控通行事件',
-    description='查询电梯/梯控通行事件（谁在何时乘梯、去往楼层等），可按时间窗与人员姓名筛选。',
+    description=(
+      '查询电梯/梯控通行事件（谁在何时乘梯、去往楼层等），可按时间窗与人员姓名筛选。'
+      '返回的记录须逐条列出（含重复的系统事件，不得合并、去重、折叠成时间区间），'
+      '明细行数必须等于返回条数。'
+    ),
     params=_params({
       'start_time': _TIME_START,
       'end_time': _TIME_END,
@@ -181,7 +187,7 @@ CAPABILITIES: tuple[Capability, ...] = (
       '不会生成图片文件。要看画面内容请用抓拍/视觉分析。'
     ),
     params=_params({
-      'camera': '监控点名称（如「A1东门摄像头」），会解析到唯一监控点；多个候选时返回候选。',
+      'camera': '监控点名称（如「A1东门摄像头」），会解析到唯一监控点；多个候选时返回候选。建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格。',
       'protocol': '取流协议，默认 rtsp。',
     }, paged=False),
     param_enums=_enums({'protocol': _PROTOCOLS}),
@@ -198,7 +204,7 @@ CAPABILITIES: tuple[Capability, ...] = (
       '需要判断画面内容时配合 analyze_camera_snapshot 或视觉分析技能。'
     ),
     params=_params({
-      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。',
+      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格。',
     }, paged=False),
     category='video',
     domain='camera',
@@ -213,12 +219,112 @@ CAPABILITIES: tuple[Capability, ...] = (
       '（如「门口有没有人」「机房有没有积水/冒烟」）。返回文字结论，并可同时交付抓拍图。'
     ),
     params=_params({
-      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。',
+      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格。',
       'question': '要问画面内容的问题，如「画面里有人吗」「有没有冒烟或积水」。',
     }, paged=False),
     category='video',
     domain='camera',
     kind='analysis',
     intent_labels=('监控点', '摄像头', '现场画面', '抓拍', '视觉分析'),
+  ),
+  Capability(
+    id='security.query_camera_recordings',
+    name='监控点录像查询',
+    description=(
+      '查询某监控点在时间窗内有没有录像（中心存储）与录像片段清单'
+      '（每段起止时间、大小），适合「这段时间有录像吗」。要取视频片段请用 fetch_recording_clip。'
+    ),
+    params=_params({
+      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格。',
+      'start_time': _TIME_START,
+      'end_time': _TIME_END,
+    }, paged=False),
+    category='video',
+    domain='camera',
+    kind='query',
+    intent_labels=('录像', '回放', '视频片段', '监控录像'),
+  ),
+  Capability(
+    id='security.fetch_recording_clip',
+    name='取回放视频片段',
+    description=(
+      '按时间窗从监控点回放录像截取视频，转码成 mp4 落盘为会话产物。'
+      '录制按 1x 实时速度（录 60 秒就要等约 60 秒），所以大于单段上限的连续区间要用 '
+      'total_seconds 或 segments 在**一次调用**里自动分段并发（推荐，别再拆成多轮调用）。'
+      '默认取 15 秒、单段最长 60 秒（用 total_seconds/segments 时 max_seconds 默认 60）。'
+      'cameras 可传多个监控点（逗号分隔），服务端并发处理；'
+      '回放没有录像时会明确报错。片段只是会话产物，不长期入库。'
+    ),
+    params=_params({
+      'cameras': (
+        '监控点名称，多个用逗号分隔（如「A1东门摄像头,A1西门摄像头」），'
+        '建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格；'
+        '单次建议不超过 5 路。'
+      ),
+      'start_time': '回放起点：YYYY-MM-DD（当天 00:00）或 ISO8601；留空默认今天 00:00。',
+      'end_time': '回放终点：YYYY-MM-DD（含当天）或 ISO8601；留空默认现在。',
+      'max_seconds': (
+        '单段截取时长上限（秒），最长 60；单段模式默认 15，'
+        '用 total_seconds/segments 分段时默认 60；不会越过各段结束时间。'
+      ),
+      'total_seconds': (
+        '要连续截取的总秒数（从 start_time 起，超过单段上限时自动按 max_seconds 切成多段、'
+        '服务端并发录制）。给了它就按多段时间窗处理；'
+        '同时给了 end_time 时总时长不超过 end_time - start_time。'
+      ),
+      'segments': (
+        '显式多段：JSON 数组字符串，每项 {"start_time":"…","end_time":"…"}（如 '
+        '[{"start_time":"2026-12-15 11:00:00","end_time":"2026-12-15 11:01:00"}, …]）；'
+        '给了它会忽略 start_time/end_time，服务端并发截取所有段。'
+      ),
+    }, paged=False),
+    category='video',
+    domain='camera',
+    kind='media',
+    intent_labels=('录像', '回放', '视频片段', '录制'),
+  ),
+  Capability(
+    id='security.record_live_clip',
+    name='实时录制视频片段',
+    description=(
+      '从监控点实时画面录制 N 秒视频（默认 15 秒，最长 60 秒），转码成 mp4 落盘为会话产物。'
+      '**按 1x 实时速度**：录 60 秒就要等约 60 秒；'
+      'cameras 可传多个监控点（逗号分隔），服务端并发处理。'
+      '片段只是会话产物，不长期入库。'
+    ),
+    params=_params({
+      'cameras': (
+        '监控点名称，多个用逗号分隔（如「A1东门摄像头,A1西门摄像头」），'
+        '建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格；'
+        '单次建议不超过 5 路。'
+      ),
+      'seconds': '录制时长（秒），默认 15，最长 60。',
+    }, paged=False),
+    category='video',
+    domain='camera',
+    kind='media',
+    intent_labels=('录像', '录制', '视频片段'),
+  ),
+  Capability(
+    id='security.analyze_video_clip',
+    name='监控视频内容分析',
+    description=(
+      '录一段监控视频（实时或回放片段，最长 30 秒）并按帧抽图交多模态模型回答关于视频内容的问题'
+      '（如「描述画面里发生了什么」「有没有人站起来走动」）。'
+      '可回答画面中人物/物体状态与动作（含大致时间段，模型会引用画面 OSD 时间）。'
+      '返回文字结论与 mp4 产物。'
+    ),
+    params=_params({
+      'camera': '监控点名称，会解析到唯一监控点；多个候选时返回候选。建议直接传 query_cameras 返回的 name 原文，不要自行改写或加空格。',
+      'question': '关于视频内容的问题，如「描述这段画面里发生了什么」。',
+      'start_time': '回放起点：YYYY-MM-DD 或 ISO8601；留空则录实时画面。',
+      'end_time': '回放终点：YYYY-MM-DD 或 ISO8601；留空则录实时画面。',
+      'seconds': '实时录制时长（秒），默认 10；有 start_time 时表示回放截取时长，默认 15。',
+      'max_seconds': '分析片段时长上限（秒），最长 30，超过会报错要求缩小时段。',
+    }, paged=False),
+    category='video',
+    domain='camera',
+    kind='analysis',
+    intent_labels=('视频分析', '录像', '回放', '视频内容'),
   ),
 )

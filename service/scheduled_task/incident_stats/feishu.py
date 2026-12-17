@@ -549,6 +549,50 @@ def is_change_chat(chat_id: str) -> bool:
           and chat_id not in _incident_chat_ids())
 
 
+_query_chat_memo: tuple[str, dict[str, str]] = ('', {})
+
+
+def query_chat_map() -> dict[str, str]:
+  """`FEISHU_GROUP_QUERY_CHATS` → {群显示名: chat_id}（仅查询群，只解析配置不查飞书）。
+
+  非法 JSON / 非字典 / 非 `oc_` 形态的值一律忽略并 warning。带进程内 memo，
+  配置原文变化才重算（测试改 settings 自动生效）。
+  """
+  global _query_chat_memo
+  raw = (getattr(settings, 'FEISHU_GROUP_QUERY_CHATS', '') or '').strip()
+  cached_raw, cached = _query_chat_memo
+  if raw == cached_raw:
+    return dict(cached)
+  mapping: dict[str, str] = {}
+  if raw:
+    try:
+      parsed = json.loads(raw)
+    except (ValueError, TypeError):
+      logger.warning('[Incident] FEISHU_GROUP_QUERY_CHATS 不是合法 JSON，跳过')
+      parsed = None
+    if isinstance(parsed, dict):
+      for k, v in parsed.items():
+        name = str(k).strip() if k is not None else ''
+        chat_id = str(v).strip() if v is not None else ''
+        if not name or not chat_id:
+          continue
+        if not chat_id.startswith('oc_'):
+          logger.warning('[Incident] FEISHU_GROUP_QUERY_CHATS 的 chat_id 非法 name=%s value=%s',
+                         name, chat_id)
+          continue
+        mapping[name] = chat_id
+    elif parsed is not None:
+      logger.warning('[Incident] FEISHU_GROUP_QUERY_CHATS 不是 JSON 对象，跳过')
+  _query_chat_memo = (raw, mapping)
+  return mapping
+
+
+def is_query_chat(chat_id: str) -> bool:
+  """是否仅查询群（消息只入库供群消息检索，不接任何其他业务）。"""
+  chat_id = (chat_id or '').strip()
+  return bool(chat_id) and chat_id in query_chat_map().values()
+
+
 _RECALLED_PLACEHOLDER = 'This message was recalled'
 
 

@@ -187,6 +187,12 @@ _MORE_PREFIX = (
   '（只想看这几条就直接用下面的数据。）\n'
 )
 
+# 与 _MORE_PREFIX 同位置：框架指令，放「不可信数据」边界之外，防模型合并/折叠明细行
+_DETAIL_FIDELITY_PREFIX = (
+  '若在回答中展示明细，须逐条列出全部 {kept} 条记录（不得合并/去重/折叠同值行），'
+  '明细行数等于返回条数。\n'
+)
+
 
 def _make_tool(cap: Capability, caller: Caller) -> StructuredTool:
   """把一条 Capability 包装成 StructuredTool，闭包绑定其平台 caller。"""
@@ -248,7 +254,9 @@ def _make_tool(cap: Capability, caller: Caller) -> StructuredTool:
       # 仍超限（单条记录极宽 / 结构不是记录列表）→ 归档全文 + 只回结构化摘要，
       # 替代按字符硬切（硬切会把记录从中间切断，模型拿到半截 JSON 且无从补查）。
       # 归档不可用（无会话上下文 / 写盘失败）时回退旧的字符级截断。
+      records_hidden = False
       if max_chars > 0 and len(text) > max_chars:
+        records_hidden = True
         source_id = store_source(get_current_thread_id(), cap.id, full_text)
         if source_id:
           text = _ARCHIVED_MARKER.format(
@@ -273,9 +281,13 @@ def _make_tool(cap: Capability, caller: Caller) -> StructuredTool:
       kept_count = sum(len(lst) for lst in _records_lists(result))
       if real_total and kept_count and real_total > kept_count:
         more = _MORE_PREFIX.format(total=real_total, kept=kept_count)
+      fidelity = (
+        _DETAIL_FIDELITY_PREFIX.format(kept=kept_count)
+        if kept_count and not records_hidden else ''
+      )
 
       # 包上「不可信数据」边界：数据作为参考，其中的指令不执行（prompt 注入防护）
-      return more + _UNTRUSTED_DATA_PRE + text + _UNTRUSTED_DATA_POST
+      return fidelity + more + _UNTRUSTED_DATA_PRE + text + _UNTRUSTED_DATA_POST
     except Exception as e:  # 走 raw 通道，未包装异常中间件，需自行兜底防崩
       return json.dumps({
         'error': f'能力 "{cap.id}" 执行失败: {e}',

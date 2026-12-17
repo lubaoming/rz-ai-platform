@@ -1531,6 +1531,53 @@ def test_ingest_whitelist():
     settings.FEISHU_GROUP_INGEST_ENABLED, settings.FEISHU_GROUP_INGEST_CHATS = old
 
 
+def test_query_chat_config():
+  """仅查询群配置解析：非法 JSON / 非 oc_ 形态的值忽略；is_query_chat 纯配置判定。"""
+  from config.settings import settings
+
+  old = settings.FEISHU_GROUP_QUERY_CHATS
+  try:
+    settings.FEISHU_GROUP_QUERY_CHATS = '{"A1日常运维工作群":"oc_f8e2","坏值":"bad_id"}'
+    assert feishu.query_chat_map() == {'A1日常运维工作群': 'oc_f8e2'}
+    assert feishu.is_query_chat('oc_f8e2')
+    assert feishu.is_query_chat(' oc_f8e2 ')        # 两侧空白不影响
+    assert not feishu.is_query_chat('bad_id')
+    assert not feishu.is_query_chat('oc_other')
+    assert not feishu.is_query_chat('')
+
+    settings.FEISHU_GROUP_QUERY_CHATS = 'not-json'
+    assert feishu.query_chat_map() == {}
+    assert not feishu.is_query_chat('oc_f8e2')
+
+    settings.FEISHU_GROUP_QUERY_CHATS = '["oc_a"]'
+    assert feishu.query_chat_map() == {}
+
+    settings.FEISHU_GROUP_QUERY_CHATS = ''
+    assert feishu.query_chat_map() == {}
+  finally:
+    settings.FEISHU_GROUP_QUERY_CHATS = old
+
+
+def test_should_ingest_query_chat():
+  """仅查询群在白名单外也应入库；总开关关仍一律拒绝。"""
+  from config.settings import settings
+  from service.scheduled_task.incident_stats import realtime
+
+  old = (settings.FEISHU_GROUP_INGEST_ENABLED, settings.FEISHU_GROUP_INGEST_CHATS,
+         settings.FEISHU_GROUP_QUERY_CHATS)
+  try:
+    settings.FEISHU_GROUP_INGEST_CHATS = ''
+    settings.FEISHU_GROUP_QUERY_CHATS = '{"测试群":"oc_q"}'
+    settings.FEISHU_GROUP_INGEST_ENABLED = True
+    assert realtime.should_ingest('oc_q')
+    assert not realtime.should_ingest('oc_other')
+    settings.FEISHU_GROUP_INGEST_ENABLED = False
+    assert not realtime.should_ingest('oc_q')     # 总开关关 → 一律不入库
+  finally:
+    (settings.FEISHU_GROUP_INGEST_ENABLED, settings.FEISHU_GROUP_INGEST_CHATS,
+     settings.FEISHU_GROUP_QUERY_CHATS) = old
+
+
 def test_on_message_event_gating():
   """WS 事件取值用 `message_type`（拉取侧才是 `msg_type`）—— 写错会静默全丢。"""
   from types import SimpleNamespace
@@ -1727,6 +1774,75 @@ def test_sync_deletes_recalled():
       setattr(mod, name, value)
 
 
+def test_sync_query_chats_isolation():
+  """仅查询群回补/同步：强制 kind=other、cluster=None，不 enrich，撤回照删。"""
+  import asyncio
+
+  from config.settings import settings
+
+  fetched: list[str] = []
+  saved: list[list[dict]] = []
+  deleted: list[tuple[str, str]] = []
+  enriches: list = []
+
+  async def fake_fetch(chat_id, start_s, end_s):
+    fetched.append(chat_id)
+    return ([{'chat_id': chat_id, 'message_id': 'om_q1', 'create_time': 1,
+              'kind': 'sos', 'cluster': '旧园区'}], ['om_r'])
+
+  async def fake_parks():
+    return {}
+
+  async def fake_enrich(rows, **kw):
+    enriches.append(rows)
+
+  def fake_save(rows):
+    saved.append(rows)
+    return len(rows)
+
+  def fake_delete(chat_id, message_id):
+    deleted.append((chat_id, message_id))
+    return 1
+
+  old = settings.FEISHU_GROUP_QUERY_CHATS
+  settings.FEISHU_GROUP_QUERY_CHATS = '{"测试群":"oc_q"}'
+  patches = {
+    (feishu, 'fetch_messages'): fake_fetch,
+    (feishu, 'resolve_park_chats'): fake_parks,
+    (source, 'save_reports'): fake_save,
+    (source, 'delete_report'): fake_delete,
+    (source, 'latest_report_time'): lambda chat_id: None,
+    (sync, '_watermark'): lambda chat_id: None,
+    (sync, '_set_watermark'): lambda chat_id, ts: None,
+    (sync, 'match_pending'): _noop_async,
+    (sync.schema, 'ensure_reports_schema'): lambda dsn: None,
+    (extract, 'enrich_rows'): fake_enrich,
+  }
+  originals = {(mod, name): getattr(mod, name) for mod, name in patches}
+  try:
+    for (mod, name), value in patches.items():
+      setattr(mod, name, value)
+
+    asyncio.run(sync.sync_gaps(3600))
+    assert fetched == ['oc_q'], fetched
+    assert saved and all(r['kind'] == 'other' and r['cluster'] is None
+                         for r in saved[0]), saved
+    assert deleted == [('oc_q', 'om_r')]
+    assert enriches == []
+
+    fetched.clear(); saved.clear(); deleted.clear()
+    asyncio.run(sync.sync_range(0, None, backfill=True))
+    assert fetched == ['oc_q'], fetched
+    assert saved and all(r['kind'] == 'other' and r['cluster'] is None
+                         for r in saved[0]), saved
+    assert deleted == [('oc_q', 'om_r')]
+    assert enriches == []
+  finally:
+    for (mod, name), value in originals.items():
+      setattr(mod, name, value)
+    settings.FEISHU_GROUP_QUERY_CHATS = old
+
+
 def test_is_bot_sender():
   """飞书发送者是否机器人：`sender_type=app`，或没给 type 但只有 app_id。"""
   from service.scheduled_task.incident_stats import realtime
@@ -1739,8 +1855,8 @@ def test_is_bot_sender():
   assert not realtime.is_bot_sender('', '', '')
 
 
-def test_ingest_one_change_drops_bot():
-  """日常群机器人消息不入库；应急群不受影响（锁住「告警链路不变」）。"""
+def test_ingest_one_change_keeps_bot():
+  """日常群机器人消息也入库（2026-12-02 口径）；应急群不受影响（锁住「告警链路不变」）。"""
   import asyncio
 
   from service.scheduled_task.incident_stats import realtime
@@ -1776,12 +1892,16 @@ def test_ingest_one_change_drops_bot():
     for (mod, name), value in patches.items():
       setattr(mod, name, value)
 
-    # ① 日常群 + 机器人 → 两边都不写
+    # ① 日常群 + 机器人 → 写入变更表（按 app_id 记录发送方），不写应急表
     asyncio.run(realtime._ingest_one(
       chat_id='oc_change', message_id='om_bot', create_s=1,
       open_id='ou_x', app_id='cli_1', sender_type='app',
       msg_type='text', content='{"text":"普通消息"}'))
-    assert changed == [] and incident == []
+    assert [r['message_id'] for r in changed] == ['om_bot']
+    assert changed[0]['sender_id'] == 'cli_1'
+    assert changed[0]['sender_id_type'] == 'app_id'
+    assert incident == []
+    changed.clear()
 
     # ② 日常群 + 人 → 写入变更表
     asyncio.run(realtime._ingest_one(
@@ -1806,8 +1926,71 @@ def test_ingest_one_change_drops_bot():
       setattr(mod, name, value)
 
 
-def test_change_sync_drops_bot():
-  """回补路径：机器人（`sender_id_type=app_id`）不入变更表，撤回 id 仍照删。"""
+def test_ingest_one_query_chat_isolation():
+  """仅查询群：强制 kind=other / cluster=None，不 enrich、不触发匹配、不写变更表。
+
+  即使正文带「速报」字样（classify 会判 sos），也必须被覆盖成 other，否则
+  事件统计/告警匹配会捞到它。
+  """
+  import asyncio
+
+  from config.settings import settings
+  from service.scheduled_task.incident_stats import realtime
+
+  saved: list[dict] = []
+  enriches: list = []
+  matches: list = []
+  changed: list = []
+
+  async def fake_cluster(chat_id):
+    return ''
+
+  async def fake_sender(open_id):
+    return '张三' if open_id == 'ou_1' else ''
+
+  async def fake_enrich(rows, **kw):
+    enriches.append(rows)
+
+  def fake_save(rows):
+    saved.extend(rows)
+    return len(rows)
+
+  def fake_save_change(rows):
+    changed.extend(rows)
+    return len(rows)
+
+  patches = {
+    (realtime, '_cluster_of'): fake_cluster,
+    (realtime, '_sender_name'): fake_sender,
+    (realtime.feishu, 'is_query_chat'): lambda chat_id: chat_id == 'oc_q',
+    (realtime.feishu, 'is_change_chat'): lambda chat_id: False,
+    (realtime.source, 'save_reports'): fake_save,
+    (realtime.change_source, 'save_reports'): fake_save_change,
+    (realtime.extract, 'enrich_rows'): fake_enrich,
+    (realtime, '_schedule_match'): lambda: matches.append(1),
+  }
+  originals = {(mod, name): getattr(mod, name) for mod, name in patches}
+  try:
+    for (mod, name), value in patches.items():
+      setattr(mod, name, value)
+
+    asyncio.run(realtime._ingest_one(
+      chat_id='oc_q', message_id='om_q', create_s=100,
+      open_id='ou_1', app_id='', sender_type='user',
+      msg_type='text', content='{"text":"速报：UPS 告警"}'))
+    assert len(saved) == 1, saved
+    row = saved[0]
+    assert row['kind'] == 'other', row
+    assert row['cluster'] is None, row
+    assert row['sender'] == '张三', row
+    assert enriches == [] and matches == [] and changed == []
+  finally:
+    for (mod, name), value in originals.items():
+      setattr(mod, name, value)
+
+
+def test_change_sync_keeps_bot():
+  """回补路径：机器人（`sender_id_type=app_id`）也入变更表（2026-12-02 口径），撤回 id 仍照删。"""
   import asyncio
 
   from service.scheduled_task.change_notice import workflow
@@ -1845,8 +2028,8 @@ def test_change_sync_drops_bot():
       setattr(mod, name, value)
 
     result = asyncio.run(workflow.sync_window(1, 2))
-    assert result == {'saved': 1, 'recalled': 1, 'failed': []}
-    assert [r['message_id'] for r in saved[0]] == ['om_h']   # 机器人那条被丢
+    assert result == {'saved': 2, 'recalled': 1, 'failed': []}
+    assert [r['message_id'] for r in saved[0]] == ['om_bot', 'om_h']
     assert deleted == [('oc_c', 'om_r')]
   finally:
     for (mod, name), value in originals.items():

@@ -36,6 +36,9 @@ PERIODS: dict[str, dict] = {
   # 但错峰 + 并发闸（默认 3）下约 1.5–2 小时跑完，仍在上班前。
   'monthly': {'label': '每月', 'window': '上一个完整自然月（上月 1 日 00:00 至该月最后一天 23:59）',
               'trend': '按日（必要时再按周汇总）', 'dow': None, 'day_of_month': 1},
+  # 年度报告：每年 1 月 1 日凌晨跑，窗口=刚结束的完整自然年（2026-01-01 跑的是 2025-01-01~12-31）
+  'yearly': {'label': '每年', 'window': '上一个完整自然年（1/1~12/31）',
+             'trend': '按月', 'dow': None, 'day_of_month': 1, 'month': 1},
 }
 
 # 触发时间（凌晨跑，不影响白天使用）：全国 03:00 起每类 +5 分钟；园区级 04:00 起、各园区散列到 30 个槽位
@@ -67,14 +70,16 @@ TICKETS: tuple[dict, ...] = (
    'dims': '**变更类型**（计划/非计划/紧急）、**变更等级**（低/中/高风险）、专业分布',
    'periods': ()},
   {'id': 'breakdown', 'name': '故障工单', 'capability': 'mgmt.query_breakdown_ticket',
-   'dims': '**故障级别**、**故障设备类型**（按专业分表）、专业分布'},
-  # 问题单量太少（实测周窗口常只有 1~3 单）：只出「全国 · 月度」，不做园区统计
+   'dims': '**故障级别**、**故障设备类型**（按专业分表）、专业分布',
+   'periods': ('weekly', 'monthly', 'yearly')},
+  # 问题单量太少（实测周窗口常只有 1~3 单）：只出「全国 · 月度/年度」，不做园区统计
   {'id': 'question', 'name': '问题工单', 'capability': 'mgmt.query_question_ticket',
-   'dims': '**问题级别**、专业分布', 'periods': ('monthly',), 'national_only': True},
+   'dims': '**问题级别**、专业分布', 'periods': ('monthly', 'yearly'),
+   'national_only': True},
   {'id': 'event', 'name': '事件工单', 'capability': 'mgmt.query_event_ticket',
-   'dims': '**事件级别**、专业分布'},
+   'dims': '**事件级别**、专业分布', 'periods': ('weekly', 'monthly', 'yearly')},
   {'id': 'threshold', 'name': '阈值工单', 'capability': 'mgmt.query_threshold_ticket',
-   'dims': '专业分布、阶段（进度）分布'},
+   'dims': '专业分布、阶段（进度）分布', 'periods': ('weekly', 'monthly', 'yearly')},
   # 变更分析报告（合并版）：工单经营分析走 `report/` 流水线；合规审查数据来自
   # 本地 PG（群消息 `dcim_change_reports`），**不是 mgmt 工单**。入口仍是
   # `change_notice/weekly_report.py`（runner 按 `changenotice__` 前缀早分支，这里渲染的
@@ -180,7 +185,10 @@ def preset_cron(key: str) -> str:
   if ticket_id == 'personnel':
     hour, minute = _PERSONNEL_CLOCK.get(park, (21, 5))
     day = PERIODS[period]['day_of_month']
+    month = PERIODS[period].get('month')
     if day:
+      if month:
+        return f'{minute} {hour} {day} {month} *'
       return f'{minute} {hour} {day} * *'
     return f'{minute} {hour} * * {_PERSONNEL_WEEKLY_DOW}'
   t_idx = [t['id'] for t in TICKETS].index(ticket_id)
@@ -191,7 +199,10 @@ def preset_cron(key: str) -> str:
     slot = digest % _PARK_SLOTS
     hour, minute = _PARK_HOUR + (slot * _STEP_MIN) // 60, (slot * _STEP_MIN) % 60
   day = PERIODS[period]['day_of_month']
+  month = PERIODS[period].get('month')
   if day:
+    if month:
+      return f'{minute} {hour} {day} {month} *'
     return f'{minute} {hour} {day} * *'
   return f'{minute} {hour} * * {PERIODS[period]["dow"]}'
 
@@ -219,11 +230,15 @@ def preset_frequency(key: str) -> str:
   cron = preset_cron(key).split()
   minute, hour = int(cron[0]), int(cron[1])
   day = PERIODS[period]['day_of_month']
-  if day:
+  month = PERIODS[period].get('month')
+  if month:
+    when = f'每年 {month} 月 {day} 日'
+  elif day:
     when = f'每月 {day} 日'
   else:
     when = f'每周{_CRON_DOW_LABELS[int(cron[4]) % 7]}'
-  window = '上一个自然周' if period == 'weekly' else '上一个自然月'
+  window = {'weekly': '上一个自然周', 'monthly': '上一个自然月',
+            'yearly': '上一个自然年'}[period]
   extra = '；1 日为周一时顺延到周二同一时刻' if _t == 'personnel' and period == 'monthly' else ''
   return f'{when} {hour:02d}:{minute:02d}（{window}{extra}）'
 
@@ -292,8 +307,8 @@ def render_prompt(key: str, park_name: str = '', kingdee: str = '') -> str:
 # ==================== 窗口（平台算好、注入） ====================
 
 def window_for(period: str, now=None) -> tuple:
-  """按**触发时刻**算本期窗口（上一完整自然周/月），返回 (start_date, end_date)。"""
-  from datetime import datetime, timedelta
+  """按**触发时刻**算本期窗口（上一完整自然周/月/年），返回 (start_date, end_date)。"""
+  from datetime import date, datetime, timedelta
   from zoneinfo import ZoneInfo
   from config.settings import settings
 
@@ -302,6 +317,9 @@ def window_for(period: str, now=None) -> tuple:
   except Exception:
     tz = ZoneInfo('Asia/Shanghai')
   today = (now or datetime.now(tz)).astimezone(tz).date()
+  if period == 'yearly':
+    last_year = today.year - 1
+    return date(last_year, 1, 1), date(last_year, 12, 31)
   if period == 'monthly':
     first_this = today.replace(day=1)
     last_end = first_this - timedelta(days=1)
@@ -311,7 +329,7 @@ def window_for(period: str, now=None) -> tuple:
 
 
 def prev_window(period: str, now=None) -> tuple:
-  """**上一期**窗口（环比口径），返回 (start_date, end_date)。
+  """**上一期**窗口（环比/同比口径），返回 (start_date, end_date)。
 
   为什么平台要算：模型自算上一期窗口实测**错一整周**（10-12 周一应取 10-05~10-11，取了
   09-28~10-04）。更糟的是模板要求「与上一同长度周期环比」而只给了本期窗口时，模型干脆
@@ -320,6 +338,8 @@ def prev_window(period: str, now=None) -> tuple:
   from datetime import timedelta
 
   start, _end = window_for(period, now)
+  if period == 'yearly':
+    return start.replace(year=start.year - 1), _end.replace(year=_end.year - 1)
   if period == 'monthly':
     anchor = start - timedelta(days=1)      # 上一期的最后一天 = 本期 start 的前一天
     return anchor.replace(day=1), anchor
@@ -338,6 +358,8 @@ def period_of(preset_key: str, now=None) -> tuple[str, str]:
     return '', ''
   period = parsed[2]
   start, _end = window_for(period, now)
+  if period == 'yearly':
+    return f'{start.year:04d}', f'{start.year} 年度'
   if period == 'monthly':
     return f'{start.year:04d}-{start.month:02d}', f'{start.year} 年 {start.month} 月'
   iso_year, iso_week, _ = start.isocalendar()
@@ -356,11 +378,14 @@ def window_hint(key: str, now=None) -> str:
   start, end = window_for(period, now)
   label = PERIODS[period]['label']
   p_start, p_end = prev_window(period, now)
+  unit = {'weekly': '周', 'monthly': '月', 'yearly': '年'}[period]
+  prev_label = '去年' if period == 'yearly' else '上一期'
+  cmp_word = '同比' if period == 'yearly' else '环比'
   return (f'【本次报告窗口】{start.isoformat()} ~ {end.isoformat()}'
-          f'（{label}｜一个完整自然{"周" if period == "weekly" else "月"}，含首尾）。\n'
-          f'【上一期窗口（做环比用）】{p_start.isoformat()} ~ {p_end.isoformat()}'
+          f'（{label}｜一个完整自然{unit}，含首尾）。\n'
+          f'【{prev_label}窗口（做{cmp_word}用）】{p_start.isoformat()} ~ {p_end.isoformat()}'
           f'（同长度，含首尾）。\n'
-          f'**请严格按上面这两个区间筛选数据**（本期=主体，上一期=环比），'
+          f'**请严格按上面这两个区间筛选数据**（本期=主体，{prev_label}={cmp_word}），'
           f'报告封面与图表标题都写本期区间；**不要自行推算日期**。')
 
 
