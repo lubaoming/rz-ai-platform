@@ -26,20 +26,28 @@ async def running() -> bool:
 
 
 async def _heartbeat(lock) -> None:
-  """运行期间续期运行锁，避免长任务被 TTL 提前释放。"""
+  """运行期间续期运行锁，避免长任务被 TTL 提前释放。
+
+  锁意外丢失（Redis 重启、某次续期错过）时尝试重新获取：否则清理逻辑
+  会把仍在跑的任务误判成中断，其他触发也会趁机并发启动第二份检查。
+  """
   while True:
     await asyncio.sleep(_RUN_HEARTBEAT)
     try:
-      if lock.is_leader():
+      if not lock.is_leader():
+        logger.warning('供应商检查运行锁已丢失，尝试重新获取')
+        lock.try_acquire()
+      else:
         lock.renew()
     except Exception as exc:
       logger.warning('供应商检查运行锁续期失败: %s', exc)
 
 
 async def cleanup_interrupted() -> None:
-  """启动清理：进程重启会丢掉运行锁，锁不在但批次仍是 running，说明任务已中断。
+  """启动与轮询清理：运行锁不在、且进度长时间没推进的批次，标记为中断。
 
-  多个 worker 同时启动重复执行也安全：只把 running 改成 failed。
+  只看锁会误判——锁可能意外丢失而任务其实还在跑；实际是否中断由 store
+  结合最后推进时间判断。多个 worker 重复执行也安全。
   """
   if await running():
     return
@@ -110,8 +118,6 @@ async def _run_locked(period: str | None, dept_ids: list[str] | None,
           logger.info('供应商合规检查 %s %s/%s 问题数=%d',
                       period, dept.get('company_name'), dept_name, len(issues))
           return len(issues)
-        except attachments.ModelUnavailable:
-          raise  # 模型整体不可用：整轮检查失败提示，避免附件被静默放过
         except Exception as exc:
           logger.exception('供应商合规检查楼宇失败 %s %s: %s', period, dept_name, exc)
           # 失败楼宇单独记录原因：不能静默当成「0 个问题」，页面要能看出这栋没跑成
@@ -120,8 +126,8 @@ async def _run_locked(period: str | None, dept_ids: list[str] | None,
         finally:
           await store.bump_progress(run_id)
 
-    # 用显式 task 列表：任一楼宇抛异常（如模型整体不可用）时取消其余任务。
-    # 直接用 gather 不会取消其他协程，会导致本次检查已失败、后台仍在调模型。
+    # 用显式 task 列表：本轮被取消（用户手动停止）时一并取消其余楼宇，
+    # 直接用 gather 不会取消其他协程，后台会继续跑。
     tasks = [asyncio.create_task(_check_one(d))
              for d in departments if str(d.get('dept_id') or '')]
     try:
@@ -165,7 +171,7 @@ async def run_scheduled() -> dict:
   """定时预设入口：跑上一季，并先重跑上上季收下跨季补录的工单。
 
   检查范围取文档更新的园区 × 楼宇清单（`SUPPLIER_COMPLIANCE_DEPTS` 为空即全部，
-  新增楼宇自动跟上）。归季按计划开始时间，补录单（如 Q2 的服务、Q3 才建单）
+  新增楼宇自动跟上）。归季按供应商到场/服务开始时间，补录单（如 Q2 的服务、Q3 才建单）
   只有重跑 Q2 才查得到；重跑只更新原行，新出现的标「补录」。
   """
   names, companies = _dept_filter()

@@ -606,11 +606,6 @@ def _load_pdf_mineru_local_api(file_path: str) -> list[Document]:
     if not markdown_text:
         raise RuntimeError("本地 mineru-api 未返回 md_content")
 
-    _debug_dir = Path(settings.UPLOAD_DIR).parent / "debug_mineru_output"
-    _debug_dir.mkdir(exist_ok=True)
-    _debug_stem = Path(file_path).stem
-    (_debug_dir / f"{_debug_stem}_01_raw.md").write_text(markdown_text, encoding="utf-8")
-
     with tempfile.TemporaryDirectory(prefix="mineru_local_") as tmpdir:
         md_dir = Path(tmpdir)
         images_dir = md_dir / "images"
@@ -627,11 +622,7 @@ def _load_pdf_mineru_local_api(file_path: str) -> list[Document]:
                 logger.warning("写入 MinerU 图片失败 %s: %s", img_name, e)
 
         processed_md = _process_markdown_images(markdown_text, md_dir=md_dir)
-        (_debug_dir / f"{_debug_stem}_02_processed.md").write_text(
-            processed_md, encoding="utf-8"
-        )
         cleaned = clean_text(processed_md)
-        (_debug_dir / f"{_debug_stem}_03_cleaned.md").write_text(cleaned, encoding="utf-8")
 
     docs = [Document(
         page_content=cleaned,
@@ -738,10 +729,41 @@ def _mineru_gradio_slot():
                 logger.warning("MinerU Gradio 槽位释放失败（待 TTL 自愈）: %s", e)
 
 
+def _payload_blocks(raw) -> list[dict]:
+  """从 Gradio 返回的 content_list 元素取文字块坐标。
+
+  服务端把 content_list 直接放在 complete 事件的返回值里（第 5 个元素），
+  不用再下结果 zip：那个 zip 里同名的 content_list.json 只有 1.4KB，其余
+  全是原文件和版面 PDF 的副本，一份要白下 100KB 以上。
+
+  坐标是 0~1000 的归一化值，`page` 从 0 开始。只保留文字块，正文截到 60 字：
+  调用方只用它定位短标签行，用不上整段条款。
+  """
+  import json
+
+  if not isinstance(raw, str) or not raw.strip():
+    return []
+  try:
+    items = json.loads(raw)
+  except Exception:
+    return []
+  blocks = []
+  for item in items or []:
+    text = str(item.get('text') or '').strip()
+    bbox = item.get('bbox')
+    if not text or not isinstance(bbox, list) or len(bbox) != 4:
+      continue
+    blocks.append({'page': int(item.get('page_idx') or 0),
+                   'bbox': [float(v) for v in bbox], 'text': text[:60]})
+  return blocks
+
+
 def _load_pdf_mineru_gradio(
     file_path: str,
     *,
     is_ocr: bool | None = None,
+    describe_images: bool = True,
+    layout_out: dict | None = None,
 ) -> list[Document]:
     """通过现场自建的 MinerU Gradio 服务解析 PDF（raw REST，不引 gradio_client）。
 
@@ -749,6 +771,14 @@ def _load_pdf_mineru_gradio(
     取 md_text（**不用 content_list**：其中表格字段是 table_body，现有解析器读
     text 会丢表）。md 含图片引用时再下结果 zip 解出 images/，复用
     `_process_markdown_images`。失败抛异常，由调用方继续降级。
+
+    传 `describe_images=False` 时不为每张图调视觉模型生成描述，图片引用只留
+    `[图片N]` 标记、Mermaid 包装去掉：附件检查只需要知道签署栏有没有内容，
+    手写签名被切成图也算填了，用不上图片描述，也省掉每张图一次模型请求。
+
+    传 `layout_out`（空 dict）时把返回里每个文字块的 `{page, bbox, text}` 填进
+    `layout_out['blocks']`：调用方据此定位某一行在页面上的位置（附件检查按签署
+    标签坐标裁剪截图，省图像 token）。坐标随 markdown 一起返回，不用下 zip。
     """
     import io
     import time
@@ -841,11 +871,17 @@ def _load_pdf_mineru_gradio(
         zip_info = payload[1] if len(payload) > 1 else None
         if not md_text:
             raise RuntimeError("Gradio 返回的 md_text 为空")
+        if layout_out is not None:
+            layout_out["blocks"] = _payload_blocks(
+                payload[4] if len(payload) > 4 else "")
 
         with tempfile.TemporaryDirectory(prefix="mineru_gradio_") as tmpdir:
             md_dir = Path(tmpdir)
-            if re.search(r"!\[.*?\]\(images/", md_text):
-                zip_url = ""
+            # 只有要生成图片描述时才需要 images/，这时才下结果 zip
+            need_zip = describe_images and bool(
+                re.search(r"!\[.*?\]\(images/", md_text))
+            zip_url = ""
+            if need_zip:
                 if isinstance(zip_info, dict):
                     zip_url = zip_info.get("url") or ""
                 if not zip_url:
@@ -855,19 +891,18 @@ def _load_pdf_mineru_gradio(
                 with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
                     zf.extractall(md_dir)
 
-            _debug_dir = Path(settings.UPLOAD_DIR).parent / "debug_mineru_output"
-            _debug_dir.mkdir(exist_ok=True)
-            _debug_stem = Path(file_path).stem
-            (_debug_dir / f"{_debug_stem}_01_raw.md").write_text(md_text, encoding="utf-8")
-
-            processed_md = _process_markdown_images(md_text, md_dir=md_dir)
-            (_debug_dir / f"{_debug_stem}_02_processed.md").write_text(
-                processed_md, encoding="utf-8"
-            )
+            if describe_images:
+                processed_md = _process_markdown_images(md_text, md_dir=md_dir)
+            else:
+                # 不生成图片描述：图片位置留带序号的 [图片N] 标记。签署栏里的手写
+                # 签名会被 MinerU 切成图，这个标记代表「该栏有内容」，判空时按已填
+                # 处理；带序号是为了不被 clean_text 的短行过滤和重复行去重丢掉。
+                processed_md = re.sub(r"<details>.*?</details>", "", md_text, flags=re.S)
+                seq = iter(range(1, 1000))
+                processed_md = re.sub(
+                    r"!\[[^\]]*\]\(images/[^)]+\)",
+                    lambda _m: f"[图片{next(seq)}]", processed_md)
             cleaned = clean_text(processed_md)
-            (_debug_dir / f"{_debug_stem}_03_cleaned.md").write_text(
-                cleaned, encoding="utf-8"
-            )
 
     docs = [Document(
         page_content=cleaned,
@@ -1011,18 +1046,10 @@ def _load_pdf_mineru_api(
             raise RuntimeError("v4 ZIP 中未找到 .md 文件")
         markdown_text = md_files[0].read_text(encoding="utf-8")
 
-        # DEBUG: 保存 MinerU 原始输出
-        _debug_dir = Path(settings.UPLOAD_DIR).parent / 'debug_mineru_output'
-        _debug_dir.mkdir(exist_ok=True)
-        _debug_stem = Path(file_path).stem
-        (_debug_dir / f'{_debug_stem}_01_raw.md').write_text(markdown_text, encoding='utf-8')
-
         # 处理图片：Mermaid 优先，否则 VLM 描述
         processed_md = _process_markdown_images(markdown_text, md_dir=md_dir)
-        (_debug_dir / f'{_debug_stem}_02_processed.md').write_text(processed_md, encoding='utf-8')
 
         cleaned = clean_text(processed_md)
-        (_debug_dir / f'{_debug_stem}_03_cleaned.md').write_text(cleaned, encoding='utf-8')
         docs = [Document(
             page_content=cleaned,
             metadata={"source": file_path, "parser": "mineru_api_v4"},
@@ -1096,18 +1123,10 @@ def _load_pdf_mineru(file_path: str) -> list[Document]:
 
         markdown_text = md_path.read_text(encoding="utf-8")
 
-        # DEBUG: 保存 MinerU CLI 原始输出
-        _debug_dir = Path(settings.UPLOAD_DIR).parent / 'debug_mineru_output'
-        _debug_dir.mkdir(exist_ok=True)
-        _debug_stem = Path(file_path).stem
-        (_debug_dir / f'{_debug_stem}_01_raw.md').write_text(markdown_text, encoding='utf-8')
-
         # 处理图片：Mermaid 优先，否则 VLM 描述
         processed_md = _process_markdown_images(markdown_text, md_dir=md_path.parent)
-        (_debug_dir / f'{_debug_stem}_02_processed.md').write_text(processed_md, encoding='utf-8')
 
         cleaned = clean_text(processed_md)
-        (_debug_dir / f'{_debug_stem}_03_cleaned.md').write_text(cleaned, encoding='utf-8')
 
         docs = [Document(
             page_content=cleaned,

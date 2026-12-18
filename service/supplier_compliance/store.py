@@ -4,7 +4,7 @@
 所以能标出补录带来的问题，已修好的问题标成已解决而不是物理删除。
 """
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from pymongo import UpdateOne
 
@@ -12,6 +12,10 @@ from config.mongodb_conn import mongodb_manager
 
 RUNS_COLLECTION = 'supplier_compliance_runs'
 ISSUES_COLLECTION = 'supplier_compliance_issues'
+
+# 进度多久没推进才认定批次中断：只靠运行锁判断会误判（锁可能意外丢失，
+# 而任务仍在跑），留足一栋楼最长的检查时间
+IDLE_TIMEOUT = 600
 
 
 def _runs():
@@ -41,7 +45,7 @@ async def start_run(period: str) -> tuple[str, str]:
     {'$set': {'period': period, 'status': 'running', 'started_at': batch,
               'first_started_at': first,
               'finished_at': '', 'total_issues': 0,
-              'progress_done': 0, 'progress_total': 0}},
+              'progress_done': 0, 'progress_total': 0, 'progress_at': batch}},
     upsert=True,
   )
   return run_id, batch
@@ -115,13 +119,15 @@ async def set_run_buildings(run_id: str, buildings: list[dict], merge: bool = Fa
     buildings = list(current.values())
   await _runs().update_one(
     {'_id': run_id},
-    {'$set': {'buildings': buildings, 'progress_total': scope, 'progress_done': 0}},
+    {'$set': {'buildings': buildings, 'progress_total': scope,
+              'progress_done': 0, 'progress_at': _now()}},
   )
 
 
 async def bump_progress(run_id: str) -> None:
-  """一栋楼检查完（成功或失败）进度 +1。"""
-  await _runs().update_one({'_id': run_id}, {'$inc': {'progress_done': 1}})
+  """一栋楼检查完（成功或失败）进度 +1，同时记下最后推进时间供中断判定。"""
+  await _runs().update_one(
+    {'_id': run_id}, {'$inc': {'progress_done': 1}, '$set': {'progress_at': _now()}})
 
 
 async def set_run_building(run_id: str, dept_id: str, building: str) -> None:
@@ -157,8 +163,22 @@ async def list_buildings(run_id: str) -> list[dict]:
 
 
 async def fail_running_runs(reason: str = '') -> list[str]:
-  """启动清理：把停在 running 的批次标记失败（运行锁已不在，任务必已中断）。"""
-  ids = [doc['_id'] async for doc in _runs().find({'status': 'running'}, {'_id': 1})]
+  """把已经中断的 running 批次标记失败。
+
+  运行锁是主要依据，但锁可能意外丢失（Redis 重启、续期错过），任务其实还在跑：
+  所以还要求进度在 `IDLE_TIMEOUT` 内没有推进，才认定真的中断。
+  """
+  deadline = datetime.now(timezone.utc) - timedelta(seconds=IDLE_TIMEOUT)
+  ids: list[str] = []
+  async for doc in _runs().find({'status': 'running'}, {'_id': 1, 'progress_at': 1,
+                                                        'started_at': 1}):
+    last = str(doc.get('progress_at') or doc.get('started_at') or '')
+    try:
+      stamp = datetime.fromisoformat(last)
+    except ValueError:
+      stamp = None
+    if stamp is None or stamp <= deadline:
+      ids.append(doc['_id'])
   if not ids:
     return []
   await _runs().update_many(
@@ -173,7 +193,8 @@ async def finish_run(run_id: str, status: str = 'done') -> None:
   total = await _issues().count_documents({'run_id': run_id, 'resolved_at': {'$exists': False}})
   await _runs().update_one(
     {'_id': run_id},
-    {'$set': {'status': status, 'finished_at': _now(), 'total_issues': total}},
+    {'$set': {'status': status, 'finished_at': _now(), 'total_issues': total},
+     '$unset': {'error': ''}},
   )
 
 
@@ -189,7 +210,7 @@ async def get_run(run_id: str) -> dict | None:
 
 
 async def list_issues(run_id: str, building: str | None = None) -> list[dict]:
-  """未解决的问题明细；重跑时本轮才出现的标 is_backfill（补录），排在最前。
+  """未解决的问题明细；重跑时本轮才出现的标 is_backfill（补录）。
 
   已解决的不返回：重跑上一季时，已经补好整改的问题不该再让人核对一遍。
   """
@@ -207,12 +228,11 @@ async def list_issues(run_id: str, building: str | None = None) -> list[dict]:
     doc['is_backfill'] = bool(rerun and batch
                               and str(doc.get('first_seen') or '') == batch)
     rows.append(doc)
-  # 补录排最前（重跑后先看补录的）；其后按批次楼宇清单顺序（文档更新里的园区 × 楼宇），
-  # 同楼宇按工单号；清单外的楼宇（旧批次）排在最后，按编码稳定排序
+  # 顺序与平时一致：按批次楼宇清单顺序（文档更新里的园区 × 楼宇），同楼宇按工单号；
+  # 清单外的楼宇（旧批次）排在最后，按编码稳定排序。补录不置顶，避免顶部顺序和平时不同
   order = {str(b.get('building') or ''): i
            for i, b in enumerate((run or {}).get('buildings') or [])}
-  rows.sort(key=lambda r: (not r.get('is_backfill'),
-                           order.get(str(r.get('building') or ''), len(order)),
+  rows.sort(key=lambda r: (order.get(str(r.get('building') or ''), len(order)),
                            str(r.get('building') or ''), str(r.get('ticket_no') or '')))
   return rows
 
