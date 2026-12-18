@@ -1,6 +1,6 @@
-"""人员报告第 4 章：全部在册人员的政治面貌（饼图）和最高学历（条形图）。
+"""人员报告第 4 章：全部在册人员的最高学历（条形图）。
 
-和第 3 章同一批人。没填的计为「未填」，两项合计都等于人数。
+和第 1 章总览同一批人。没填的计为「未填」。
 """
 
 from __future__ import annotations
@@ -148,22 +148,8 @@ def level_counts(rows: list[dict]) -> dict[str, int]:
   return {name: counts.get(name, 0) for name in _GRADES}
 
 
-def _share_text(counts: list[int]) -> str:
-  """四档百分比，整数，合计 100。"""
-  total = sum(counts)
-  if total <= 0:
-    return '—'
-  raw = [count * 100 / total for count in counts]
-  base = [int(value) for value in raw]
-  left = 100 - sum(base)
-  order = sorted(range(len(counts)), key=lambda i: (raw[i] - base[i], counts[i]), reverse=True)
-  for index in range(left):
-    base[order[index]] += 1
-  return '/'.join(f'{value}%' for value in base)
-
-
 def level_table_rows(rows: list[dict], *, with_park: bool) -> tuple[list[str], list[list]]:
-  headers = ['园区' if with_park else '部门', '总人数', '高级', '中级', '初级', '无', '占比']
+  headers = ['园区' if with_park else '部门', '总人数', '高级', '中级', '初级', '无']
   groups: dict[str, list[dict]] = {}
   for row in rows:
     if with_park:
@@ -180,13 +166,19 @@ def level_table_rows(rows: list[dict], *, with_park: bool) -> tuple[list[str], l
   for name in names:
     people = groups[name]
     counts = [sum(1 for row in people if grade_of(row.get('level')) == grade) for grade in _GRADES]
-    body.append([name, len(people), *counts, _share_text(counts)])
+    body.append([name, len(people), *counts])
   return headers, body
+
+
+# 六列铺满页宽，不留空列。
+_LEVEL_WIDTHS = ['20%', '16%', '16%', '16%', '16%', '16%']
 
 
 def level_section_html(rows: list[dict], *, with_park: bool, chart: str) -> str:
   headers, body = level_table_rows(rows, with_park=with_park)
-  table = _table(headers, body) if body else '<p>没有人员。</p>'
+  table = (_table(headers, body, col_widths=_LEVEL_WIDTHS,
+                  table_style='width:100%;table-layout:fixed')
+            if body else '<p>没有人员。</p>')
   image = _chart(chart, '人员等级', 'level-donut')
   return f'<h3>2.3 人员等级统计</h3>{image}{table}'
 
@@ -231,11 +223,10 @@ def render_level_donut(counts: dict[str, int], dest: Path) -> bool:
   return dest.is_file()
 
 
-def profile_section_html(*, politics_file: str, education_file: str) -> str:
-  return (
-    '<h3>4.1 政治面貌</h3>' + _chart(politics_file, '政治面貌')
-    + '<h3>4.2 学历统计</h3>' + _chart(education_file, '最高学历')
-  )
+def profile_section_html(*, education_file: str, politics_file: str = '') -> str:
+  """章标题下直接出学历柱状图。politics_file 保留是为了旧调用不报错，不再画。"""
+  del politics_file
+  return _chart(education_file, '最高学历')
 
 
 def _chart(filename: str, alt: str, css: str = 'hukou-map') -> str:

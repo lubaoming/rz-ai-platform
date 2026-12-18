@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from service.query.mgmt.http import MgmtError
 from service.scheduled_task.report.personnel import (
   _TABLE_CSS, _call_with_retry, build_html, dedupe_people, dept_summary, diff_certs, extract_certs,
-  monthly_defer_local, rows_in_report, section4_non_prof_rows, section4_no_cert_rows,
+  list_excerpt, monthly_defer_local, rows_in_report, section4_non_prof_rows, section4_no_cert_rows,
   park_summary, person_row, sort_by_tenure, specialty_cert_rows, specialty_kpi,
   cert_change_table_rows, week_change_lines, specialty_new_count,
   specialty_cert_type_table_rows, specialty_summary_rows, tenure_from_working_years,
@@ -36,14 +36,17 @@ def test_preset_name_and_clock():
   assert preset_name('personnel', '廊坊', 'weekly', '廊坊园区') == '人员信息报告 · 廊坊园区 · 每周'
   assert preset_name('personnel', 'nationwide', 'monthly') == '人员信息报告 · 全国 · 每月'
   assert '分析报告' not in preset_name('personnel', '平湖', 'weekly', '平湖园区')
-  assert preset_cron('personnel__廊坊__weekly') == '30 22 * * 5'
-  assert preset_cron('personnel__平湖__weekly') == '35 22 * * 5'
-  assert preset_cron('personnel__惠州__weekly') == '40 22 * * 5'
-  assert preset_cron('personnel__佛山__weekly') == '45 22 * * 5'
-  assert preset_cron('personnel__重庆__weekly') == '50 22 * * 5'
-  assert preset_cron('personnel__nationwide__weekly') == '55 22 * * 5'
-  assert preset_cron('personnel__廊坊__monthly') == '30 22 1 * *'
-  assert preset_frequency('personnel__平湖__weekly').startswith('每周五 ')
+  assert preset_cron('personnel__廊坊__weekly') == '30 0 * * 1'
+  assert preset_cron('personnel__平湖__weekly') == '35 0 * * 1'
+  assert preset_cron('personnel__惠州__weekly') == '40 0 * * 1'
+  assert preset_cron('personnel__佛山__weekly') == '45 0 * * 1'
+  assert preset_cron('personnel__重庆__weekly') == '50 0 * * 1'
+  assert preset_cron('personnel__nationwide__weekly') == '55 0 * * 1'
+  assert preset_cron('personnel__廊坊__monthly') == '30 0 1 * *'
+  assert preset_frequency('personnel__平湖__weekly').startswith('每周一 ')
+  monthly_freq = preset_frequency('personnel__廊坊__monthly')
+  assert '1 日为周一时改到当天 07:30' in monthly_freq
+  assert '周二' not in monthly_freq
   assert preset_frequency('breakdown__nationwide__weekly').startswith('每周一 ')
   assert 'table-layout: fixed' not in RZ_CSS
   assert 'table-layout: fixed' in _TABLE_CSS
@@ -51,15 +54,19 @@ def test_preset_name_and_clock():
   assert preset_cron('breakdown__nationwide__weekly') == '5 3 * * 1'
 
 
-def test_monday_the_first_defers_to_tuesday_same_clock():
+def test_monday_the_first_defers_seven_hours_same_day():
   sh = ZoneInfo('Asia/Shanghai')
-  # 2026-06-01 是周一
-  deferred = monthly_defer_local(datetime(2026, 6, 1, 1, 10, tzinfo=sh), hour=1, minute=25)
+  # 2026-06-01 是周一。凌晨那次改到当天 07:30，07:30 这次不再改。
+  deferred = monthly_defer_local(datetime(2026, 6, 1, 0, 30, tzinfo=sh), hour=0, minute=30)
   assert deferred is not None
-  assert (deferred.day, deferred.hour, deferred.minute) == (2, 1, 25)
-  assert monthly_defer_local(datetime(2026, 6, 2, 1, 25, tzinfo=sh), hour=1, minute=25) is None
+  assert (deferred.month, deferred.day, deferred.hour, deferred.minute) == (6, 1, 7, 30)
+  early = monthly_defer_local(datetime(2026, 6, 1, 1, 10, tzinfo=sh), hour=0, minute=30)
+  assert (early.day, early.hour, early.minute) == (1, 7, 30)
+  assert monthly_defer_local(datetime(2026, 6, 1, 7, 30, tzinfo=sh), hour=0, minute=30) is None
+  later = monthly_defer_local(datetime(2026, 6, 1, 0, 55, tzinfo=sh), hour=0, minute=55)
+  assert (later.hour, later.minute) == (7, 55)
   # 1 日不是周一：不顺延（2026-07-01 是周三）
-  assert monthly_defer_local(datetime(2026, 7, 1, 1, 10, tzinfo=sh), hour=1, minute=10) is None
+  assert monthly_defer_local(datetime(2026, 7, 1, 0, 30, tzinfo=sh), hour=0, minute=30) is None
 
 
 def test_tenure_blank_when_entry_missing():
@@ -161,17 +168,18 @@ def test_html_nationwide_section2_by_park():
 def test_html_contains_sections_and_appendix():
   html = build_html(
     [_row()], [], has_prev=False, scope_label='廊坊园区', period_label='2026 第 49 周',
-    generated_at='2026-12-02 01:20', failed_profiles=0, with_park=False)
+    generated_at='2026-12-02 01:20', failed_profiles=0, with_park=False,
+    education_chart='education-bars.png')
   assert '人员信息报告' in html
   assert '1. 总览' in html and '人员总数' in html and '新增人员' in html
   sec1 = html.split('id="sec-1"', 1)[1].split('id="sec-2"', 1)[0]
-  assert sec1.find('1.1 员工年份统计') < sec1.find('1.2 新增员工统计') < sec1.find('1.3 员工变动统计') < sec1.find('1.4 离退员工统计')
+  assert sec1.find('1.1 员工入职年份') < sec1.find('1.2 新增员工统计') < sec1.find('1.3 员工变动统计') < sec1.find('1.4 离退员工统计')
   assert html.find('id="sec-1"') < html.find('id="sec-2"')
   assert '2. 专业持证统计' in html and '在册与持证' not in html
   assert '工单统计期' not in html
   assert '3. 专业与证书统计' in html
-  assert '4. 政治面貌与学历统计' in html and '4.1 政治面貌' in html and '4.2 学历统计' in html
-  assert '5. 员工户籍信息统计' in html and '3.1' not in html
+  assert '4. 学历统计' in html and '4.1 政治面貌' not in html and '4.2 学历统计' not in html
+  assert '员工户籍信息统计' not in html and '政治面貌' not in html and '3.1' not in html
   assert '按园区' not in html.split('id="sec-notes"', 1)[0]
   assert '3. 相较上一份快照' not in html
   assert '2.2 部门持证信息' in html and '2.3 人员等级统计' in html
@@ -179,7 +187,7 @@ def test_html_contains_sections_and_appendix():
   sec2cert = html.split('id="sec-2"', 1)[1].split('id="sec-3"', 1)[0]
   assert sec2cert.find('2.1 本周持证信息变化') < sec2cert.find('2.2 部门持证信息') < sec2cert.find('2.3 人员等级统计')
   assert '2.1 本周持证信息变化' in html
-  assert '首份快照，没有上一周可比较。' in html
+  assert '没有上一期正式快照，不做对比。' in html
   assert '孙明华' not in html and '刁强龙' not in html
   assert '口径' in html
   assert html.find('id="sec-notes"') < html.find('id="sec-appendix-nonprof"')
@@ -187,9 +195,10 @@ def test_html_contains_sections_and_appendix():
   assert '4.1 非专业' not in html and '4.2 无证书' not in html
   assert '供配电人数' in html and '制冷人数' in html and '智能化人数' in html
   sec2 = html.split('id="sec-3"', 1)[1].split('id="sec-4"', 1)[0]
-  assert html.find('id="sec-4"') < html.find('id="sec-5"') < html.find('id="sec-notes"')
-  sec4 = html.split('id="sec-4"', 1)[1].split('id="sec-5"', 1)[0]
-  assert sec4.find('4.1 政治面貌') < sec4.find('4.2 学历统计')
+  assert html.find('id="sec-4"') < html.find('id="sec-notes"')
+  assert 'id="sec-5"' not in html
+  sec4 = html.split('id="sec-4"', 1)[1].split('id="sec-notes"', 1)[0]
+  assert '<h3>' not in sec4 and 'education-bars.png' in sec4 and '最高学历' in sec4
   assert '供配电人数' in sec2 and '持专业证人数' in sec2 and '持专业证率' in sec2
   assert '证书类型' in sec2 and '证书名' not in sec2
   assert 'rowspan="3"' in sec2
@@ -221,23 +230,22 @@ def test_week_change_summary_and_people_table():
     _row(uid='u2', name='乙', profession='供配电', dept='A2分部', tenure='3 年', certs='低压电工作业证'),
     _row(uid='u3', name='丙', profession='智能化', dept='A1分部', tenure='1 年', certs='消防设施操作员'),
   ]
-  lines = week_change_lines(current, previous)
-  assert len(lines) <= 3
-  assert any('在册人数 2 人，较上周少 1 人' in line for line in lines)
-  assert any('智能化' in line for line in lines)
+  lines = week_change_lines(current, previous, '2026 第 50 周')
+  assert lines == ['相较 2026 第 50 周，新取得本专业证书：供配电 0 人、制冷 1 人、智能化 0 人。']
   same = week_change_lines(current, current)
-  assert same == []
+  assert same == ['相较 上一期正式快照，新取得本专业证书：供配电 0 人、制冷 0 人、智能化 0 人。']
   html = build_html(
     current, [], has_prev=True, prev_rows=current, scope_label='廊坊园区',
     period_label='2026 第 50 周', generated_at='2026-12-17 09:00',
     failed_profiles=0, with_park=False)
-  assert '>无变化<' in html or '无变化' in html
-  assert '变化项' not in html
+  assert '新取得本专业证书：供配电 0 人、制冷 0 人、智能化 0 人。' in html
+  assert '无变化' not in html and '变化项' not in html
   changed = build_html(
     current, [], has_prev=True, prev_rows=previous, scope_label='廊坊园区',
     period_label='2026 第 50 周', generated_at='2026-12-17 09:00',
-    failed_profiles=0, with_park=False)
-  assert '新增证书：制冷证' in changed and '去掉证书：消防设施操作员' in changed
+    failed_profiles=0, with_park=False, baseline_label='2026 第 50 周')
+  assert '新增证书：制冷证' in changed and '去掉证书：消防设施操作员' not in changed
+  assert '相较 2026 第 50 周，新取得本专业证书：供配电 0 人、制冷 1 人、智能化 0 人。' in changed
   assert '2.1 本周持证信息变化' in changed and '3. 相较上一份快照' not in changed
   table = cert_change_table_rows(
     [
@@ -251,7 +259,7 @@ def test_week_change_summary_and_people_table():
   assert specialty_new_count(changes, '制冷') == 1
   assert specialty_new_count(changes, '供配电') == 0
   assert specialty_new_count(changes, '智能化') == 0
-  assert '相较上一份快照，按人计' in changed
+  assert '相较2026 第 50 周，按人计' in changed
 
 
 def test_appendix_sorted_by_tenure_desc_blanks_last():
@@ -480,15 +488,13 @@ def test_hukou_all_depts_nationwide_by_park():
     filter_scope_rows(rows[:4]), [], has_prev=False, scope_label='廊坊园区',
     period_label='2026 第 49 周', generated_at='2026-12-17 10:00', failed_profiles=0,
     with_park=False, hukou_rows=rows[:4], hukou_map='hukou-map.png')
-  sec3 = html.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
-  assert '3.1' not in sec3 and 'hukou-map.png' in sec3 and '主要城市' in sec3
+  assert 'id="sec-5"' not in html and '员工户籍信息统计' not in html and '主要城市' not in html
 
   assert [item['name'] for item in hukou_summary(rows, by='park')] == ['廊坊园区', '重庆园区']
   html_n = build_html(
     [], [], has_prev=False, scope_label='全国各园区', period_label='2026 第 49 周',
     generated_at='2026-12-17 10:00', failed_profiles=0, with_park=True, hukou_rows=rows)
-  sec3n = html_n.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
-  assert '3.1' not in sec3n and '主要城市' in sec3n
+  assert 'id="sec-5"' not in html_n and '员工户籍信息统计' not in html_n
 
   detail = {'user': {'registeredResidence': '杭州市', 'name': '李四', 'workingYears': '1.5'}}
   got = person_row(
@@ -536,9 +542,8 @@ def test_province_rank_top10_and_cities():
     [], [], has_prev=False, scope_label='廊坊园区', period_label='2026 第 49 周',
     generated_at='2026-12-17 14:00', failed_profiles=0, with_park=False,
     hukou_rows=rows)
-  sec3 = html.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
-  assert '3.1' not in sec3 and '主要城市' in sec3
-  assert '廊坊 3人、张家口 1人、石家庄 1人' in sec3
+  assert 'id="sec-5"' not in html and '员工户籍信息统计' not in html
+  assert '廊坊 3人、张家口 1人、石家庄 1人' not in html
 
 
 def test_overview_before_chapter1():
@@ -568,14 +573,8 @@ def test_overview_before_chapter1():
   assert 'kpi-label">高级占比</div><div class="kpi-value">20.0%' in html
   assert 'kpi-label">平均司龄</div><div class="kpi-value">1 年 6 个月' in html
   assert 'kpi-value">5<' in html
-  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>—</td>' in html
-  assert '<td>其他</td><td>1</td><td>—</td><td>—</td>' in html
-
-  compared = overview_html(rows, '50.0%', [{'uid': 'a', 'profession': '供配电'}])
-  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>1</td>' in compared
-  assert '<td>其他</td><td>1</td><td>—</td><td>1</td>' in compared
-  zero = overview_html(rows, '50.0%', [{'uid': row['uid']} for row in rows])
-  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>0</td>' in zero
+  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>0</td>' in html
+  assert '<td>其他</td><td>1</td><td>—</td><td>0</td>' in html
 
   full = build_html(
     rows[:4], [], has_prev=True, scope_label='平湖园区', period_label='2026 第 51 周',
@@ -593,7 +592,7 @@ def test_overview_before_chapter1():
 
   assert _value(overview, '专业持证率') == _value(chapter, '持专业证率')
   assert _value(overview, '人员总数') == '5'
-  assert '<td>—</td>' in overview  # 没有全员底稿时新增人员是「—」，不拿持证快照充数
+  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>0</td>' in overview
 
 
 def test_level_same_scope_as_certified_table():
@@ -616,10 +615,9 @@ def test_level_same_scope_as_certified_table():
   kept = rows_in_report(filter_scope_rows(rows))
   assert [row['uid'] for row in kept] == ['a', 'b', 'c', 'd']
   headers, body = level_table_rows(kept, with_park=False)
-  assert headers == ['部门', '总人数', '高级', '中级', '初级', '无', '占比']
-  assert body[0][:6] == ['平湖A1分部', 3, 1, 1, 0, 1]
-  parts = [int(item[:-1]) for item in body[0][6].split('/')]
-  assert sum(parts) == 100 and parts[2] == 0
+  assert headers == ['部门', '总人数', '高级', '中级', '初级', '无']
+  assert body[0] == ['平湖A1分部', 3, 1, 1, 0, 1]
+  assert len(body[0]) == 6
   assert body[1][0] == '平湖A2分部'
   assert '技术保障部' not in str(body)
 
@@ -706,7 +704,10 @@ def test_staff_moves_names_and_park_column():
   ]
   tables = staff_move_tables(current, prev, with_park=True)
   assert tables['joined'] == [['平湖园区', '职能', '技术保障部', '新人']]
-  assert tables['left'] == [['平湖园区', '制冷', '平湖A1分部', '离职']]
+  assert tables['left'] == [['平湖园区', '制冷', '平湖A1分部', '离职', '']]
+  aged = staff_move_tables(
+    current, [{**prev[2], 'birthday': '1990-01-01'}], with_park=True, as_of=date(2026, 12, 18))
+  assert aged['left'] == [['平湖园区', '制冷', '平湖A1分部', '离职', '36']]
   assert ['平湖园区', '调动', '平湖A1分部', '平湖A2分部', '供配电', '制冷'] in tables['moved']
   assert ['廊坊园区 → 惠州园区', '跨园', '惠州A1', '惠州A1', '智能化', '智能化'] in tables['moved']
   flat = ''.join(''.join(row) for row in tables['joined'] + tables['moved'] + tables['left'])
@@ -714,15 +715,197 @@ def test_staff_moves_names_and_park_column():
 
   old = staff_move_tables(current, [{'uid': 'stay', 'profession': '供配电'}], with_park=False)
   assert old == {'joined': None, 'moved': None, 'left': None}
-  html = overview_html(current, '1.0%', prev, with_park=False)
-  assert '<td>新人</td>' in html and '1.3 员工变动统计' in html
-  assert overview_html(current, '1.0%', None).count('<p>—</p>') == 3
+  window = (date(2026, 12, 7), date(2026, 12, 13))
+  current[0]['entry_on'] = '2026-12-08'
+  current[0]['age'] = '23'
+  current[0]['education'] = '大学本科'
+  html = overview_html(
+    current, '1.0%', prev, with_park=False, joined_window=window, period='weekly')
+  assert '上周（12月7日–12月13日）新增 1 人：技术保障部 1 人。' in html
+  assert '<td>技术保障部</td><td>23</td><td>新人</td><td>本科</td><td>2026-12-08</td>' in html
+  assert '1.3 员工变动统计' in html and '<td>调动</td>' in html
+  assert '相较 上一期正式快照，变动 2 人：平湖A2分部 1 人、惠州A1 1 人。' in html
+  assert '相较 上一期正式快照，离退 1 人：平湖A1分部 1 人。' in html
+  assert '<th>年龄</th>' in html.split('1.4 离退员工统计', 1)[1]
+  assert overview_html(current, '1.0%', None).count('<p>—</p>') == 2
   assert overview_html([], '—', []).count('<p>无</p>') == 3
+
+
+def test_official_window_keeps_last_term_apart_from_tests():
+  import tempfile
+  from pathlib import Path
+  from service.scheduled_task.report import personnel as personnel_mod
+  from service.scheduled_task.report.personnel import (
+    _term_files, in_official_window, load_official_baseline, save_term_snapshot,
+  )
+
+  sh = ZoneInfo('Asia/Shanghai')
+  # 2026-12-21 是周一。周报正式窗口 00:30–03:30。
+  assert in_official_window(datetime(2026, 12, 21, 0, 29, tzinfo=sh), 'weekly') is False
+  assert in_official_window(datetime(2026, 12, 21, 0, 30, tzinfo=sh), 'weekly') is True
+  assert in_official_window(datetime(2026, 12, 21, 3, 29, tzinfo=sh), 'weekly') is True
+  assert in_official_window(datetime(2026, 12, 21, 3, 30, tzinfo=sh), 'weekly') is False
+  assert in_official_window(datetime(2026, 12, 20, 22, 30, tzinfo=sh), 'weekly') is False
+  # 2026-07-01 是周三。月报仍是 1 日 00:30–03:30。
+  assert in_official_window(datetime(2026, 7, 1, 0, 29, tzinfo=sh), 'monthly') is False
+  assert in_official_window(datetime(2026, 7, 1, 0, 30, tzinfo=sh), 'monthly') is True
+  assert in_official_window(datetime(2026, 7, 1, 3, 29, tzinfo=sh), 'monthly') is True
+  assert in_official_window(datetime(2026, 7, 1, 3, 30, tzinfo=sh), 'monthly') is False
+  assert in_official_window(datetime(2026, 7, 2, 0, 30, tzinfo=sh), 'monthly') is False
+  # 2026-06-01 是周一。月报正式窗口改到当天 07:30–10:30，凌晨那档不算。
+  assert in_official_window(datetime(2026, 6, 1, 0, 30, tzinfo=sh), 'monthly') is False
+  assert in_official_window(datetime(2026, 6, 1, 7, 29, tzinfo=sh), 'monthly') is False
+  assert in_official_window(datetime(2026, 6, 1, 7, 30, tzinfo=sh), 'monthly') is True
+  assert in_official_window(datetime(2026, 6, 1, 10, 29, tzinfo=sh), 'monthly') is True
+  assert in_official_window(datetime(2026, 6, 1, 10, 30, tzinfo=sh), 'monthly') is False
+  assert in_official_window(datetime(2026, 6, 1, 0, 30, tzinfo=sh), 'weekly') is True
+
+  folder = Path(tempfile.mkdtemp())
+  original = personnel_mod.snapshot_path
+
+  def _fake_snapshot(key):
+    return folder / f'{key}.csv'
+
+  personnel_mod.snapshot_path = _fake_snapshot
+  try:
+    key = 'personnel__平湖__weekly'
+    people = [_row(uid='old', name='正式', certs='AOS')]
+    save_term_snapshot(key, 'last', people, people, period_key='2026-W50', period_label='2026 第 50 周')
+    tested = [_row(uid='new', name='测试', certs='')]
+    save_term_snapshot(key, 'latest', tested, tested, period_key='2026-W51', period_label='2026 第 51 周')
+    cert_rows, roster_rows, label = load_official_baseline(key, 'weekly')
+    assert label == '2026 第 50 周'
+    assert [row['name'] for row in cert_rows] == ['正式']
+    assert [row['name'] for row in roster_rows] == ['正式']
+    latest_cert = _term_files(key, 'latest')[0]
+    assert '测试' in latest_cert.read_text(encoding='utf-8')
+  finally:
+    personnel_mod.snapshot_path = original
+
+
+def test_new_hires_follow_entry_date_window():
+  from service.scheduled_task.report.personnel import overview_html
+  from service.scheduled_task.report_templates import window_for
+
+  now = datetime(2026, 12, 18, 22, 30, tzinfo=ZoneInfo('Asia/Shanghai'))
+  assert window_for('weekly', now) == (date(2026, 12, 7), date(2026, 12, 13))
+  assert window_for('monthly', now) == (date(2026, 11, 1), date(2026, 11, 30))
+
+  born = int(datetime(1998, 6, 1, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp() * 1000)
+  entered = int(datetime(2026, 12, 7, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp() * 1000)
+  got = person_row(
+    {'uid': 'n1', 'name': '周新人', 'inCompanyTime': entered, 'age': '99'},
+    {'user': {'birthday': born, 'highestEducation': '硕士研究生', 'name': '周新人'}},
+    park='平湖园区', dept='平湖A2分部', today=date(2026, 12, 18))
+  assert got['entry_on'] == '2026-12-07' and got['age'] == '28'
+  assert got['education'] == '硕士研究生'
+
+  pinghu = [
+    got,
+    _row(uid='edge', name='十三', dept='综合部', park='平湖园区', profession='职能',
+         entry_on='2026-12-13', age='', education=''),
+    _row(uid='early', name='六号', dept='平湖A2分部', park='平湖园区', entry_on='2026-12-06'),
+    _row(uid='late', name='十四', dept='平湖A1分部', park='平湖园区', entry_on='2026-12-14'),
+    _row(uid='blank', name='没日期', dept='平湖A1分部', park='平湖园区', entry_on=''),
+  ]
+  huizhou = _row(uid='hz', name='惠州人', dept='惠州A2', park='惠州园区', profession='制冷',
+                 entry_on='2026-12-08', age='30', education='高中')
+  weekly = (date(2026, 12, 7), date(2026, 12, 13))
+  html = overview_html(pinghu, '—', None, with_park=False, joined_window=weekly, period='weekly')
+  assert '上周（12月7日–12月13日）新增 2 人：平湖A2分部 1 人、综合部 1 人。' in html
+  block = html.split('1.2 新增员工统计', 1)[1].split('1.3 员工变动统计', 1)[0]
+  assert block.find('周新人') < block.find('十三')
+  assert '六号' not in block and '十四' not in block and '没日期' not in block
+  assert '未填' in block
+  assert '<td>其他</td><td>2</td>' in html and html.split('其他', 1)[1].split('</tr>', 1)[0].endswith('<td>2</td>')
+
+  langfang = _row(uid='lf', name='廊坊晚', dept='廊坊A1', park='廊坊园区', profession='供配电',
+                  entry_on='2026-12-13', age='26', education='本科')
+  national = overview_html(
+    pinghu + [huizhou, langfang], '—', None, with_park=True, joined_window=weekly, period='weekly')
+  assert '上周（12月7日–12月13日）新增 4 人：廊坊园区 1 人、平湖园区 2 人、惠州园区 1 人。' in national
+  nation_block = national.split('1.2 新增员工统计', 1)[1].split('1.3 员工变动统计', 1)[0]
+  assert '<th>园区</th>' in nation_block and '部门' not in nation_block
+  assert nation_block.find('廊坊晚') < nation_block.find('周新人') < nation_block.find('惠州人')
+
+  same_day = overview_html([
+    _row(uid='late-dept', name='乙', dept='平湖A2分部', park='平湖园区', entry_on='2026-12-08', age='21'),
+    _row(uid='early-dept', name='甲', dept='平湖A1分部', park='平湖园区', entry_on='2026-12-08', age='21'),
+  ], '—', None, with_park=False, joined_window=weekly, period='weekly')
+  same_block = same_day.split('1.2 新增员工统计', 1)[1].split('1.3 员工变动统计', 1)[0]
+  assert same_block.find('平湖A1分部') < same_block.find('平湖A2分部')
+
+  monthly = overview_html(
+    [_row(uid='nov', name='十一月', dept='客服部', park='廊坊园区', profession='职能',
+          entry_on='2026-11-30', age='22', education='大专')],
+    '—', None, joined_window=(date(2026, 11, 1), date(2026, 11, 30)), period='monthly')
+  assert '上月（11月1日–11月30日）新增 1 人：客服部 1 人。' in monthly
+  assert '<td>其他</td>' in monthly and monthly.split('其他', 1)[1].split('</tr>', 1)[0].count('>1<') >= 1
+
+
+def test_long_detail_tables_move_ahead_of_nonprof_appendix():
+  from service.scheduled_task.report.personnel import overview_html, week_change_html
+
+  weekly = (date(2026, 12, 7), date(2026, 12, 13))
+  people = [
+    _row(uid=f'j{i}', name=f'新{i:02d}', dept='综合部', park='平湖园区', profession='职能',
+         entry_on='2026-12-08', age='22', education='大专')
+    for i in range(11)
+  ]
+  html = build_html(
+    people, [], has_prev=False, scope_label='平湖园区', period_label='2026 第 50 周',
+    generated_at='2026-12-18', failed_profiles=0, with_park=False,
+    hukou_rows=people, joined_window=weekly)
+  sec1 = html.split('id="sec-1"', 1)[1].split('id="sec-2"', 1)[0]
+  assert '上周（12月7日–12月13日）新增 11 人' in sec1
+  assert '数据超过10行见附录' in sec1
+  assert '新00' not in sec1
+  assert html.find('id="sec-appendix-joined"') < html.find('id="sec-appendix-nonprof"')
+  assert '附录　新增员工' in html and '新00' in html.split('id="sec-appendix-joined"', 1)[1]
+
+  ten = people[:10]
+  stay = overview_html(ten, '—', None, joined_window=weekly, period='weekly')
+  block = stay.split('1.2 新增员工统计', 1)[1].split('1.3 员工变动统计', 1)[0]
+  assert '数据超过10行见附录' not in block and '新00' in block
+
+  moved_now = [
+    _row(uid=f'm{i}', name=f'调{i}', dept='平湖A2分部', profession='制冷') for i in range(11)
+  ]
+  moved_prev = [
+    _row(uid=f'm{i}', name=f'调{i}', dept='平湖A1分部', profession='供配电') for i in range(11)
+  ]
+  box: list = []
+  moved_html = overview_html(moved_now, '—', moved_prev, overflow=box)
+  assert '数据超过10行见附录' in moved_html.split('1.3 员工变动统计', 1)[1].split('1.4', 1)[0]
+  assert box and box[0][1] == '附录　员工变动' and len(box[0][3]) == 11
+
+  current = [_row(uid=f'c{i}', name=f'证{i}', certs='低压电工作业证') for i in range(11)]
+  previous = [_row(uid=f'c{i}', name=f'证{i}', certs='') for i in range(11)]
+  cert_box: list = []
+  cert_html = week_change_html(current, previous, with_park=False, overflow=cert_box)
+  assert '数据超过10行见附录' in cert_html
+  assert cert_box and cert_box[0][0] == 'sec-appendix-certs' and len(cert_box[0][3]) == 11
+
+
+def test_list_excerpt_matches_new_hires_and_moves():
+  window = (date(2026, 12, 14), date(2026, 12, 20))
+  current = [
+    _row(uid='a', name='新人', entry_on='2026-12-15', dept='廊坊A1'),
+    _row(uid='b', name='旧人', entry_on='2020-01-01', dept='廊坊A2'),
+  ]
+  prev = [{
+    'uid': 'b', 'name': '旧人', 'park': '廊坊园区', 'dept': '廊坊A1',
+    'profession': '供配电', 'birthday': '',
+  }]
+  assert list_excerpt(current, prev, place='廊坊园区', window=window) == (
+    '本期廊坊园区新增 1 名员工，员工变动 1 名。')
+  assert list_excerpt(current, None, place='全国园区', window=window) == (
+    '本期全国园区新增 1 名员工，员工变动 —。')
 
 
 if __name__ == '__main__':
   test_preset_name_and_clock()
-  test_monday_the_first_defers_to_tuesday_same_clock()
+  test_monday_the_first_defers_seven_hours_same_day()
   test_tenure_blank_when_entry_missing()
   test_certs_from_detail_and_dedupe_uid()
   test_diff_without_baseline_is_empty()
@@ -742,9 +925,13 @@ if __name__ == '__main__':
   test_province_rank_top10_and_cities()
   test_overview_before_chapter1()
   test_staff_moves_names_and_park_column()
+  test_official_window_keeps_last_term_apart_from_tests()
+  test_new_hires_follow_entry_date_window()
+  test_long_detail_tables_move_ahead_of_nonprof_appendix()
   test_level_same_scope_as_certified_table()
   test_politics_and_education_charts()
   test_specialty_kpi_counts_people_not_extra_certs()
   test_week_change_summary_and_people_table()
+  test_list_excerpt_matches_new_hires_and_moves()
   test_appendix_sorted_by_tenure_desc_blanks_last()
   print('ok')
