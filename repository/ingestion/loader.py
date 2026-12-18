@@ -606,6 +606,11 @@ def _load_pdf_mineru_local_api(file_path: str) -> list[Document]:
     if not markdown_text:
         raise RuntimeError("本地 mineru-api 未返回 md_content")
 
+    _debug_dir = Path(settings.UPLOAD_DIR).parent / "debug_mineru_output"
+    _debug_dir.mkdir(exist_ok=True)
+    _debug_stem = Path(file_path).stem
+    (_debug_dir / f"{_debug_stem}_01_raw.md").write_text(markdown_text, encoding="utf-8")
+
     with tempfile.TemporaryDirectory(prefix="mineru_local_") as tmpdir:
         md_dir = Path(tmpdir)
         images_dir = md_dir / "images"
@@ -622,7 +627,11 @@ def _load_pdf_mineru_local_api(file_path: str) -> list[Document]:
                 logger.warning("写入 MinerU 图片失败 %s: %s", img_name, e)
 
         processed_md = _process_markdown_images(markdown_text, md_dir=md_dir)
+        (_debug_dir / f"{_debug_stem}_02_processed.md").write_text(
+            processed_md, encoding="utf-8"
+        )
         cleaned = clean_text(processed_md)
+        (_debug_dir / f"{_debug_stem}_03_cleaned.md").write_text(cleaned, encoding="utf-8")
 
     docs = [Document(
         page_content=cleaned,
@@ -891,6 +900,11 @@ def _load_pdf_mineru_gradio(
                 with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
                     zf.extractall(md_dir)
 
+            _debug_dir = Path(settings.UPLOAD_DIR).parent / "debug_mineru_output"
+            _debug_dir.mkdir(exist_ok=True)
+            _debug_stem = Path(file_path).stem
+            (_debug_dir / f"{_debug_stem}_01_raw.md").write_text(md_text, encoding="utf-8")
+
             if describe_images:
                 processed_md = _process_markdown_images(md_text, md_dir=md_dir)
             else:
@@ -902,7 +916,13 @@ def _load_pdf_mineru_gradio(
                 processed_md = re.sub(
                     r"!\[[^\]]*\]\(images/[^)]+\)",
                     lambda _m: f"[图片{next(seq)}]", processed_md)
+            (_debug_dir / f"{_debug_stem}_02_processed.md").write_text(
+                processed_md, encoding="utf-8"
+            )
             cleaned = clean_text(processed_md)
+            (_debug_dir / f"{_debug_stem}_03_cleaned.md").write_text(
+                cleaned, encoding="utf-8"
+            )
 
     docs = [Document(
         page_content=cleaned,
@@ -1046,10 +1066,18 @@ def _load_pdf_mineru_api(
             raise RuntimeError("v4 ZIP 中未找到 .md 文件")
         markdown_text = md_files[0].read_text(encoding="utf-8")
 
+        # DEBUG: 保存 MinerU 原始输出
+        _debug_dir = Path(settings.UPLOAD_DIR).parent / 'debug_mineru_output'
+        _debug_dir.mkdir(exist_ok=True)
+        _debug_stem = Path(file_path).stem
+        (_debug_dir / f'{_debug_stem}_01_raw.md').write_text(markdown_text, encoding='utf-8')
+
         # 处理图片：Mermaid 优先，否则 VLM 描述
         processed_md = _process_markdown_images(markdown_text, md_dir=md_dir)
+        (_debug_dir / f'{_debug_stem}_02_processed.md').write_text(processed_md, encoding='utf-8')
 
         cleaned = clean_text(processed_md)
+        (_debug_dir / f'{_debug_stem}_03_cleaned.md').write_text(cleaned, encoding='utf-8')
         docs = [Document(
             page_content=cleaned,
             metadata={"source": file_path, "parser": "mineru_api_v4"},
@@ -1123,10 +1151,18 @@ def _load_pdf_mineru(file_path: str) -> list[Document]:
 
         markdown_text = md_path.read_text(encoding="utf-8")
 
+        # DEBUG: 保存 MinerU CLI 原始输出
+        _debug_dir = Path(settings.UPLOAD_DIR).parent / 'debug_mineru_output'
+        _debug_dir.mkdir(exist_ok=True)
+        _debug_stem = Path(file_path).stem
+        (_debug_dir / f'{_debug_stem}_01_raw.md').write_text(markdown_text, encoding='utf-8')
+
         # 处理图片：Mermaid 优先，否则 VLM 描述
         processed_md = _process_markdown_images(markdown_text, md_dir=md_path.parent)
+        (_debug_dir / f'{_debug_stem}_02_processed.md').write_text(processed_md, encoding='utf-8')
 
         cleaned = clean_text(processed_md)
+        (_debug_dir / f'{_debug_stem}_03_cleaned.md').write_text(cleaned, encoding='utf-8')
 
         docs = [Document(
             page_content=cleaned,
