@@ -25,8 +25,12 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _band_score, _bar_width,
-    _build_scorecard, _date_axis, _day_str, _draw_rhythm, _draw_scorecard, _dumbbell, _emit,
-    _human_minutes, _int_ticks, _legend_below, _month_rhythm,
+    _build_scorecard, _date_axis, _day_str, _delta_attribution, _draw_cum_trend,
+    _draw_mix_comp, _draw_mom_contrib, _draw_month_rates, _draw_month_trend,
+    _draw_rhythm, _draw_scorecard, _draw_week_metrics, _dt_series, _dumbbell, _emit,
+    _human_minutes, _int_ticks, _legend_below, _mix_composition, _mix_shift,
+    _month_rates, _month_rhythm, _month_series, _quarter_series, _severity_colors,
+    _week_rates, _week_series, _year_repeat_block,
     _delta_text, _matrix_counts, _mom_attribution, _mom_top, _pct, _pct_text,
     _peak_day_extras, _repeat_problems, _scale_score, _stacked_barh, _top_card, _trim0,
     _window_trend,
@@ -415,6 +419,118 @@ def _scores(metrics: dict, prev_total: int) -> dict:
   }
 
 
+def _q_rate_specs(repeat_names: set, window: dict) -> list:
+  """月报/年度关键率值：(名称, fn(sub) → 0~100)…（重复口径＝整期先聚类）。"""
+  over_days = 3 if (window or {}).get('period') == 'weekly' else 30
+
+  def _close_rate(sub):
+    if 'stage' not in getattr(sub, 'columns', ()):
+      return None
+    return _pct(int((_num(sub, 'stage') == _CLOSED_STAGE).sum()), len(sub))
+
+  def _over_rate(sub):
+    if 'stage' not in getattr(sub, 'columns', ()) or not len(sub):
+      return None
+    stage = _num(sub, 'stage')
+    open_idx = [i for i in sub.index
+                if pd.notna(stage.at[i]) and int(stage.at[i]) != _CLOSED_STAGE]
+    if not open_idx:
+      return None
+    aging = _aging_days(sub, window)
+    over_n = sum(1 for i in open_idx if aging.get(i, 0) > over_days)
+    return _pct(over_n, len(open_idx))
+
+  def _repeat_rate(sub):
+    if 'projectName' not in getattr(sub, 'columns', ()):
+      return None
+    names = sub['projectName'].map(
+      lambda v: ' '.join(str(v).split()) if pd.notna(v) else '')
+    return _pct(int(names.isin(repeat_names).sum()), len(sub))
+
+  return [('关闭率', _close_rate), ('老化超期率', _over_rate), ('重复率', _repeat_rate)]
+
+
+def _with_prev(rows, prev_map):
+  """给计数行补上一期单量（缺失行也补 0 / 上期独有行补进来）。"""
+  out, seen = [], set()
+  for row in rows or []:
+    name = str(row.get('label', row.get('name', '')) or '')
+    if not name or name in seen:
+      continue
+    seen.add(name)
+    out.append({'label': name, 'count': int(row.get('count', 0) or 0),
+                'prev': int((prev_map or {}).get(name, 0) or 0)})
+  for name in sorted(prev_map or {}):
+    if name not in seen and int(prev_map[name] or 0) > 0:
+      out.append({'label': name, 'count': 0, 'prev': int(prev_map[name])})
+  return out
+
+
+def _q_mix_shift_inputs(df_prev, level, park, specialty, space):
+  """结构占比迁移的上一期行（级别 / 园区 / 专业）。"""
+  prev_level = {}
+  if df_prev is not None and len(df_prev):
+    prev_level = {r['label']: int(r['count']) for r in _label_counts(
+      _level_series(df_prev), [LEVEL_LABEL[k] for k in sorted(LEVEL_LABEL)])}
+  prev_park = {}
+  if df_prev is not None and len(df_prev) and space and space in df_prev.columns:
+    prev_park = {str(k): int(v) for k, v in df_prev[space].value_counts().items()}
+  prev_specialty = {}
+  if df_prev is not None and len(df_prev) and 'specialty' in df_prev.columns:
+    vals = _num(df_prev, 'specialty').dropna()
+    for value, n in vals.value_counts().items():
+      label = SPECIALTY_LABEL.get(int(value), f'专业{int(value)}')
+      prev_specialty[label] = prev_specialty.get(label, 0) + int(n)
+  dims = [
+    ('级别', level, [{'label': k, 'count': v} for k, v in prev_level.items()]),
+    ('园区', park, [{'name': k, 'count': v} for k, v in prev_park.items()]),
+    ('专业', specialty, [{'label': k, 'count': v} for k, v in prev_specialty.items()]),
+  ]
+  return dims, {'级别': prev_level, '园区': prev_park, '专业': prev_specialty}
+
+
+def _level_colors(labels):
+  """问题级别色序：按严重度（0级最高＝最暖红 → 数字越大越冷）。"""
+  palette = _severity_colors(5)
+  out = []
+  for lab in labels:
+    text = str(lab)[:-1] if str(lab).endswith('级') else str(lab)
+    try:
+      idx = int(text)
+    except ValueError:
+      idx = 0
+    out.append(palette[min(max(idx, 0), len(palette) - 1)])
+  return out
+
+
+def _q_mix_comp(df_cur, df_prev, level_rows, park_rows, period):
+  """各园区（或上月/本月 · 去年/本年）的级别构成（行 × 级别 100% 堆叠）。"""
+  labels = sorted((str(r['label']) for r in (level_rows or [])
+                   if str(r['label']).endswith('级')
+                   and str(r['label'])[:-1].isdigit()),
+                  key=lambda s: int(s[:-1]))
+
+  def _segs(frame):
+    if frame is None or not len(frame) or not labels or 'level' not in frame.columns:
+      return []
+    return [v if v in labels else '' for v in _level_series(frame)]
+
+  cur_seg = _segs(df_cur)
+  if not labels or not cur_seg:
+    return [], [], []
+  rows = [str(p['name']) for p in (park_rows or [])]
+  if len(rows) >= 2 and 'companyName' in df_cur.columns:
+    row_vals = df_cur['companyName'].astype(str).tolist()
+    seg_vals = cur_seg
+  else:
+    first, second = ('上月', '本月') if period == 'monthly' else ('去年', '本年')
+    prev_seg = _segs(df_prev)
+    rows = [first, second]
+    row_vals = [first] * len(prev_seg) + [second] * len(cur_seg)
+    seg_vals = prev_seg + cur_seg
+  return rows, labels, _mix_composition(row_vals, seg_vals, rows, labels)
+
+
 def _detail_targets(cur: pd.DataFrame, aging: dict, repeat: list[dict]) -> list[str]:
   """代表单：最老的未关闭 → 重复问题代表 → 编号兜底，去重取 5。"""
   nos: list[str] = []
@@ -564,12 +680,42 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     # 样本过少（一两条）：不出图、也不写图表解析 —— 章节仍以表格呈现（渲染层读这个键）
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
-  # 月报专属维度（周报**不写这两个键**，输出逐字不变）
-  if (window or {}).get('period') == 'monthly':
+  # 周期专属维度（周报**不写这些键**，输出逐字不变）
+  period = (window or {}).get('period')
+  rate_specs = (_q_rate_specs({r['name'] for r in repeat}, window)
+                if period in ('monthly', 'yearly') else [])
+  if period == 'monthly':
     out['rhythm'] = _month_rhythm(trend, window, '单')
     out['mom_top'] = _mom_top(
       {'level': level, 'park': park, 'specialty': specialty},
       [('级别', 'level'), ('园区', 'park'), ('专业', 'specialty')])
+    dims, prev_maps = _q_mix_shift_inputs(prev, level, park, specialty, space)
+    out['mix_shift'] = _mix_shift(dims, prev_total=prev_total)
+    mom_dims = {
+      dim: _with_prev(rows, prev_maps[dim])
+      for dim, rows in (('级别', level), ('园区', park), ('专业', specialty))}
+    primary = next((k for k in ('园区', '级别', '专业')
+                    if len(mom_dims[k]) >= 2), '级别')
+    out['mom_decomp'] = {
+      'cur_total': total, 'prev_total': prev_total, 'delta': total - prev_total,
+      'primary': primary,
+      'dims': {k: _delta_attribution(rows, total, prev_total)
+               for k, rows in mom_dims.items()}}
+    out['week_metrics'] = {
+      'series': _week_series(cur, 'occurrenceTime', window),
+      'rates': _week_rates(cur, 'occurrenceTime', window, rate_specs)}
+  elif period == 'yearly':
+    dims, _ = _q_mix_shift_inputs(prev, level, park, specialty, space)
+    out['mix_shift'] = _mix_shift(dims, prev_total=prev_total)
+    ms = _month_series(cur, prev, 'occurrenceTime', window)
+    ms['rates'] = _month_rates(cur, 'occurrenceTime', rate_specs, window)
+    out['month_series'] = ms
+    out['quarter_series'] = _quarter_series(cur, prev, 'occurrenceTime', window)
+    dt_cur = (_dt_series(cur['occurrenceTime'])
+              if 'occurrenceTime' in cur.columns else None)
+    names_cur = cur['projectName'] if 'projectName' in cur.columns else None
+    out['year_repeat'] = _year_repeat_block(
+      dt_cur, names_cur, repeat, total, repeat_rate=quality['repeat_rate'])
   # 周报专属：老化档位只到 7 天，KPI 文案与数据说明都要与月报区分（月报输出保持原样）
   if (window or {}).get('period') == 'weekly':
     out['kpi_labels'] = {'aged_30': aging_block['over_label']}
@@ -606,6 +752,24 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   # 图 1b 月内周节奏（工作日 vs 周末 日均）：仅月报有数据，周报直接跳过
   if stats.get('rhythm'):
     _draw_rhythm(stats['rhythm'], '01b_month_rhythm', plt, rz_save)
+
+  # 月报/年度专属图（按 stats 键存在与否门控，周报不画、图号不变）
+  if stats.get('mom_decomp'):
+    md = stats['mom_decomp']
+    rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
+    _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '单')
+  if stats.get('mix_shift'):
+    period = (stats.get('window') or {}).get('period')
+    rows, cols, pct = _q_mix_comp(
+      df_cur, df_prev, stats.get('level') or [], stats.get('park') or [], period)
+    _draw_mix_comp(rows, cols, pct, _level_colors(cols), '03b_mix_shift',
+                   plt, rz_save)
+  if stats.get('week_metrics'):
+    _draw_week_metrics(stats['week_metrics'], '02c_week_metrics', plt, rz_save)
+    _draw_cum_trend(stats['trend'], '02b_cum_trend', plt, rz_save, '单')
+  if stats.get('month_series'):
+    _draw_month_trend(stats['month_series'], '01b_month_trend', plt, rz_save, '单')
+    _draw_month_rates(stats['month_series'], '02c_month_rates', plt, rz_save)
 
   # 图 2 级别 × 当前阶段（横向堆叠，级别在 y 轴）
   ls = stats['level_stage']

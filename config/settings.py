@@ -375,10 +375,15 @@ class Settings(BaseSettings):
   # 冷启动 prefill 首 token 涨到 27s（实测本端点 ≈2300 tokens/s，1 万 token ≈4.3s），
   # 用户体感「一直正在思考」。窗口比例是给 8K 小窗口模型的建议（DeerFlow 文档原例：
   # 8K 用 4000-6000），套到 256k 窗口等于关闭压缩。
-  # 32k 对齐 DeerFlow 的 config.example.yaml 默认（trigger: tokens 32000，
-  # keep: messages 10），冷启动 ≈14s。DeerFlow 性能文档同样写「aggressive
-  # summarization, value: 8000 # Lower threshold for faster response」。
-  AGENT_SUMMARIZE_TRIGGER: str = 'tokens:32000'
+  # **48k，不用 DeerFlow 的 32k**（2026-12-16 实测）：压缩后的稳态地板恒在 ~33k
+  # （SYSTEM_PROMPT 15971 字 + 每轮路由 promote 的工具 schema + keep 6000 + 摘要
+  # 4~5k 字，下次调用上报 total_tokens=33101），32k 阈值低于这个地板 → 压缩完仍
+  # 命中触发，同一轮里连续压 5 次（每次摘要调用 4~11s），且每次重写消息前缀 →
+  # prefix cache 永不命中 → 每轮都是 ~33k 冷 prefill（TTFT 13~15s；37k 曾达 28.9s，
+  # 逼近 30s 超时）。48k 比地板高约 15k，压缩后才真正腾出空间、不再每轮重压；
+  # 冷启动 ≈21s@2300 tokens/s，仍低于 AGENT_FIRST_TOKEN_TIMEOUT=30s。
+  # 详见 docs/problems/agent/compaction-trigger-32k-too-low.md。
+  AGENT_SUMMARIZE_TRIGGER: str = 'tokens:48000'
 
   # 保留近期上下文策略
   # 格式: "type:value"，如 "messages:10" / "tokens:6000" / "fraction:0.3"
@@ -564,6 +569,9 @@ class Settings(BaseSettings):
   # 单次回补最多往回追多久（小时）：停机一整天后重启，按水位会补 24h；超过这个上限
   # 的部分需要手工 `cli --sync` 回填。拉取本身还有 `feishu._MAX_MESSAGES=5000` 兜底。
   FEISHU_GROUP_INGEST_MAX_BACKFILL_HOURS: int = 72
+  # 仅查询群（JSON `{群显示名: chat_id}`）：消息入库仅供 `group_message_search` 检索，
+  # 强制 kind='other'、cluster=NULL，不参与任何告警匹配/事件统计/变更/预报/提醒业务。
+  FEISHU_GROUP_QUERY_CHATS: str = ''
 
   # ==================== 日常运维：每日变更通知统计 ====================
   # 6 个园区「日常运维工作」群里人每天手发变更通知（开始/完成），按自然日统计
@@ -947,8 +955,9 @@ class Settings(BaseSettings):
   # 只跑指定楼宇，格式与 DOC_UPDATE_DEPTS 相同（`标签:companyId:部门,…`）；
   # 空 = 文档更新清单里的全部园区楼宇
   SUPPLIER_COMPLIANCE_DEPTS: str = ''
-  # 附件检查：四个上传位的文档交模型判类别（保密协议/交底书再确定性核查签署项）
-  SUPPLIER_COMPLIANCE_LLM_CHECK: bool = True
+  # 附件内容检查：下载保密协议/安全交底书，按版面标题判类别、按正文核查签署项；
+  # 规则判不出类别或签署项判空时交视觉模型复核。关掉后只判上传位有没有文件。
+  SUPPLIER_COMPLIANCE_CONTENT_CHECK: bool = True
 
   # ==================== 安防平台集成（海康 iSecure Center / Artemis OpenAPI） ====================
   # 每个园区/地点是**独立实例**：各自独立的 base_url、app_key、app_secret（AK/SK 签名）。
@@ -964,6 +973,26 @@ class Settings(BaseSettings):
   SECURITY_API_TOKEN: str = ''         # legacy：原占位 token，当前未使用（保留避免破坏既有配置）
   SECURITY_TIMEOUT: int = 15           # 单次调用超时（秒），实例内可覆盖
   SECURITY_VERIFY_TLS: bool = False    # 海康多为自签证书，默认不校验（可在 .env 打开）
+  # 回放/录段：全局并发槽位（Redis 跨 worker 计数，默认 4；实测 8 路并发流平台无压力）与单段时长上限
+  SECURITY_CLIP_CONCURRENCY: int = 4
+  SECURITY_CLIP_MAX_SECONDS: int = 60
+  SECURITY_CLIP_SLOT_TTL_SECONDS: int = 120
+  # 视频分析：单段最长 30s（Mage-VL codec 路径采样帧数封顶）
+  SECURITY_ANALYZE_MAX_SECONDS: int = 30
+  # 视频分析引擎：'qwen'（默认，ffmpeg 抽帧 → model_gateway.vision 多图）| 'mage'（旧引擎，可选）
+  SECURITY_VIDEO_ENGINE: str = 'qwen'
+  SECURITY_VIDEO_FRAME_FPS: float = 1.0       # 抽帧帧率
+  SECURITY_VIDEO_FRAME_WIDTH: int = 960       # 抽帧宽度（ffmpeg scale=w:-2）
+  SECURITY_VIDEO_MAX_FRAMES: int = 60         # 送入模型的最大帧数（超出均匀抽稀，不截时长）
+
+  # ==================== Mage-VL 视频分析（Gradio REST） ====================
+  # 服务：http://10.102.170.26:7861（已开登录鉴权，账号 rangeIDC；
+  # 密码取自服务器 ~/Mage/mage_vl/demo.env，只走 env，不写死代码）
+  MAGE_VL_BASE_URL: str = 'http://10.102.170.26:7861'
+  MAGE_VL_USER: str = 'rangeIDC'
+  MAGE_VL_PASSWORD: str = ''
+  MAGE_VL_TIMEOUT: int = 120
+  MAGE_VL_TARGET_CANVAS: int = 32      # n_frames，手册实测 32 最优（勿改）
 
   # ==================== 联网能力（web 平台：检索 + 抓取） ====================
   # 只在 task_mode='research'（联网调研模式）或前端「联网搜索」开关下可用：web 平台列在

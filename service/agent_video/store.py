@@ -143,6 +143,7 @@ async def create_task(
     'pages': [],
     'page_count': page_count,
     'video_path': '',
+    'cover_path': '',
     'error': '',
     'created_at': now,
     'updated_at': now,
@@ -193,9 +194,11 @@ async def update_one_page(task_id: str, index: int, patch: dict) -> None:
   )
 
 
-async def set_video(task_id: str, video_path: str, *, duration: float = 0.0) -> None:
+async def set_video(task_id: str, video_path: str, *, duration: float = 0.0,
+                    cover_path: str = '') -> None:
   await _collection().update_one({'task_id': task_id}, {'$set': {
     'video_path': video_path,
+    'cover_path': cover_path,
     'duration': duration,
     'status': STATUS_SUCCESS,
     'progress': 100,

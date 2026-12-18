@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from urllib.parse import urlparse
@@ -32,6 +33,19 @@ _ERROR_HINTS = {
 
 class SecurityError(Exception):
   """安防平台调用失败（消息面向模型，可读且带下一步）。"""
+
+
+# 瞬态网络错误：只读幂等接口重试 2 次（退避 1s/2s）；业务错误码与 4xx 不重试
+_TRANSIENT_ERRORS = (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError)
+_RETRY_BACKOFF = (1.0, 2.0)
+_sleep = asyncio.sleep  # 测试可 patch
+
+
+def _describe_request_error(e: Exception, timeout_s: float) -> str:
+  """httpx 0.28 的超时异常 str(e) 为空，这里补上异常类型与超时时长。"""
+  if isinstance(e, httpx.TimeoutException):
+    return f'请求超时（{timeout_s:.0f}s，{type(e).__name__}）'
+  return f'{type(e).__name__}: {str(e) or repr(e)}'
 
 
 def _gateway_prefix(base_url: str) -> str:
@@ -60,12 +74,27 @@ async def post(instance: Instance, path: str, body: dict | None = None) -> dict:
     'POST', sign_path, raw,
     ak=instance.app_key, sk=instance.app_secret,
   )
-  timeout = httpx.Timeout(float(instance.timeout), connect=5.0)
-  try:
-    async with httpx.AsyncClient(timeout=timeout, verify=instance.verify_tls) as client:
-      resp = await client.post(url, content=raw, headers=headers)
-  except httpx.RequestError as e:
-    raise SecurityError(f'安防平台不可达（{instance.name}）：{e}') from e
+  timeout_s = float(instance.timeout)
+  timeout = httpx.Timeout(timeout_s, connect=5.0)
+  resp = None
+  for attempt in range(len(_RETRY_BACKOFF) + 1):
+    try:
+      async with httpx.AsyncClient(timeout=timeout, verify=instance.verify_tls) as client:
+        resp = await client.post(url, content=raw, headers=headers)
+      break
+    except httpx.RequestError as e:
+      if isinstance(e, _TRANSIENT_ERRORS) and attempt < len(_RETRY_BACKOFF):
+        delay = _RETRY_BACKOFF[attempt]
+        logger.warning(
+          '安防平台请求失败（%s，%s），%.0fs 后重试 %d/%d：%s',
+          instance.name, path, delay, attempt + 1, len(_RETRY_BACKOFF), e,
+        )
+        await _sleep(delay)
+        continue
+      raise SecurityError(
+        f'安防平台不可达（{instance.name}）：{_describe_request_error(e, timeout_s)}'
+      ) from e
+  assert resp is not None
 
   try:
     payload = resp.json()
@@ -108,12 +137,27 @@ async def get_bytes(instance: Instance, url: str) -> bytes:
       ak=instance.app_key, sk=instance.app_secret,
     )
 
-  timeout = httpx.Timeout(float(instance.timeout) + 10.0, connect=5.0)
-  try:
-    async with httpx.AsyncClient(timeout=timeout, verify=instance.verify_tls) as client:
-      resp = await client.get(target, headers=headers)
-  except httpx.RequestError as e:
-    raise SecurityError(f'安防平台取图失败（{instance.name}）：{e}') from e
+  timeout_s = float(instance.timeout) + 10.0
+  timeout = httpx.Timeout(timeout_s, connect=5.0)
+  resp = None
+  for attempt in range(len(_RETRY_BACKOFF) + 1):
+    try:
+      async with httpx.AsyncClient(timeout=timeout, verify=instance.verify_tls) as client:
+        resp = await client.get(target, headers=headers)
+      break
+    except httpx.RequestError as e:
+      if isinstance(e, _TRANSIENT_ERRORS) and attempt < len(_RETRY_BACKOFF):
+        delay = _RETRY_BACKOFF[attempt]
+        logger.warning(
+          '安防平台取图失败（%s），%.0fs 后重试 %d/%d：%s',
+          instance.name, delay, attempt + 1, len(_RETRY_BACKOFF), e,
+        )
+        await _sleep(delay)
+        continue
+      raise SecurityError(
+        f'安防平台取图失败（{instance.name}）：{_describe_request_error(e, timeout_s)}'
+      ) from e
+  assert resp is not None
   if resp.status_code >= 400:
     raise SecurityError(
       f'安防平台取图失败（园区 {instance.name}，HTTP {resp.status_code}）'

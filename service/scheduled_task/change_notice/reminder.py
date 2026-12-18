@@ -11,6 +11,9 @@
    升级它、完成判定永远捞不到）→ 用跨编辑稳定的 `source_message_ids` 认回当前事件：
    同一窗口仍在就交正常逻辑；rid 变了就撤销旧记录，若更正后不再超时（当初是误报）再发
    「变更超时提醒·更正」卡片作废；报文被撤回则直接撤销 + 更正。
+   **「报文已撤回」只在来源消息行在库里确实不存在时才判**：滚动窗口外的 `source_message_ids`
+   先按 message_id 回库补载并参与重算；消息行仍在库里却没组出事件（解析失败/被过滤）只
+   warning、记录保持打开，绝不误罚没作废。
 1. 新超时：给**该事件的报文发送人**发一条**含超时原因输入框 + 「确认」按钮**的提醒卡片
    （正文含「通知对象」与「已超过…」）→ 落 Mongo 记录。发送人缺失、为机器人或私聊失败
    （如 230013 未进可用范围）时**回落提醒账号**，提醒不丢；发送失败本轮不建记录（下轮重试）。
@@ -501,7 +504,9 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
     return summary
 
   from service.scheduled_task.change_notice import config, extract
-  from service.scheduled_task.change_notice.workflow import _parse_rows, resync_recent
+  from service.scheduled_task.change_notice import source as change_source
+  from service.scheduled_task.change_notice.workflow import (
+    _parse_rows, parse_message_rows, resync_recent)
 
   try:
     if not config.park_chat_map():
@@ -514,14 +519,38 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
   lookback = max(1, int(settings.CHANGE_REMINDER_LOOKBACK_HOURS or 48))
   start = now - timedelta(hours=lookback)
 
-  async def _load():
-    parsed = await asyncio.to_thread(
+  chat_to_park = {chat_id: park for park, chat_id in config.park_chat_map().items()}
+  open_records = [] if dry_run else await _open_records()
+
+  async def _load_all():
+    """窗口事件 + 未解决记录在窗口外的来源消息（按 message_id 回库补载，参与整体重算）。"""
+    rows = await asyncio.to_thread(
       _parse_rows, int(start.timestamp()), int(now.timestamp()))
-    await extract.enrich(parsed)
-    return parsed, build.build_events(parsed)
+    await extract.enrich(rows)
+    loaded_mids = {p.get('message_id') for p in rows if p.get('message_id')}
+    want_mids: set[str] = set()
+    for rec in open_records:
+      for mid in rec.get('source_message_ids') or []:
+        if mid not in loaded_mids:
+          want_mids.add(mid)
+    present_mids = set(loaded_mids)
+    lookup_ok = True
+    if want_mids and not dry_run:
+      try:
+        extra_rows = await asyncio.to_thread(
+          change_source.load_messages_by_ids, sorted(want_mids), list(chat_to_park))
+        present_mids |= {r['message_id'] for r in extra_rows if r.get('message_id')}
+        if extra_rows:
+          extra_parsed = parse_message_rows(extra_rows, chat_to_park)
+          await extract.enrich(extra_parsed)
+          rows += extra_parsed
+      except Exception as e:
+        lookup_ok = False
+        logger.warning('[ChangeReminder] 按 message_id 回查来源消息失败（本轮不做撤回判定）: %s', e)
+    return rows, build.build_events(rows), present_mids, lookup_ok
 
   try:
-    parsed, events = await _load()
+    parsed, events, present_mids, lookup_ok = await _load_all()
   except Exception as e:
     logger.warning('[ChangeReminder] 读取变更事件失败: %s', e)
     return summary
@@ -538,7 +567,6 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
     d = _deadline_of(ev)
     return is_overdue(ev, d, now) and not overdue_exceeds_cap(d, now)
 
-  open_records = [] if dry_run else await _open_records()
   open_rids = {r.get('_id') for r in open_records}
 
   # 发前刷新：有「带来源 id 的未解决记录」需对账，或已有待发超时候选时，先回查群消息
@@ -549,7 +577,7 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
   if need_resync:
     try:
       await resync_recent()
-      parsed, events = await _load()
+      parsed, events, present_mids, lookup_ok = await _load_all()
       deadlines = latest_planned_end(parsed)
     except Exception as e:
       logger.warning('[ChangeReminder] 发送前刷新群消息失败（用库内数据继续）: %s', e)
@@ -615,6 +643,8 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
   # 对账：把「带 source_message_ids 的未解决记录」认回当前事件。报文被原地编辑改了日期/窗口
   # → anchor 变 → rid 变 → 旧记录成孤儿（升级循环会一直升级它、完成判定永远捞不到），须主动撤销；
   # 若更正后不再超时 = 当初是误报 → 发「更正」卡片作废。
+  # 「报文已撤回」只在来源消息行在库里确实不存在（且本轮查询成功）时才判：消息行仍在库里
+  # 却没组出事件（解析失败/被过滤）宁可漏判撤回，也不误发「作废」更正卡。
   resolved_rids: set[str] = set()
   if open_records:
     events_by_mid: dict[str, list[dict]] = {}
@@ -638,6 +668,11 @@ async def scan_once(now: datetime | None = None, dry_run: bool = False) -> dict:
       if matched and any(reminder_id(ev) == rid for ev in matched):
         continue
       if not matched:
+        if not lookup_ok or any(mid in present_mids for mid in mids):
+          logger.warning(
+            '[ChangeReminder] 未解决记录未匹配到事件但来源消息仍在库内（或查询失败），'
+            '不判撤回 rid=%s lookup_ok=%s mids=%s', rid, lookup_ok, mids)
+          continue
         await _mark_resolved(rid, '报文已撤回', now)
         summary['reconciled'] += 1
         resolved_rids.add(rid)

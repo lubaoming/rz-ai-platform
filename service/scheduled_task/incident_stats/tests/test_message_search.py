@@ -9,6 +9,7 @@
   4. `load_messages` 的 SQL **不带** `kind IN`（否则普通消息又只写不读），窗口左闭右开
   5. 表格行：列序、类型中文化、北京时间、`title` 兜底、园区映射
   6. 窗口解析到秒：只给时刻 = 该时刻起 1 分钟（不能退回整天），日期/班次文案逐字不变
+  7. 仅查询群：`parks` 点名才查、留空不纳入；园区列显示群名
 """
 
 import inspect
@@ -140,8 +141,62 @@ def test_window_time_precision():
       '2026-11-13 12:55:00 ~ 2026-11-13 12:56:00'
 
 
+# ── 7 ──
+def test_group_message_search_query_chat():
+  """仅查询群：点名 `parks` 才查，留空不纳入；表格园区列显示群名。"""
+  import asyncio
+  import json as _json
+
+  from config.settings import settings
+  from core.sandbox import datasets
+  import tools.incident_tools as it
+  from service.scheduled_task.incident_stats import feishu
+
+  loaded: list[list[str]] = []
+  rows = [_row('群里聊了 UPS', kind='other', sender='张三', chat_id='oc_q', cluster=None)]
+
+  async def fake_parks():
+    return {'廊坊': 'oc_lf'}
+
+  def fake_load(start_s, end_s, cluster_prefix=None, chat_ids=None):
+    ids = list(chat_ids or [])
+    loaded.append(ids)
+    return [r for r in rows if r['chat_id'] in ids]
+
+  def fake_save_dataset(*args, **kwargs):
+    return {'dataset_id': 'ds-test'}
+
+  old_parks = settings.INCIDENT_FEISHU_PARK_CHATS
+  patches = {
+    (feishu, 'query_chat_map'): lambda: {'A1日常运维工作群': 'oc_q'},
+    (feishu, 'resolve_park_chats'): fake_parks,
+    (source, 'load_messages'): fake_load,
+    (datasets, 'save_dataset'): fake_save_dataset,
+  }
+  originals = {(mod, name): getattr(mod, name) for mod, name in patches}
+  try:
+    for (mod, name), value in patches.items():
+      setattr(mod, name, value)
+    settings.INCIDENT_FEISHU_PARK_CHATS = '{"廊坊":"oc_lf"}'
+
+    out = _json.loads(asyncio.run(it.group_message_search.coroutine(
+      date='2026-11-12', parks='A1日常运维工作群')))
+    assert loaded[-1] == ['oc_q'], loaded
+    assert out['total'] == 1 and out['parks'] == ['A1日常运维工作群'], out
+    assert 'A1日常运维工作群' in out['table_markdown'], out['table_markdown']
+
+    out2 = _json.loads(asyncio.run(it.group_message_search.coroutine(
+      date='2026-11-12')))
+    assert loaded[-1] == ['oc_lf'], loaded
+    assert out2['parks'] == ['廊坊'], out2
+  finally:
+    for (mod, name), value in originals.items():
+      setattr(mod, name, value)
+    settings.INCIDENT_FEISHU_PARK_CHATS = old_parks
+
+
 if __name__ == '__main__':
   for name, fn in sorted(globals().items()):
     if name.startswith('test_') and callable(fn):
       fn()
-  print('群消息检索自检通过（6 项）')
+  print('群消息检索自检通过（7 项）')

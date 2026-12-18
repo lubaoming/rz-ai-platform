@@ -28,11 +28,14 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _bar_width, _build_scorecard,
-    _date_axis, _day_str,
+    _date_axis, _day_str, _delta_attribution,
+    _draw_cum_trend, _draw_mix_comp, _draw_mom_contrib, _draw_month_rates,
+    _draw_month_trend, _draw_week_metrics,
     _dumbbell, _dots_rate, _draw_rhythm, _draw_scorecard, _emit, _human_minutes,
-    _int_ticks, _legend_below, _delta_text, _matrix_counts, _month_rhythm,
-    _mom_attribution, _mom_top, _pct, _pct_text, _scale_score, _top_card,
-    _window_trend,
+    _int_ticks, _legend_below, _delta_text, _matrix_counts, _mix_composition,
+    _mix_shift, _month_rates, _month_rhythm, _month_series, _mom_attribution,
+    _mom_top, _pct, _pct_text, _quarter_series, _scale_score, _top_card,
+    _week_rates, _week_series, _window_trend,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入
   pass
@@ -534,6 +537,98 @@ def _prev_quality(prev: pd.DataFrame, flow: dict, total: int) -> dict:
           'close_rate': _pct(closed, total)}
 
 
+def _th_rate_specs() -> list:
+  """月报/年度关键率值：(名称, fn(sub) → 0~100)。"""
+  def _on_time(sub):
+    timing = _timing(sub)
+    delays = list(timing['delay'].values())
+    if not delays:
+      return None
+    return _pct(sum(1 for d in delays if d <= 0), len(delays))
+
+  def _reject(sub):
+    if not len(sub):
+      return None
+    rejected = int(((_num(sub, 'stage') == -1) | (_num(sub, 'status') == 2)).sum())
+    return _pct(rejected, len(sub))
+
+  def _open(sub):
+    if not len(sub) or 'stage' not in getattr(sub, 'columns', ()):
+      return None
+    return _pct(int((_num(sub, 'stage') != _CLOSED_STAGE).sum()), len(sub))
+
+  return [('按时率', _on_time), ('驳回率', _reject), ('未关闭率', _open)]
+
+
+def _with_prev(rows, prev_map):
+  """本期行补上一期计数（上一期有、本期没有的项目补 0 行，避免漏项）。"""
+  out, seen = [], set()
+  for row in rows or []:
+    name = str(row.get('label', row.get('name', '')) or '')
+    if not name or name in seen:
+      continue
+    seen.add(name)
+    out.append({'label': name, 'count': int(row.get('count', 0) or 0),
+                'prev': int((prev_map or {}).get(name, 0) or 0)})
+  for name in sorted(prev_map or {}):
+    if name not in seen and int(prev_map[name] or 0) > 0:
+      out.append({'label': name, 'count': 0, 'prev': int(prev_map[name])})
+  return out
+
+
+def _th_prev_maps(prev: pd.DataFrame, prev_names: list) -> dict:
+  """上一期计数映射（调整意图/园区/专业），给 mom_decomp 补 prev。"""
+  prev_intent: dict = {}
+  for text in prev_names:
+    lab = _intent_of(text)
+    prev_intent[lab] = prev_intent.get(lab, 0) + 1
+  prev_park: dict = {}
+  space = _space_column(prev)
+  if space and space in prev.columns:
+    prev_park = {str(k): int(v) for k, v in prev[space].value_counts().items()}
+  prev_specialty: dict = {}
+  if 'specialty' in prev.columns:
+    for value, n in prev['specialty'].value_counts().items():
+      label = SPECIALTY_LABEL.get(int(value), f'专业{int(value)}')
+      prev_specialty[label] = prev_specialty.get(label, 0) + int(n)
+  return {'调整意图': prev_intent, '园区': prev_park, '专业': prev_specialty}
+
+
+def _th_mix_shift_inputs(intent: dict, park: list, specialty: list) -> list:
+  """mix_shift 的 dims（本期行自带 prev 键，`_mix_shift` 会读它当基准）。"""
+  return [
+    ('调整意图', intent.get('rows') or []),
+    ('园区', park or []),
+    ('专业', specialty or []),
+  ]
+
+
+def _th_mix_comp(df_cur, df_prev, park_rows, period):
+  """100% 构成对比矩阵：段＝调整意图，行＝各园区（全国）或上期/本期（单园区）。"""
+  def _segs(frame):
+    if frame is None or 'projectName' not in getattr(frame, 'columns', ()):
+      return []
+    return [_intent_of(_normalize_text(v)) for v in frame['projectName']]
+
+  cur_seg = _segs(df_cur)
+  prev_seg = _segs(df_prev)
+  if not cur_seg:
+    return [], [], []
+  present = set(cur_seg) | set(prev_seg)
+  labels = [lab for lab in INTENT_LABELS if lab in present]
+  if not labels:
+    return [], [], []
+  rows = [str(p['name']) for p in (park_rows or [])]
+  if len(rows) >= 2 and 'companyName' in df_cur.columns:
+    cur_park = df_cur['companyName'].astype(str).tolist()
+    if len(cur_park) == len(cur_seg):
+      return rows, labels, _mix_composition(cur_park, cur_seg, rows, labels)
+  first, second = ('上月', '本月') if period == 'monthly' else ('去年', '本年')
+  rows = [first, second]
+  row_vals = [first] * len(prev_seg) + [second] * len(cur_seg)
+  return rows, labels, _mix_composition(row_vals, prev_seg + cur_seg, rows, labels)
+
+
 def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> dict:
   """本期/上一期阈值单 → 报告需要的全部统计（确定性，可单测）。"""
   raw_cur = int(len(df_cur)) if df_cur is not None else 0
@@ -687,12 +782,43 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
                    if (window or {}).get('period') == 'weekly' else []),
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
-  # 月报专属维度（周报**不写这两个键**，输出逐字不变）
-  if (window or {}).get('period') == 'monthly':
+  # 周期专属维度（周报**不写这些键**，输出逐字不变）
+  period = (window or {}).get('period')
+  rate_specs = _th_rate_specs() if period in ('monthly', 'yearly') else []
+  if period == 'monthly':
     out['rhythm'] = _month_rhythm(trend, window, '单')
     out['mom_top'] = _mom_top(
       {'park': park, 'specialty': specialty, 'intent': intent},
       [('园区', 'park'), ('专业', 'specialty'), ('调整意图', 'intent')])
+    out['mix_shift'] = _mix_shift(
+      _th_mix_shift_inputs(intent, park, specialty), prev_total=prev_total)
+    prev_maps = _th_prev_maps(prev, prev_names)
+    mom_dims = {
+      dim: _with_prev(rows, prev_maps[dim])
+      for dim, rows in (('园区', park), ('调整意图', intent['rows']),
+                        ('专业', specialty))
+    }
+    primary = next((k for k in ('园区', '调整意图', '专业')
+                    if len(mom_dims[k]) >= 2), '调整意图')
+    out['mom_decomp'] = {
+      'cur_total': total, 'prev_total': prev_total, 'delta': total - prev_total,
+      'primary': primary,
+      'dims': {k: _delta_attribution(rows, total, prev_total)
+               for k, rows in mom_dims.items()},
+    }
+    out['week_metrics'] = {
+      'series': _week_series(df_cur, 'scheduledStartTime', window),
+      'rates': _week_rates(df_cur, 'scheduledStartTime', window, rate_specs),
+    }
+  elif period == 'yearly':
+    out['mix_shift'] = _mix_shift(
+      _th_mix_shift_inputs(intent, park, specialty), prev_total=prev_total)
+    ms = _month_series(df_cur, df_prev, 'scheduledStartTime', window)
+    ms['rates'] = _month_rates(
+      df_cur, 'scheduledStartTime', rate_specs, window)
+    out['month_series'] = ms
+    out['quarter_series'] = _quarter_series(
+      df_cur, df_prev, 'scheduledStartTime', window)
   return out
 
 
@@ -727,6 +853,24 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   # 图 1b 月内周节奏（工作日 vs 周末 日均）：仅月报有数据，周报直接跳过
   if stats.get('rhythm'):
     _draw_rhythm(stats['rhythm'], '01b_month_rhythm', plt, rz_save)
+
+  # 月报/年度专属图（按 stats 键存在与否门控，周报不画、图号不变）
+  if stats.get('mom_decomp'):
+    md = stats['mom_decomp']
+    rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
+    _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '单')
+  if stats.get('mix_shift'):
+    period = (stats.get('window') or {}).get('period')
+    rows, cols, pct = _th_mix_comp(
+      df_cur, df_prev, stats.get('park') or [], period)
+    if rows and cols:
+      _draw_mix_comp(rows, cols, pct, colors, '03b_mix_shift', plt, rz_save)
+  if stats.get('week_metrics'):
+    _draw_week_metrics(stats['week_metrics'], '02c_week_metrics', plt, rz_save)
+    _draw_cum_trend(stats['trend'], '02b_cum_trend', plt, rz_save, '单')
+  if stats.get('month_series'):
+    _draw_month_trend(stats['month_series'], '01b_month_trend', plt, rz_save, '单')
+    _draw_month_rates(stats['month_series'], '02c_month_rates', plt, rz_save)
 
   # 图 2 调整意图（本期 vs 上一期，哑铃图看变化方向）
   it = stats['intent']['rows']

@@ -121,7 +121,9 @@ _CAPS: tuple[Capability, ...] = (
     name='当前页面截图',
     description=(
       '对当前页面截图并保存为会话产物，返回 artifacts（url/name）。'
-      '要给用户看图时，用一行 <file url="…" name="…"/> 输出截图的 url/name。'
+      '要给用户看图时，用一行 <file url="…" name="…"/> 输出截图的 url/name'
+      '（带 url 须原样复制、禁止手改；也可只写 <file name="…"/> 交服务端解析，'
+      '或不写、由服务端自动补卡）。'
     ),
     params={'full_page': '可选：true 截整页、false 只截可视区（默认 false）'},
     category='page',
@@ -345,7 +347,11 @@ def _shape(action: str, data: dict, thread_id: str) -> dict:
     name = client._publish_png(thread_id, 'page_screenshot', image)
     url = _artifact_url(thread_id, name)
     page = data.get('page') or {}
-    note = '截图已生成。要展示给用户时，用一行 <file url="…" name="…"/> 输出 artifacts[0]。'
+    note = (
+      '截图已生成。要展示给用户时，用一行 <file url="…" name="…"/> 输出 artifacts[0]'
+      '（带 url 须原样复制、禁止手改；也可只写 <file name="…"/> 交服务端解析，'
+      '或不写、由服务端自动补卡）。'
+    )
     if data.get('image_truncated'):
       note += '（页面过长，截图仅覆盖可视区。）'
     return {
@@ -387,7 +393,9 @@ def _shape(action: str, data: dict, thread_id: str) -> dict:
         video = {'name': name, 'url': _artifact_url(thread_id, name), 'size': len(blob)}
 
     note = (
-      '关键帧已按时间生成；展示给用户时逐张用一行 <file url="…" name="…"/> 输出 artifacts。'
+      '关键帧已按时间生成；展示给用户时逐张用一行 <file url="…" name="…"/> 输出 artifacts'
+      '（带 url 须原样复制、禁止手改；也可只写 <file name="…"/> 交服务端解析，'
+      '或不写、由服务端自动补卡）。'
       '视频（webm）无音频、无鼠标指针，用户明确要视频时再输出 video。'
     )
     video_error = str(data.get('video_error') or '')

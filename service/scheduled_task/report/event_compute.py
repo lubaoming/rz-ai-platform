@@ -22,13 +22,17 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _bar_offsets, _bar_width,
-    _build_scorecard, _counts_by_label,
-    _date_axis, _day_str, _delta_text, _draw_rhythm, _draw_scorecard, _emit,
-    _human_minutes, _int_ticks, _legend_below, _matrix_counts, _month_rhythm,
-    _mom_attribution, _mom_top, _park_duration_extras, _park_level_extras, _parse_accept,
-    _pct, _pct_text, _peak_day_extras, _rate_score, _repeat_concentration,
-    _repeat_problems, _scale_score, _stacked_barh, _TIME_LADDER, _timeout_tiers,
-    _top_card, _window_trend,
+    _build_scorecard, _counts_by_label, _date_axis, _day_str, _delta_attribution,
+    _delta_text, _draw_cum_trend, _draw_mix_comp, _draw_mom_contrib,
+    _draw_month_rates, _draw_month_trend, _draw_rhythm, _draw_scorecard,
+    _draw_week_metrics, _dt_series, _emit, _human_minutes, _int_ticks,
+    _legend_below, _matrix_counts, _mix_composition, _mix_shift, _month_rates,
+    _month_rhythm, _month_series, _mom_attribution, _mom_top,
+    _park_duration_extras, _park_level_extras, _parse_accept, _pct, _pct_text,
+    _peak_day_extras, _quarter_series, _rate_score, _repeat_concentration,
+    _repeat_problems, _scale_score, _severity_colors, _stacked_barh,
+    _TIME_LADDER, _timeout_tiers, _top_card, _week_rates, _week_series,
+    _window_trend, _year_repeat_block,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入，无需 import
   pass
@@ -79,6 +83,114 @@ def _scores(metrics: dict, prev_total: int) -> dict:
     '处置质量': 100.0 - metrics['reject_rate'],
     '重复管控': 100.0 - metrics['repeat_rate'],
   }
+
+
+def _event_rate_specs(df, repeat_names):
+  """月报/年度关键率值：(名称, fn(sub) → 0~100)。
+
+  重复率的分母＝该子集单量；分子＝名称落在**整期**重复簇里的单数（先整期聚类再逐桶占比）。
+  """
+  cols = getattr(df, 'columns', ())
+  has_name = 'projectName' in cols
+
+  def _timeout_rate(sub):
+    _, tos = _parse_accept(sub)
+    valid = [t for t in tos if t is not None]
+    if not valid:
+      return None
+    return _pct(sum(1 for t in valid if t), len(valid))
+
+  def _reject_rate(sub):
+    if 'status' not in getattr(sub, 'columns', ()):
+      return None
+    return _pct(int((sub['status'] == 2).sum()), len(sub))
+
+  def _repeat_rate(sub):
+    if not has_name:
+      return None
+    names = sub['projectName'].astype(str).str.strip()
+    return _pct(int(names.isin(repeat_names).sum()), len(sub))
+
+  return [('验收超时率', _timeout_rate), ('驳回率', _reject_rate),
+          ('重复率', _repeat_rate)]
+
+
+def _with_prev(rows, prev_map):
+  """本期行补上一期计数（上一期有、本期没有的项目补 0 行，避免漏项）。"""
+  out, seen = [], set()
+  for row in rows or []:
+    name = str(row.get('label', row.get('name', '')) or '')
+    if not name or name in seen:
+      continue
+    seen.add(name)
+    out.append({'label': name, 'count': int(row.get('count', 0) or 0),
+                'prev': int((prev_map or {}).get(name, 0) or 0)})
+  for name in sorted(prev_map or {}):
+    if name not in seen and int(prev_map[name] or 0) > 0:
+      out.append({'label': name, 'count': 0, 'prev': int(prev_map[name])})
+  return out
+
+
+def _mix_shift_inputs(df_prev, level, park, specialty):
+  """(mix_shift 的 dims, mom_decomp 的上一期计数映射)。"""
+  cols = getattr(df_prev, 'columns', ())
+  prev_level = ({str(r['label']): int(r['count'])
+                 for r in (_counts_by_label(df_prev['level'])
+                           if 'level' in cols else [])})
+  prev_park = ({str(k): int(v) for k, v in
+                df_prev['companyName'].value_counts().items()}
+               if 'companyName' in cols else {})
+  prev_specialty = ({SPECIALTY_LABEL.get(k, str(k)): int(v) for k, v in
+                     df_prev['specialty'].value_counts().items()}
+                    if 'specialty' in cols else {})
+  dims = [
+    ('等级', level, [{'label': k, 'count': v} for k, v in prev_level.items()]),
+    ('园区', park, [{'name': k, 'count': v} for k, v in prev_park.items()]),
+    ('专业', specialty,
+     [{'label': k, 'count': v} for k, v in prev_specialty.items()]),
+  ]
+  return dims, {'级别': prev_level, '园区': prev_park, '专业': prev_specialty}
+
+
+def _level_colors(labels):
+  """等级标签 → 严重度色（0 级最高=最暖红，数字越大越冷蓝）。"""
+  palette = _severity_colors(5)
+  out = []
+  for lab in labels:
+    text = str(lab)[:-1] if str(lab).endswith('级') else str(lab)
+    try:
+      idx = int(text)
+    except ValueError:
+      idx = 0
+    out.append(palette[min(max(idx, 0), len(palette) - 1)])
+  return out
+
+
+def _mix_comp(df_cur, df_prev, level_rows, park_rows, period):
+  """100% 构成对比矩阵：全国口径行＝各园区（按单量降序），单园区行＝上期/本期。"""
+  def _segs(frame):
+    if frame is None or 'level' not in getattr(frame, 'columns', ()):
+      return []
+    return [f'{int(v)}级' if pd.notna(v) else '' for v in frame['level']]
+
+  labels = sorted((str(r['label']) for r in (level_rows or [])
+                   if str(r['label']).endswith('级')
+                   and str(r['label'])[:-1].isdigit()),
+                  key=lambda s: int(s[:-1]))
+  cur_seg = _segs(df_cur)
+  if not labels or not cur_seg:
+    return [], [], []
+  rows = [str(p['name']) for p in (park_rows or [])]
+  if len(rows) >= 2 and 'companyName' in df_cur.columns:
+    row_vals = df_cur['companyName'].astype(str).tolist()
+    seg_vals = cur_seg
+  else:
+    first, second = ('上月', '本月') if period == 'monthly' else ('去年', '本年')
+    rows = [first, second]
+    prev_seg = _segs(df_prev)
+    row_vals = [first] * len(prev_seg) + [second] * len(cur_seg)
+    seg_vals = prev_seg + cur_seg
+  return rows, labels, _mix_composition(row_vals, seg_vals, rows, labels)
 
 
 def _level_dur_bin(minutes: float) -> str:
@@ -409,12 +521,48 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     # 样本过少（一两条）：不出图、也不写图表解析 —— 章节仍以表格呈现
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
-  # 月报专属维度（周报**不写这两个键**，输出逐字不变）
-  if (window or {}).get('period') == 'monthly':
+  # 周期专属维度（周报**不写这些键**，输出逐字不变）
+  period = (window or {}).get('period')
+  rate_specs = (
+    _event_rate_specs(df_cur, {r['name'] for r in repeat})
+    if period in ('monthly', 'yearly') else [])
+  if period == 'monthly':
     out['rhythm'] = _month_rhythm(trend, window, '起')
     out['mom_top'] = _mom_top(
       {'level': level, 'park': park, 'specialty': specialty},
       [('级别', 'level'), ('园区', 'park'), ('专业', 'specialty')])
+    dims, prev_maps = _mix_shift_inputs(df_prev, level, park, specialty)
+    out['mix_shift'] = _mix_shift(dims, prev_total=prev_total)
+    mom_dims = {
+      dim: _with_prev(rows, prev_maps[dim])
+      for dim, rows in (('级别', level), ('园区', park), ('专业', specialty))
+    }
+    primary = next((k for k in ('园区', '级别', '专业')
+                    if len(mom_dims[k]) >= 2), '级别')
+    out['mom_decomp'] = {
+      'cur_total': total, 'prev_total': prev_total, 'delta': total - prev_total,
+      'primary': primary,
+      'dims': {k: _delta_attribution(rows, total, prev_total)
+               for k, rows in mom_dims.items()},
+    }
+    out['week_metrics'] = {
+      'series': _week_series(df_cur, 'occurrenceTime', window),
+      'rates': _week_rates(df_cur, 'occurrenceTime', window, rate_specs),
+    }
+  elif period == 'yearly':
+    dims, _ = _mix_shift_inputs(df_prev, level, park, specialty)
+    out['mix_shift'] = _mix_shift(dims, prev_total=prev_total)
+    ms = _month_series(df_cur, df_prev, 'occurrenceTime', window)
+    ms['rates'] = _month_rates(df_cur, 'occurrenceTime', rate_specs, window)
+    out['month_series'] = ms
+    out['quarter_series'] = _quarter_series(
+      df_cur, df_prev, 'occurrenceTime', window)
+    dt_cur = (_dt_series(df_cur['occurrenceTime'])
+              if 'occurrenceTime' in df_cur.columns else None)
+    names_cur = (df_cur['projectName'].astype(str).str.strip()
+                 if 'projectName' in df_cur.columns else None)
+    out['year_repeat'] = _year_repeat_block(
+      dt_cur, names_cur, repeat, total, repeat_rate=quality['repeat_rate'])
   return out
 
 
@@ -458,9 +606,27 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   if stats.get('rhythm'):
     _draw_rhythm(stats['rhythm'], '01b_month_rhythm', plt, rz_save)
 
+  # 月报/年度专属图（按 stats 键存在与否门控，周报不画、图号不变）
+  if stats.get('mom_decomp'):
+    md = stats['mom_decomp']
+    rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
+    _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '起')
+  if stats.get('mix_shift'):
+    period = (stats.get('window') or {}).get('period')
+    rows, cols, pct = _mix_comp(
+      df_cur, df_prev, stats.get('level') or [], stats.get('park') or [], period)
+    _draw_mix_comp(rows, cols, pct, _level_colors(cols), '03b_mix_shift',
+                   plt, rz_save)
+  if stats.get('week_metrics'):
+    _draw_week_metrics(stats['week_metrics'], '02c_week_metrics', plt, rz_save)
+    _draw_cum_trend(stats['trend'], '02b_cum_trend', plt, rz_save, '起')
+  if stats.get('month_series'):
+    _draw_month_trend(stats['month_series'], '01b_month_trend', plt, rz_save, '起')
+    _draw_month_rates(stats['month_series'], '02c_month_rates', plt, rz_save)
+
   # 图 2 事件级别分布：**单序列统一主色**（一张图一个颜色是惯例，参考报告亦然；
   # 逐根换色会显得花）
-  fig, ax = plt.subplots()
+  fig, ax = plt.subplots(figsize=(8.2, 4.8))
   ax.bar([r['label'] for r in stats['level']], [r['count'] for r in stats['level']],
          width=_bar_width(len(stats['level'])), color=_MAIN)
   ax.set_xlabel('事件级别'), ax.set_ylabel('工单量')
@@ -473,7 +639,7 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   # 档位多时既要靠**色相**拉开，又要保持「快→慢」的方向感（蓝/青＝快，橙/红＝慢）。
   ld = stats.get('level_duration') or {}
   if ld.get('levels') and ld.get('bins') and any(any(r) for r in ld.get('matrix') or []):
-    fig, ax = plt.subplots(figsize=(9.4, max(2.6, 0.52 * len(ld['levels']) + 1.6)))
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
     ladder = [_TIME_LADDER[j % len(_TIME_LADDER)] for j in range(len(ld['bins']))]
     _stacked_barh(ax, ld['levels'], ld['bins'], ld['matrix'], ladder,
                   ncol=len(ld['bins']))
@@ -541,20 +707,25 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     fig.colorbar(im, ax=ax, label='工单量')
     _emit(fig, '07_dc_level', plt, rz_save)
 
-  # 图 7 验收时长分布（按事件级别）
+  # 图 7 验收时长分布（按事件级别）：按全体最大值统一换算量纲（阈值同 `_human_minutes`：
+  # <60 分钟 / <48h 小时 / 否则天），几千分钟的纵轴读者不用自己换算
   by_level = stats['accept'].get('by_level') or {}
   groups = [k for k in sorted(by_level) if by_level[k]]
   if groups:
-    fig, ax = plt.subplots()
+    peak = max(max(by_level[k]) for k in groups)
+    divisor, unit = ((60.0, '小时') if peak >= 60 else (1.0, '分钟'))
+    if peak >= 2880:
+      divisor, unit = 1440.0, '天'
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
     # 统一浅蓝箱体 + 深蓝中位线：级别已由横轴标签区分，不必再逐组换色（参考报告的克制做法）
-    ax.boxplot([by_level[k] for k in groups], patch_artist=True,
+    ax.boxplot([[v / divisor for v in by_level[k]] for k in groups], patch_artist=True,
                boxprops={'facecolor': '#d6e6f4', 'edgecolor': _MAIN},
                medianprops={'color': _MAIN, 'linewidth': 1.8},
                whiskerprops={'color': _MAIN}, capprops={'color': _MAIN},
                flierprops={'markerfacecolor': 'none', 'markeredgecolor': _ACCENT,
                            'markersize': 5})
     ax.set_xticks(range(1, len(groups) + 1)), ax.set_xticklabels(groups)
-    ax.set_xlabel('事件级别'), ax.set_ylabel('验收时长（分钟）')
+    ax.set_xlabel('事件级别'), ax.set_ylabel(f'验收时长（{unit}）')
     _emit(fig, '08_accept_box', plt, rz_save)
 
 

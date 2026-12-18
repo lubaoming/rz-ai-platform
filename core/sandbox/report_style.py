@@ -76,9 +76,9 @@ h1 { font-size: 19pt; color: #134b70; margin: 0 0 4px 0;
 h2 { font-size: 13pt; color: #134b70; margin: 0 0 8px 0; padding-bottom: 6px;
      border-bottom: 1px solid #eef4fa; bookmark-level: 1; }
 
-/* 附录（周报逐单详情等长表）：单独起页；**不设 break-inside: avoid** —— 上百行必然
-   跨页，表头由 WeasyPrint 自动重复。书签与目录页码沿用上面的 h2 / target-counter。 */
-.appendix { page-break-before: always; break-before: page; }
+/* 附录（周报逐单详情等长表）：**接排、不强制起页**（2026-12-17 修空白页：强制分页会把
+   前一章末尾被拆开的 `.callout` 第 3 条单独挤成一整页空白）。**不设 break-inside: avoid**
+   —— 上百行必然跨页，表头由 WeasyPrint 自动重复。书签与目录页码沿用 h2 / target-counter。 */
 
 /* 目录（与封面同页，之后强制分页）：条目点击跳转到对应章节；
    页码由 `target-counter` 按章节锚点自动补，点线用 `leader()` 撑开 —— 加章不用改这里。
@@ -141,6 +141,32 @@ td.nw { white-space: nowrap; }
 .sum-panel { background: #f4faf7; border-left: 3px solid #2a9d6e; border-radius: 4px;
              padding: 8px 12px; margin: 6px 0 12px 0; }
 .sum-panel p { margin: 3px 0; font-size: 10.5pt; color: #22303f; }
+.sum-panel ul { margin: 4px 0 4px 18px; padding: 0; }
+.sum-panel li { font-size: 10.5pt; color: #22303f; margin: 3px 0; }
+
+/* 「综合评价与改进方向」整章视觉区分（用户 2026-12-17）：深蓝标题带 + 浅蓝章底 + 顶部粗边，
+   与其余白底细边章节区分开。段小标题左侧色条区分「总评/趋势/结论（深蓝）/ 核心优势（绿）/
+   重点改进（橙）」；综合总评/综合结论用浅蓝面板、核心优势保留绿面板。 */
+.section.eval { background: #f8fbfe; border: 1px solid #cfe0ef; border-top: 4px solid #134b70;
+                padding: 0 15px 15px 15px; }
+.section.eval h2 { background: #134b70; color: #ffffff; margin: 0 -15px 14px -15px;
+                   padding: 11px 15px; border-radius: 9px 9px 0 0; border-bottom: none; font-size: 13pt; }
+.section.eval .panel-head { border-left: 4px solid #134b70; padding-left: 9px; margin: 14px 0 6px 0; }
+.section.eval .panel-head.ph-green { border-left-color: #2a9d6e; color: #1f7a55; }
+.section.eval .panel-head.ph-orange { border-left-color: #d98c2a; color: #b3701f; }
+.section.eval .sum-panel { background: #eef5fb; border-left-color: #134b70; }
+.section.eval .sum-panel.green { background: #f4faf7; border-left-color: #2a9d6e; }
+
+/* 「重点改进方向」与「趋势参考」两张紧凑表（浅底深字，沿用 RZ 表头口径） */
+.act-table { width: 100%; border-collapse: collapse; font-size: 9.5pt; margin: 4px 0 6px 0; }
+.act-table th { background: #eaf1fa; color: #134b70; font-weight: 700; text-align: left;
+                padding: 6px 8px; }
+.act-table.improve th { background: #fdf3e6; color: #b3701f; }
+.act-table td { padding: 6px 8px; vertical-align: top; border-top: 1px solid #e6eef7; }
+.act-table td.dir { font-weight: 700; color: #134b70; }
+.act-table .meta { display: block; font-size: 8.5pt; color: #6b7a8d; font-weight: 400;
+                   margin-top: 2px; }
+.act-table td.eta { white-space: nowrap; }
 
 /* 「综合评价与改进方向」的行动计划：按优先级分档；P0 用橙黄标记（左侧色条 + 极淡底），一眼看出轻重 */
 .act-group { margin: 4px 0 12px 0; border-radius: 4px; }
@@ -160,9 +186,11 @@ td.nw { white-space: nowrap; }
 
 /* 说明块：浅蓝底 + 蓝色左边框（参考件的「计算明细」样式） */
 .callout { background: #e9f3fa; border-left: 3px solid #2d7fb9; border-radius: 4px;
-           padding: 7px 10px; font-size: 9.5pt; margin: 8px 0; }
+           padding: 7px 10px; font-size: 9.5pt; margin: 8px 0;
+           page-break-inside: avoid; break-inside: avoid; }
 .callout p { margin: 3px 0; }
 .callout ul { margin: 3px 0 3px 16px; }
+.callout a.appendix-link { color: #134b70; font-weight: 700; text-decoration: underline; }
 .note { font-size: 9pt; color: #6b7a8d; }
 '''
 

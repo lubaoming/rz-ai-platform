@@ -22,7 +22,8 @@
 from service.scheduled_task.report import highlights as H
 from service.scheduled_task.report import risks as R
 from service.scheduled_task.report.spec import (
-  BREAKDOWN_SPEC, CHANGE_SPEC, EVENT_SPEC, QUESTION_SPEC, THRESHOLD_SPEC,
+  BREAKDOWN_SPEC, CHANGE_SPEC, EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC,
+  QUESTION_SPEC, THRESHOLD_SPEC,
 )
 
 
@@ -328,6 +329,117 @@ def test_thresholds_match_risks_boundary():
     overall = R.evaluate(stats, spec)['overall']
     assert overall in ('高', '中'), (spec.ticket, stats, overall)
     assert word not in ''.join(_sent(stats, None, spec)), (spec.ticket, stats)
+
+
+def _yearly_stats(**extra) -> dict:
+  base = {
+    'window': {'period': 'yearly'},
+    'total': 100, 'prev_total': 110,
+    'mom': {'prev_total': 110, 'delta': -10, 'pct': -9.1},
+  }
+  base.update(extra)
+  return base
+
+
+def test_yearly_months_sentence():
+  ms = {'labels': [f'{m}月' for m in range(1, 13)],
+        'cur': [5, 3, 8, 9, 10, 12, 11, 20, 9, 6, 4, 3],
+        'peaks': [{'label': '8月', 'count': 20}],
+        'troughs': [{'label': '2月', 'count': 3}],
+        'zero_months': ['12月']}
+  got = _sent(_yearly_stats(month_series=ms), None, EVENT_YEARLY_SPEC)
+  month_line = [s for s in got if s.startswith('全年月度分布')]
+  assert month_line == [
+    '全年月度分布有明显起伏，峰值 8月 20 起，谷值 2月 3 起，另有 1 个月零单（12月）'], got
+  # 没有峰谷（全平/单月）但有零单 → 只说零单
+  flat = {'labels': ['1月', '2月'], 'cur': [0, 3], 'zero_months': ['1月']}
+  got = _sent(_yearly_stats(month_series=flat), None, EVENT_YEARLY_SPEC)
+  assert any(s.startswith('全年有 1 个月零单') for s in got), got
+  # 完全没有月度数据 → 不出句
+  got = _sent(_yearly_stats(), None, EVENT_YEARLY_SPEC)
+  assert not any('月度' in s or '零单' in s for s in got), got
+
+
+def test_yearly_quarters_sentence():
+  qs = {'labels': ['Q1', 'Q2', 'Q3', 'Q4'], 'cur': [20, 30, 25, 15]}
+  got = _sent(_yearly_stats(quarter_series=qs), None, EVENT_YEARLY_SPEC)
+  assert any(s == '季度走势上 Q2 最高（30 起），Q4 最低（15 起）' for s in got), got
+  even = {'labels': ['Q1', 'Q2', 'Q3', 'Q4'], 'cur': [25, 25, 25, 25]}
+  got = _sent(_yearly_stats(quarter_series=even), None, EVENT_YEARLY_SPEC)
+  assert any(s == '4 个季度单量均衡，各季度均为 25 起' for s in got), got
+  assert not any('季度' in s for s in _sent(_yearly_stats(), None, EVENT_YEARLY_SPEC))
+
+
+def test_yearly_mix_sentence():
+  mix = {'movers': [
+    {'维度': '专业', '项目': '供配电', '本期': 50, '上期': 40,
+     '本期占比': 50, '上期占比': 40, '占比变化': 10.0, '增减': 10},
+    {'维度': '专业', '项目': '制冷', '本期': 10, '上期': 20,
+     '本期占比': 10, '上期占比': 20, '占比变化': -10.0, '增减': -10},
+  ]}
+  got = _sent(_yearly_stats(mix_shift=mix), None, EVENT_YEARLY_SPEC)
+  line = [s for s in got if s.startswith('结构上')]
+  assert line == [
+    '结构上，专业「供配电」占比提升最多（+10 个百分点，本期 50%／去年 40%）；'
+    '专业「制冷」占比下降最多（-10 个百分点，本期 10%／去年 20%）'], got
+  # 全是正向变化 → 只说提升那项，不硬凑「下降」
+  only_up = {'movers': [mix['movers'][0]]}
+  got = _sent(_yearly_stats(mix_shift=only_up), None, EVENT_YEARLY_SPEC)
+  assert len([s for s in got if s.startswith('结构上')]) == 1, got
+  # 无去年（占比变化 None）→ 不出句
+  no_prev = {'movers': [{'维度': '专业', '项目': '供配电', '占比变化': None}]}
+  assert not any('结构上' in s for s in _sent(
+    _yearly_stats(mix_shift=no_prev), None, EVENT_YEARLY_SPEC))
+
+
+def test_yearly_repeat_sentence():
+  yr = {'long_term': [{'name': '压缩机高温', 'count': 7, 'months': 4}],
+        'long_term_n': 1, 'class_n': 12, 'top10_share': 33.3}
+  got = _sent(_yearly_stats(year_repeat=yr), None, EVENT_YEARLY_SPEC)
+  line = [s for s in got if s.startswith('全年跨月反复')]
+  assert line == [
+    '全年跨月反复（≥3 个月）的重复类目 1 类，最突出的是「压缩机高温」（7 起，跨 4 个月），'
+    '重复类目 Top10 合计占全年单量 33.3%'], got
+  zero = {'long_term': [], 'long_term_n': 0, 'class_n': 3, 'top10_share': None}
+  got = _sent(_yearly_stats(year_repeat=zero), None, EVENT_YEARLY_SPEC)
+  assert any(s.startswith('全年未出现跨月长期反复') for s in got), got
+  assert not any('长期反复' in s for s in _sent(_yearly_stats(), None, EVENT_YEARLY_SPEC))
+
+
+def test_yearly_sentence_cap_is_eight_and_yearly_only():
+  """年度上限 8 句；同一份 stats 用月报 spec 仍是 5 句且不含年度专属句。"""
+  stats = _yearly_stats(
+    daily_avg=0.3,
+    scorecard={'rows': [{'维度': '处理时效', '本期': 90}]},
+    quality={'repeat_n': 2, 'repeat_rate': 2},
+    level=[{'label': '1级', 'count': 2}, {'label': '2级', 'count': 4},
+           {'label': '3级', 'count': 60}, {'label': '4级', 'count': 34}],
+    month_series={'labels': ['1月', '2月'], 'cur': [50, 50],
+                  'peaks': [{'label': '1月', 'count': 50}],
+                  'troughs': [{'label': '2月', 'count': 50}], 'zero_months': []},
+    quarter_series={'labels': ['Q1', 'Q2'], 'cur': [60, 40]},
+    mix_shift={'movers': [{'维度': '专业', '项目': '供配电', '本期': 50, '上期': 40,
+                           '本期占比': 50, '上期占比': 40, '占比变化': 10, '增减': 10}]},
+    year_repeat={'long_term': [{'name': '压缩机高温', 'count': 7, 'months': 4}],
+                 'long_term_n': 1, 'class_n': 3},
+  )
+  yearly = _sent(stats, None, EVENT_YEARLY_SPEC)
+  assert len(yearly) == 8, yearly
+  assert any(s.startswith('全年月度分布') for s in yearly), yearly
+  assert any(s.startswith('季度走势上') for s in yearly), yearly
+  assert any(s.startswith('结构上') for s in yearly), yearly
+  assert any(s.startswith('全年跨月反复') for s in yearly), yearly
+  # 每句仍含数字
+  for s in yearly:
+    assert any(ch.isdigit() for ch in s), s
+  # 月报 spec + 月度窗口：不判年度，上限 5 句，无年度专属句
+  monthly_stats = dict(stats)
+  monthly_stats['window'] = {'period': 'monthly'}
+  monthly = _sent(monthly_stats, None, EVENT_MONTHLY_SPEC)
+  assert 0 < len(monthly) <= 5, monthly
+  joined = ''.join(monthly)
+  for marker in ('全年月度分布', '季度走势', '结构上', '全年跨月反复'):
+    assert marker not in joined, (marker, monthly)
 
 
 def main() -> int:

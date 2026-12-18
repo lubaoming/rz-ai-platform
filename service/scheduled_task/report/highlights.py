@@ -53,6 +53,9 @@ _MIN_REJECT = 10
 _MIN_SPECIFIC_PCT = 60
 _MAX_SCORE_ROWS = 2
 _MAX_SENTENCES = 5
+# 年度报告一年一次：除 11 类通用句外再补 4 类年度专属句（月度节奏/季度走势/结构迁移/长期反复），
+# 上限提到 8 句（周报/月报仍 5 句，逐字不变）
+_MAX_SENTENCES_YEARLY = 8
 # 「规模控制」是单量方向的分数化表达，与「单量规模」同源，重复列等于同一个成绩说两遍
 _SKIP_DIMS = ('规模控制',)
 _EFFICIENCY_DIMS = ('响应时效', '处理时效')   # 事件用前者，故障/问题等用后者
@@ -379,8 +382,117 @@ def _say_detail_fill(details: dict | None) -> str:
   return f'处置总结 {_t(n)} 单全部填写，其中带具体依据的单占 {_t(pct)}%'
 
 
+def _is_yearly(stats: dict, spec) -> bool:
+  """年度报告判据：`spec.period` 或 `stats.window.period` 任一为 yearly。"""
+  return (getattr(spec, 'period', '') == 'yearly'
+          or (stats.get('window') or {}).get('period') == 'yearly')
+
+
+def _say_year_months(stats: dict, spec) -> str:
+  """全年月度节奏：峰值月 / 谷值月 / 零单月（仅年度报告，读 `month_series`）。"""
+  ms = stats.get('month_series') or {}
+  peaks, troughs = ms.get('peaks') or [], ms.get('troughs') or []
+  zero = [str(z) for z in (ms.get('zero_months') or [])]
+  if not peaks or not troughs:
+    if zero:
+      return f'全年有 {len(zero)} 个月零单（{"、".join(zero)}）'
+    return ''
+  unit = getattr(spec, 'count_unit', '起')
+
+  def _extreme(rows: list[dict]) -> str:
+    labels = '、'.join(str(r.get('label') or '') for r in rows)
+    count = rows[0].get('count')
+    if len(rows) > 1:
+      return f'{labels}并列 {_t(count)} {unit}'
+    return f'{labels} {_t(count)} {unit}'
+
+  tail = f'，另有 {len(zero)} 个月零单（{"、".join(zero)}）' if zero else ''
+  return (f'全年月度分布有明显起伏，峰值 {_extreme(peaks)}，'
+          f'谷值 {_extreme(troughs)}{tail}')
+
+
+def _say_year_quarters(stats: dict, spec) -> str:
+  """季度走势：单量最高 / 最低季度（仅年度报告，读 `quarter_series`）。"""
+  qs = stats.get('quarter_series') or {}
+  labels = [str(x) for x in (qs.get('labels') or [])]
+  raw = qs.get('cur') or []
+  if len(labels) < 2 or len(raw) < len(labels):
+    return ''
+  cur = [int(n or 0) for n in raw[:len(labels)]]
+  if not sum(cur):
+    return ''
+  hi, lo = max(cur), min(cur)
+  unit = getattr(spec, 'count_unit', '起')
+  if hi == lo:
+    return f'{len(labels)} 个季度单量均衡，各季度均为 {hi} {unit}'
+  best = [lbl for lbl, n in zip(labels, cur) if n == hi]
+  worst = [lbl for lbl, n in zip(labels, cur) if n == lo]
+  return (f'季度走势上 {"、".join(best)} 最高（{hi} {unit}），'
+          f'{"、".join(worst)} 最低（{lo} {unit}）')
+
+
+def _signed_pp(value) -> str:
+  """带符号百分点变化：「+2.5」「-6.7」（整数值不带小数，负零归 0）。"""
+  num = round(float(value), 1)
+  if num == 0:
+    num = 0.0
+  text = f'{num:+.1f}'
+  if text.endswith('.0'):
+    text = text[:-2]
+  return text
+
+
+def _say_year_mix(stats: dict, spec) -> str:
+  """结构迁移：占比较去年变化最大（增/减各取一项）的维度项目（仅年度报告，读 `mix_shift`）。"""
+  movers = [m for m in ((stats.get('mix_shift') or {}).get('movers') or [])
+            if m.get('占比变化') is not None and _num(m.get('占比变化')) is not None]
+  if not movers:
+    return ''
+  up = max(movers, key=lambda m: _num(m.get('占比变化')))
+  down = min(movers, key=lambda m: _num(m.get('占比变化')))
+
+  def _text(row: dict, word: str) -> str:
+    return (f'{row.get("维度", "")}「{row.get("项目", "")}」占比{word}最多'
+            f'（{_signed_pp(row["占比变化"])} 个百分点，'
+            f'本期 {_t(_num(row.get("本期占比")) or 0)}%／'
+            f'去年 {_t(_num(row.get("上期占比")) or 0)}%）')
+
+  parts = []
+  if _num(up.get('占比变化')) > 0:
+    parts.append(_text(up, '提升'))
+  if _num(down.get('占比变化')) < 0 and down is not up:
+    parts.append(_text(down, '下降'))
+  if not parts:
+    return ''
+  return '结构上，' + '；'.join(parts)
+
+
+def _say_year_repeat(stats: dict, spec) -> str:
+  """长期反复：跨月 ≥3 个月的重复类目数量与最突出类目（仅年度报告，读 `year_repeat`）。"""
+  yr = stats.get('year_repeat') or {}
+  if not yr:
+    return ''
+  lt = list(yr.get('long_term') or [])
+  n = _num(yr.get('long_term_n'))
+  if n is None:
+    n = len(lt)
+  if not lt:
+    if not n:
+      return '全年未出现跨月长期反复的重复类目（跨月 ≥3 个月且全年 ≥3 次的类目为 0 类）'
+    return ''
+  top = lt[0]
+  unit = getattr(spec, 'count_unit', '起')
+  tail = ''
+  share = _num(yr.get('top10_share'))
+  if share is not None and (_num(yr.get('class_n')) or 0) > 10:
+    tail = f'，重复类目 Top10 合计占全年单量 {_t(share)}%'
+  return (f'全年跨月反复（≥3 个月）的重复类目 {_t(n)} 类，'
+          f'最突出的是「{top.get("name", "")}」'
+          f'（{_t(top.get("count"))} {unit}，跨 {_t(top.get("months"))} 个月）{tail}')
+
+
 def _sentences(stats: dict, details: dict | None, spec) -> list[str]:
-  """按固定顺序拼句，去重后截到 `_MAX_SENTENCES` 句。"""
+  """按固定顺序拼句，去重后截到上限（周报/月报 5 句，年度 8 句）。"""
   risk = _say_risk(details)
   closed = '' if risk else _say_closed(stats, spec)
   seq = [
@@ -396,7 +508,17 @@ def _sentences(stats: dict, details: dict | None, spec) -> list[str]:
     '' if risk else _say_entry_lag(stats, spec),
     _say_detail_fill(details),
   ]
-  return [s for s in seq if s][:_MAX_SENTENCES]
+  yearly = _is_yearly(stats, spec)
+  if yearly:
+    # 年度专属 4 类（不是率值句，risk 命中时也保留）
+    seq += [
+      _say_year_months(stats, spec),
+      _say_year_quarters(stats, spec),
+      _say_year_mix(stats, spec),
+      _say_year_repeat(stats, spec),
+    ]
+  limit = _MAX_SENTENCES_YEARLY if yearly else _MAX_SENTENCES
+  return [s for s in seq if s][:limit]
 
 
 def evaluate(stats: dict, details: dict | None, spec) -> dict:

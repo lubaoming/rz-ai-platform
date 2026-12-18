@@ -302,6 +302,39 @@ def _delete_recalled(chat_id: str, message_ids: list[str]) -> int:
   return deleted
 
 
+async def _pull_query_chats(query_chats: dict[str, str], since_for, end: int, *,
+                            set_watermark: bool, label: str) -> int:
+  """仅查询群：拉取入库供 `group_message_search` 检索。
+
+  强制 `kind='other'`、`cluster=None`，**不调模型补抽、不触发告警匹配**——除了
+  「群消息可查」之外不接入任何业务（统计/匹配只认 sos/first，变更走独立表）。
+  """
+  inserted = 0
+  for name, chat_id in query_chats.items():
+    since = since_for(chat_id)
+    try:
+      messages, recalled = await feishu.fetch_messages(chat_id, since, end)
+    except Exception as e:
+      logger.warning('[Incident] %s拉取查询群消息失败 name=%s chat=%s: %s',
+                     label, name, chat_id, e)
+      continue
+    for message in messages:
+      message['kind'] = 'other'
+      message['cluster'] = None
+    try:
+      inserted += source.save_reports(messages)
+    except Exception as e:
+      logger.warning('[Incident] %s写入查询群消息失败 name=%s: %s', label, name, e)
+      continue
+    deleted = _delete_recalled(chat_id, recalled)
+    if set_watermark:
+      _set_watermark(chat_id, end)
+    logger.info('[Incident] %s查询群 name=%s 起点 %s 拉取 %d 条（新增 %d，撤回 %d）',
+                label, name, time.strftime('%m-%d %H:%M', time.localtime(since)),
+                len(messages), inserted, deleted)
+  return inserted
+
+
 async def sync_range(start_s: int, end_s: int | None = None, *,
                      backfill: bool = False) -> int:
   """同步 [start_s, end_s) 的通报并补匹配；返回新入库条数。
@@ -312,8 +345,9 @@ async def sync_range(start_s: int, end_s: int | None = None, *,
   schema.ensure_reports_schema(settings.DCIM_PG_DSN)
   end = int(end_s or time.time())
   chats = await feishu.resolve_park_chats()
-  if not chats:
-    logger.info('[Incident] 未配置园区群（INCIDENT_FEISHU_PARK_CHATS），跳过同步')
+  query_chats = feishu.query_chat_map()
+  if not chats and not query_chats:
+    logger.info('[Incident] 未配置园区群（INCIDENT_FEISHU_PARK_CHATS）或仅查询群，跳过同步')
     return 0
 
   inserted = 0
@@ -339,6 +373,14 @@ async def sync_range(start_s: int, end_s: int | None = None, *,
     deleted = _delete_recalled(chat_id, recalled)
     logger.info('[Incident] park=%s 拉取 %d 条（新增 %d，撤回 %d）',
                 park, len(messages), inserted, deleted)
+
+  if query_chats:
+    def _since(chat_id: str) -> int:
+      latest = None if backfill else source.latest_report_time(chat_id)
+      return max(int(start_s), (latest or 0) - _OVERLAP_SECONDS)
+
+    inserted += await _pull_query_chats(
+      query_chats, _since, end, set_watermark=False, label='同步')
 
   await match_pending()
   return inserted
@@ -390,8 +432,9 @@ async def sync_gaps(cap_seconds: int) -> int:
   """
   schema.ensure_reports_schema(settings.DCIM_PG_DSN)
   chats = await feishu.resolve_park_chats()
-  if not chats:
-    logger.info('[Incident] 未配置园区群（INCIDENT_FEISHU_PARK_CHATS），跳过回补')
+  query_chats = feishu.query_chat_map()
+  if not chats and not query_chats:
+    logger.info('[Incident] 未配置园区群（INCIDENT_FEISHU_PARK_CHATS）或仅查询群，跳过回补')
     return 0
 
   now = int(time.time())
@@ -423,6 +466,16 @@ async def sync_gaps(cap_seconds: int) -> int:
       park, time.strftime('%m-%d %H:%M', time.localtime(since)), len(messages), inserted,
       deleted,
     )
+
+  if query_chats:
+    def _since(chat_id: str) -> int:
+      return backfill_since(
+        _watermark(chat_id), source.latest_report_time(chat_id),
+        now=now, cap_seconds=cap_seconds,
+      )
+
+    inserted += await _pull_query_chats(
+      query_chats, _since, now, set_watermark=True, label='回补')
 
   await match_pending()
   return inserted

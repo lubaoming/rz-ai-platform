@@ -413,7 +413,7 @@ class AgentService:
     # 设置当前请求的用户身份（技能工具/tool_search/caller 按此隔离用户自建技能）
     from core.agent.user_context import set_current_thread_id, set_current_user_id
     set_current_user_id(user_id)
-    # 会话身份：**工具执行期**就要有值。原来只有落库阶段（streaming._normalize_file_urls）
+    # 会话身份：**工具执行期**就要有值。原来只有落库阶段（原 streaming._normalize_file_urls）
     # 才设，导致按会话取数据的工具（讲解视频的 video_* 等）拿到空 thread → 报"无法识别
     # 当前会话"（模型转述成"会话状态问题"），且会话归属校验被跳过（能按 task_id 读到别人会话）。
     set_current_thread_id(thread_id)

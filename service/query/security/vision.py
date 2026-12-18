@@ -49,3 +49,15 @@ async def analyze(raw: bytes, question: str) -> str:
   if len(answer) > max_chars:
     answer = answer[:max_chars] + '…（已截断）'
   return answer
+
+
+async def analyze_video(raw: bytes, question: str) -> str:
+  """对一段视频（mp4 字节）按问题做视频分析；引擎由 SECURITY_VIDEO_ENGINE 决定。"""
+  if not raw:
+    raise SecurityError('视频片段为空，无法做视频分析')
+  engine = (settings.SECURITY_VIDEO_ENGINE or 'qwen').strip().lower()
+  if engine == 'mage':
+    from service.query.security import video_vision
+    return await video_vision.analyze(raw, question)
+  from service.query.security import video_vision_qwen
+  return await video_vision_qwen.analyze(raw, question)

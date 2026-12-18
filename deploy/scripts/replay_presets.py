@@ -62,18 +62,23 @@ from service.scheduled_task.report_templates import (  # noqa: E402
 
 _MONTH_ARG_RE = re.compile(r'^(\d{4})-(0[1-9]|1[0-2])$')
 _WEEK_ARG_RE = re.compile(r'^(\d{4})-w(\d{2})$', re.IGNORECASE)
+_YEAR_ARG_RE = re.compile(r'^(\d{4})$')
 
 
 def _parse_period(text: str) -> tuple[str, datetime] | None:
-  """`YYYY-MM` / `YYYY-Www` → `(周期类型, 锚点)`；非法格式返回 None。
+  """`YYYY-MM` / `YYYY-Www` / `YYYY` → `(周期类型, 锚点)`；非法格式返回 None。
 
-  锚点＝该期**结束后的次日 0 点**（月报＝次月 1 日、周报＝下一周一），也就是正常工作流在
-  该期被调度的时刻 —— 拿它当 `now` 传进 `window_for`/`period_of`，算出来的正是目标期次。
+  锚点＝该期**结束后的次日 0 点**（月报＝次月 1 日、周报＝下一周一、年报＝次年 1 月 1 日），
+  也就是正常工作流在该期被调度的时刻 —— 拿它当 `now` 传进 `window_for`/`period_of`，
+  算出来的正是目标期次。
   """
   if not text:
     return None
   tz = repo._get_task_tz()
   value = text.strip()
+  year = _YEAR_ARG_RE.match(value)
+  if year:
+    return 'yearly', datetime(int(year.group(1)) + 1, 1, 1, tzinfo=tz)
   month = _MONTH_ARG_RE.match(value)
   if month:
     year, mon = int(month.group(1)), int(month.group(2))
@@ -212,14 +217,14 @@ async def main() -> int:
   ap.add_argument('--allow-pre-preset', action='store_true',
                   help='允许补「预设建立前就已到期」的历史期次（如上线后重跑 2026-09 月报）')
   ap.add_argument('--period', default='',
-                  help='指定补哪一期：月报 YYYY-MM（如 2026-07）、周报 YYYY-Www（如 2026-W41）。'
-                       '期次由人点名 → 不受 --allow-pre-preset 两道闸约束')
+                  help='指定补哪一期：月报 YYYY-MM（如 2026-07）、周报 YYYY-Www（如 2026-W41）、'
+                       '年报 YYYY（如 2025）。期次由人点名 → 不受 --allow-pre-preset 两道闸约束')
   ap.add_argument('--yes', action='store_true', help='真的执行（默认只打印）')
   args = ap.parse_args()
 
   period = _parse_period(args.period)
   if args.period and period is None:
-    print(f'[错误] --period 格式非法：{args.period}（月报 YYYY-MM，周报 YYYY-Www）',
+    print(f'[错误] --period 格式非法：{args.period}（月报 YYYY-MM，周报 YYYY-Www，年报 YYYY）',
           file=sys.stderr)
     return 2
   period_type, anchor = period if period else (None, None)

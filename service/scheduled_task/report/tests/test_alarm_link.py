@@ -726,40 +726,69 @@ def test_stored_point_signature_reused_by_other_occurrences():
   assert store.saved and store.saved[0]['ticket_no'] == 'T2', store.saved
 
 
-# ── 20. 事件报告第 7 章：正文留跳转，清单与子表进附录 ──
-def _repeat_ctx(link_spec):
-  rep = [{'name': '市电中断', 'count': 4, 'parks': ['廊坊园区'], 'dcs': ['A1分部']},
-         {'name': '空调停机', 'count': 3, 'parks': ['廊坊园区'], 'dcs': ['A1分部']}]
+# ── 20. 事件报告第 7 章：园区正文全量、全国 top10 + 附录 ──
+def _repeat_ctx(link_spec, scope: str = '', n: int = 2, period: str = ''):
+  rep = [{'name': f'类目{i:02d}', 'count': 20 - i, 'parks': ['廊坊园区'],
+          'dcs': ['A1分部']} for i in range(n)]
   alarm = {'time': '2026-11-02 14:03', 'level': '紧急', 'device': 'UPS-01',
-           'point': '输出电流', 'content': '市电中断', 'value': 12.5, 'unit': 'A',
+           'point': '输出电流', 'content': '类目00', 'value': 12.5, 'unit': 'A',
            'thresholds': None, 'breached': [], 'value_from': 'trigger'}
-  link = {'available': True, 'note': _NOTE, 'linked_n': 1, 'clusters': [
-    {'name': '市电中断', 'count': 4, 'occurrence': {}, 'alarms': [alarm]}]}
-  return render._Ctx({'repeat': rep}, {'alarm_links': link}, {},
-                     link_spec, set(), {})
+  clusters = [{'name': r['name'], 'count': r['count'], 'occurrence': {},
+               'alarms': [alarm] if i == 0 else []} for i, r in enumerate(rep)]
+  link = {'available': True, 'note': _NOTE, 'linked_n': 1, 'clusters': clusters}
+  win = {'scope': scope or '廊坊园区'}
+  if period:
+    win['period'] = period
+  stats = {'repeat': rep, 'window': win}
+  return render._Ctx(stats, {'alarm_links': link}, {}, link_spec, set(), {})
 
 
-def test_repeat_section_links_to_appendix():
-  ctx = _repeat_ctx(spec.EVENT_SPEC)
+def test_repeat_section_park_inline():
+  ctx = _repeat_ctx(spec.EVENT_SPEC, n=2)
+  html = render._r_repeat(ctx, 7)
+  assert '类目00' in html and '类目01' in html, html
+  assert '<table' in html and 'UPS-01' in html, html
+  assert 'sec-repeat-appendix' not in html, html
+  assert ctx.appendix == [], ctx.appendix
+
+
+def test_repeat_section_nationwide_top10_and_appendix():
+  ctx = _repeat_ctx(spec.EVENT_SPEC, scope='全国各园区', n=11)
   html = render._r_repeat(ctx, 7)
   assert 'href="#sec-repeat-appendix"' in html, html
-  assert '市电中断' not in html, html          # 明细已移出正文
-  assert '<table' not in html, html
+  assert 'class="appendix-link"' in html, html
+  for i in range(10):
+    assert f'类目{i:02d}' in html, (i, html)
+  assert '类目10' not in html, html              # 第 11 类只在附录
   assert len(ctx.appendix) == 1, ctx.appendix
   anchor, title, block = ctx.appendix[0]
   assert anchor == 'sec-repeat-appendix', anchor
   assert '重复问题与关联告警' in title, title
-  for text in ('市电中断', '空调停机', 'UPS-01', '输出电流'):
-    assert text in block, (text, block)
+  for i in range(11):
+    assert f'类目{i:02d}' in block, (i, block)
+  assert 'UPS-01' in block and '输出电流' in block, block
 
 
-def test_repeat_section_inline_when_not_event():
-  import dataclasses
+def test_repeat_section_nationwide_le_10_inline():
+  for n in (2, 10):
+    ctx = _repeat_ctx(spec.EVENT_SPEC, scope='全国各园区', n=n)
+    html = render._r_repeat(ctx, 7)
+    assert f'类目{n - 1:02d}' in html, (n, html)
+    assert 'sec-repeat-appendix' not in html, (n, html)
+    assert ctx.appendix == [], (n, ctx.appendix)
 
-  ctx = _repeat_ctx(dataclasses.replace(spec.EVENT_SPEC, repeat_appendix=False))
+
+def test_repeat_section_yearly_nationwide_no_appendix():
+  """年度全国报告不带附录：正文只出 top10 + 一句提示，不建附录、不出链接。"""
+  ctx = _repeat_ctx(spec.EVENT_YEARLY_SPEC, scope='全国各园区', n=11,
+                    period='yearly')
   html = render._r_repeat(ctx, 7)
-  assert '市电中断' in html and '<table' in html, html
+  for i in range(10):
+    assert f'类目{i:02d}' in html, (i, html)
+  assert '类目10' not in html, html
+  assert '共 11 类重复问题' in html, html
   assert 'sec-repeat-appendix' not in html, html
+  assert 'appendix-link' not in html, html
   assert ctx.appendix == [], ctx.appendix
 
 

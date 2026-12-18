@@ -1,10 +1,62 @@
-import { isValidElement, type ReactNode } from 'react';
+import { isValidElement, useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import TableActions from './TableActions';
 import MermaidRenderer from './MermaidRenderer';
+import { ImageLightbox } from './ImageLightbox';
+import client from '../api/client';
 import { cn } from '@/lib/utils';
+
+/** Markdown 图片：/api 产物 URL 需 Bearer → 先拉 blob；点击打开全屏放大。 */
+function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [open, setOpen] = useState(false);
+  const isApi = !!src && src.startsWith('/api/');
+
+  useEffect(() => {
+    if (!src || !isApi) return;
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    const rel = src.replace(/^\/api\/v1/, '');
+    client.get(rel, { responseType: 'blob' })
+      .then((resp) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(resp.data);
+        setUrl(objectUrl);
+      })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [src, isApi]);
+
+  if (!src) return null;
+  if (isApi && failed) {
+    return <span className="text-xs text-muted-foreground">{alt || '图片加载失败'}</span>;
+  }
+  const displaySrc = isApi ? url : src;
+  if (!displaySrc) return null;
+  return (
+    <>
+      <img
+        src={displaySrc}
+        alt={alt || ''}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen(true);
+        }}
+        className="max-w-full cursor-zoom-in rounded"
+      />
+      {open && (
+        <ImageLightbox src={displaySrc} alt={alt} onClose={() => setOpen(false)} />
+      )}
+    </>
+  );
+}
 
 /**
  * 助手 Markdown 的渲染规则（聊天回答与 .md 产物预览共用同一套）。
@@ -42,6 +94,9 @@ const markdownComponents = {
       </TableActions>
     );
   },
+  img: ({ src, alt }: { src?: string; alt?: string }) => (
+    <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} />
+  ),
   pre: ({ children }: { children?: ReactNode }) => {
     // mermaid 渲染成 div，不能再套进 <pre>
     const first = Array.isArray(children) ? children[0] : children;

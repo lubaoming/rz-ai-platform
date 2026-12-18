@@ -35,6 +35,7 @@ from service.scheduled_task.report.quality import assess_details
 from service.scheduled_task.report.render import (
   build_html, draw_level_duration, render_pdf, run_compute,
 )
+from service.scheduled_task.report.spec import NATIONWIDE_SCOPE_LABEL
 from service.scheduled_task.report_templates import (
   PERIODS, discover_parks, period_of, prev_window, window_for,
 )
@@ -90,7 +91,7 @@ async def _scope_params(park: str) -> tuple[dict, str]:
   （报告里要写人话，不能写 all_companies 这种参数名）。
   """
   if park == _SCOPE_NATIONWIDE:
-    return {'all_companies': 'true'}, '全国各园区'
+    return {'all_companies': 'true'}, NATIONWIDE_SCOPE_LABEL
   for p in await discover_parks():
     if p['slug'] == park:
       return {'company_id': p['kingdee']}, p['name']
@@ -103,7 +104,7 @@ async def _fetch_window(capability: str, scope: dict, start, end, user_id, max_r
                                              user_id=user_id, max_rows=max_rows)
   if truncated:
     logger.warning('报告取数达到上限 %d 行，本期统计不完整', max_rows)
-  return records, params
+  return records, params, truncated
 
 
 def _cache_details(thread_id: str, dataset_id: str, details: dict, period: str,
@@ -129,8 +130,10 @@ def _summary_text(spec, cur_win, stats: dict, narr: dict, pdf_name: str, thread_
                   dataset_id: str) -> str:
   """`final_reply`：与 agent 路径同形状（含 `<file>` 标签），便于排查与通知展示。"""
   unit = getattr(spec, 'count_unit', '起')
+  period = (stats.get('window') or {}).get('period') or getattr(spec, 'period', 'weekly')
+  cmp_word = '同比' if period == 'yearly' else '环比'
   lines = [f'《{spec.title}》已生成（{cur_win[0]} ~ {cur_win[1]}）。',
-           f'共 {stats["total"]} {unit}，环比 {_delta_text(stats["mom"]["delta"])} {unit}。']
+           f'共 {stats["total"]} {unit}，{cmp_word} {_delta_text(stats["mom"]["delta"])} {unit}。']
   lines += [f'- {p}' for p in (narr or {}).get('执行摘要', [])]
   url = f'{_ARTIFACT_PREFIX}{thread_id}/{dataset_id}/{pdf_name}'
   lines.append(f'完整报告见 PDF 产物：<file url="{url}" name="{pdf_name}"/>')
@@ -202,12 +205,17 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
     scope, scope_label = await _scope_params(park)
     user_id = settings.SCHEDULED_TASK_SERVICE_USER_ID or None
 
-    cur_recs, cur_params = await _with_retry(
+    cur_recs, cur_params, cur_truncated = await _with_retry(
       '本期取数', lambda: _fetch_window(spec.capability, scope, cur_win[0], cur_win[1],
                                         user_id, spec.max_rows))
     if not cur_recs:
       raise _NoTickets()
-    prev_recs, _ = await _with_retry(
+    if period in ('monthly', 'yearly') and cur_truncated:
+      # 报告必须基于全量数据：月报/年度触顶即失败（页面 + 告警可查），不出基于部分样本的报告；
+      # 周报维持原「只记 warning」行为，不变。
+      raise RuntimeError(
+        f'本期取数达到上限（{spec.max_rows} 行），无法基于全量数据生成报告')
+    prev_recs, _, _ = await _with_retry(
       '上一期取数', lambda: _fetch_window(spec.capability, scope, prev_win[0], prev_win[1],
                                           user_id, spec.max_rows))
 
@@ -218,10 +226,12 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
     # 上一期落成 prev.csv（沙箱统计脚本按文件名读；没有上一期就不写，脚本会自动降级）
     if prev_recs:
       pd.DataFrame(prev_recs).to_csv(ds_dir / 'prev.csv', index=False)
-    (ds_dir / 'window.json').write_text(json.dumps(
-      {'cur': [cur_win[0].isoformat(), cur_win[1].isoformat()],
-       'prev': [prev_win[0].isoformat(), prev_win[1].isoformat()],
-       'scope': scope_label, 'period': period}, ensure_ascii=False), encoding='utf-8')
+    window_meta = {
+      'cur': [cur_win[0].isoformat(), cur_win[1].isoformat()],
+      'prev': [prev_win[0].isoformat(), prev_win[1].isoformat()],
+      'scope': scope_label, 'period': period}
+    (ds_dir / 'window.json').write_text(
+      json.dumps(window_meta, ensure_ascii=False), encoding='utf-8')
 
     stats = await run_compute(ds_dir, Path(__file__).with_name(f'{spec.ticket}_compute.py'))
 

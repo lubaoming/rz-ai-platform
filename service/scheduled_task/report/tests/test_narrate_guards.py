@@ -17,7 +17,10 @@
 """
 
 from service.scheduled_task.report import meta_guard, name_guard
-from service.scheduled_task.report.narrate import _validate_section
+from service.scheduled_task.report.narrate import (
+  _action_system, _section_payload, _trim_extras, _trim_stats, _validate_section)
+from service.scheduled_task.report.spec import (
+  EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC)
 
 
 # ---------------- name_guard ----------------
@@ -183,6 +186,184 @@ def test_validate_section_without_allowed_orgs_skips_guard():
   data = _chapter('B1M4分部积压最严重。')
   out, dropped = _validate_section(data, [], {'F1'}, require_evidence=True)
   assert out['要点'] and dropped == 0, out
+
+
+# ---------------- 月报 / 年度 周期角色载荷 ----------------
+
+def test_trim_stats_period_keys_follow_stats_presence():
+  """周期专属键只在 stats 真有对应键时输出 —— 周报摘要连键都不出现（逐字不变）。"""
+  weekly = _trim_stats({'window': {'period': 'weekly'}, 'total': 3})
+  for k in ('环比变化归因', '结构占比变化', '月内周次', '全年月度趋势',
+            '季度汇总', '长期反复'):
+    assert k not in weekly, (k, list(weekly))
+
+  monthly = _trim_stats({
+    'window': {'period': 'monthly'}, 'total': 5,
+    'mom_decomp': {'cur_total': 5, 'prev_total': 3, 'delta': 2, 'dims': {}},
+    'mix_shift': {'dims': {}}, 'week_metrics': {'series': {}, 'rates': {}},
+  })
+  assert monthly['环比变化归因']['cur_total'] == 5, monthly
+  assert monthly['结构占比变化'] == {'dims': {}}, monthly
+  assert monthly['月内周次'] == {'series': {}, 'rates': {}}, monthly
+  for k in ('全年月度趋势', '季度汇总', '长期反复'):
+    assert k not in monthly, k
+
+  yearly = _trim_stats({
+    'window': {'period': 'yearly'}, 'total': 9,
+    'month_series': {'labels': []}, 'quarter_series': {'labels': []},
+    'year_repeat': {'long_term': []},
+  })
+  assert yearly['全年月度趋势'] == {'labels': []}, yearly
+  assert yearly['季度汇总'] == {'labels': []}, yearly
+  assert yearly['长期反复'] == {'long_term': []}, yearly
+  for k in ('环比变化归因', '结构占比变化', '月内周次'):
+    assert k not in yearly, k
+
+
+def test_section_payload_period_roles_and_wording():
+  """周期专属角色载荷键 + 对比口径措辞（月报「本期 vs 上一期」/ 年度「本年 vs 去年」）。"""
+  md = {'cur_total': 12, 'prev_total': 10, 'delta': 2, 'primary': '园区', 'dims': {}}
+  monthly_stats = {
+    'window': {'period': 'monthly', 'scope': '全国各园区'},
+    'mom_decomp': md,
+    'mix_shift': {'dims': {}},
+    'week_metrics': {'series': {'labels': []}, 'rates': {}},
+  }
+  p = _section_payload(monthly_stats, {}, EVENT_MONTHLY_SPEC, 'mom_decomp')
+  assert p['总量'] == 12 and p['上一期总量'] == 10 and p['环比变化归因'] == md, p
+  assert p['统计范围'] == '全国各园区', p
+
+  p = _section_payload(monthly_stats, {}, EVENT_MONTHLY_SPEC, 'mix_shift')
+  assert p['对比口径'] == '本期 vs 上一期', p
+  assert p['结构占比变化'] == {'dims': {}}, p
+
+  p = _section_payload(monthly_stats, {}, EVENT_MONTHLY_SPEC, 'week_trend')
+  assert p['月内周次与率值'] == monthly_stats['week_metrics'], p
+
+  yearly_stats = {
+    'window': {'period': 'yearly', 'scope': '全国各园区'},
+    'mix_shift': {'dims': {}},
+    'month_series': {'labels': []},
+    'quarter_series': {'labels': []},
+  }
+  p = _section_payload(yearly_stats, {}, EVENT_YEARLY_SPEC, 'mix_shift')
+  assert p['对比口径'] == '本年 vs 去年', p
+
+  p = _section_payload(yearly_stats, {}, EVENT_YEARLY_SPEC, 'month_trend')
+  assert p['全年月度趋势'] == {'labels': []}, p
+  assert p['季度汇总'] == {'labels': []}, p
+
+
+def test_section_payload_repeat_yearly_adds_long_term():
+  """年度 repeat 章载荷带「长期反复」；月报没有该键 → 载荷不带它。"""
+  yr = {'long_term': [], 'long_term_n': 0, 'rate': 0.0, 'class_n': 0}
+  monthly = {'window': {'period': 'monthly'}, 'repeat': [], 'quality': {}}
+  p = _section_payload(monthly, {}, EVENT_MONTHLY_SPEC, 'repeat')
+  assert '长期反复' not in p, p
+  yearly = {'window': {'period': 'yearly'}, 'repeat': [], 'year_repeat': yr, 'quality': {}}
+  p = _section_payload(yearly, {}, EVENT_YEARLY_SPEC, 'repeat')
+  assert p['长期反复'] == yr, p
+
+
+# ---------------- 行动计划系统提示词：周期时限 / 年度扩容 ----------------
+
+def test_action_system_period_timeboxes():
+  """三周期时限各用各的；周报/月报逐字保留 4~6 句 / 0~3 条，年度才扩到 5~8 句 / 0~5 条。"""
+  weekly, monthly, yearly = (_action_system(p) for p in ('weekly', 'monthly', 'yearly'))
+  assert 'P1 本周完成' in weekly and 'P2 下周完成' in weekly, weekly
+  assert 'P1 本月完成' in monthly and 'P2 下季度完成' in monthly, monthly
+  assert 'P1 本季度完成' in yearly and 'P2 下一年度规划' in yearly, yearly
+  assert 'P0 立即执行（1 个月内）' in yearly, yearly
+  for text in (weekly, monthly):
+    assert '0~3 条' in text and '4~6 句' in text, text[:200]
+    assert '下一年度规划' not in text and '年度报告补充要求' not in text, text[:200]
+  assert '0~5 条' in yearly and '5~8 句' in yearly, yearly
+  assert '年度报告补充要求' in yearly, yearly
+  assert '{TIMEBUX}' not in yearly
+  # 未知周期回退月报（不抛错）
+  assert _action_system('bogus') == monthly
+
+
+def test_action_system_constant_kept():
+  """`_ACTION_SYSTEM` 常量本体不动（`test_speculation_guard` 直接断言它）。"""
+  from service.scheduled_task.report import narrate as N
+  assert '0~3 条（可以是 0 条）' in N._ACTION_SYSTEM
+  assert '周期性运行评价' in N._ACTION_SYSTEM
+  assert '{TIMEBUX}' in N._ACTION_SYSTEM
+  # 五段式新增输出字段（2026-12-17）
+  for k in ('综合结论', '改进方向', '预期收益'):
+    assert f'`{k}`' in N._ACTION_SYSTEM, k
+
+
+def test_validate_keeps_action_direction_benefit_and_conclusion():
+  """行动计划表格新字段（改进方向/预期收益）与综合结论保留；越界优先级仍整行丢。"""
+  from service.scheduled_task.report.narrate import _validate
+  val = _validate({
+    '总体评价': '平稳',
+    '综合结论': '整体平稳，最优先事项是验收时效',
+    '行动计划': [
+      {'优先级': 'P0', '改进方向': '验收时效', '行动项': '建机制',
+       '预期收益': '压缩长尾', '责任维度': '流程', '时限': '即刻', '多余键': 'x'},
+      {'优先级': 'P3', '行动项': '越界'},
+    ],
+  })
+  assert val['综合结论'] == '整体平稳，最优先事项是验收时效', val
+  assert len(val['行动计划']) == 1, val['行动计划']
+  a = val['行动计划'][0]
+  assert a['改进方向'] == '验收时效' and a['预期收益'] == '压缩长尾', a
+  assert '多余键' not in a, a
+  # 缺字段时补空串（渲染层按空回退），不抛
+  empty = _validate({'行动计划': [{'优先级': 'P1', '行动项': 'x'}]})
+  assert empty['综合结论'] == '' and empty['行动计划'][0]['改进方向'] == '', empty
+
+
+# ---------------- duration 载荷：只给可读串，不给裸分钟 ----------------
+
+def test_duration_payload_is_readable_not_raw_minutes():
+  """处理时效与按级别分位一律下发 `_human_minutes` 可读串（几千分钟不再喂给模型）。"""
+  stats = {
+    'window': {'period': 'weekly', 'scope': '全国各园区'},
+    'accept': {
+      'valid': 10, 'rows': 12,
+      'p50': 3937.9, 'p90': 5000, 'p95': 6000, 'mean': 2500, 'max': 8000,
+      'readable': {'p50': '65.6 小时', 'p90': '83.3 小时', 'p95': '100 小时',
+                   'mean': '41.7 小时', 'max': '5.6 天'},
+      'timeout_rate': 10, 'timeout_n': 1, 'timeout_base': 10,
+      'by_level_stat': {'1级': {'单数': 2, 'P50分钟': 120, 'P90分钟': 180},
+                        '3级': {'单数': 8, 'P50分钟': 45, 'P90分钟': 70}},
+    },
+  }
+  p = _section_payload(stats, {}, EVENT_SPEC, 'duration')
+  dur = p['处理时效']
+  assert dur['P50'] == '65.6 小时' and dur['P90'] == '83.3 小时', dur
+  assert dur['均值'] == '41.7 小时' and dur['最长'] == '5.6 天', dur
+  # 不再有裸分钟键/裸数值
+  for k in ('p50', 'p90', 'p95', 'mean', 'max', 'P50分钟', 'P90分钟'):
+    assert k not in dur, (k, dur)
+  lv = p['按级别的时长分位']
+  assert lv['1级'] == {'单数': 2, 'P50': '2 小时', 'P90': '3 小时'}, lv
+  assert lv['3级'] == {'单数': 8, 'P50': '45 分钟', 'P90': '1.2 小时'}, lv
+  # readable 缺失时按同一口径从裸分钟换算（不会把分钟原样漏出去）
+  raw = {'window': {'period': 'weekly'},
+         'accept': {'valid': 3, 'rows': 3, 'p50': 3937.9, 'p90': 60}}
+  dur2 = _section_payload(raw, {}, EVENT_SPEC, 'duration')['处理时效']
+  assert dur2['P50'] == '2.7 天' and dur2['P90'] == '1 小时', dur2
+  # 各园区时长/最慢部门/最长单同样不给裸分钟（模型曾照抄「6859.5 分钟」）
+  with_extras = dict(stats, extras={
+    '各园区时长': [{'园区': '廊坊', '单数': 5, 'P50分钟': 120, 'P90分钟': 5000}],
+    '最慢部门': [{'部门': '技术保障部', '单数': 4, 'P50分钟': 90, 'P90分钟': 300}],
+    '最长验收单': [{'部门': 'A1', '分钟': 6859.5, '事件': '某事件'}],
+  })
+  p3 = _section_payload(with_extras, {}, EVENT_SPEC, 'duration')
+  assert p3['各园区时长'][0] == {
+    '园区': '廊坊', '单数': 5, 'P50': '2 小时', 'P90': '3.5 天'}, p3['各园区时长']
+  assert p3['最慢部门'][0] == {
+    '部门': '技术保障部', '单数': 4, 'P50': '1.5 小时', 'P90': '5 小时'}, p3['最慢部门']
+  assert p3['最长单'][0] == {'部门': 'A1', '时长': '4.8 天', '事件': '某事件'}, p3['最长单']
+  # 行动计划的「可归因切片」同口径（不把裸分钟喂给模型）
+  ex = _trim_extras(with_extras)
+  assert ex['最慢部门'][0]['P90'] == '5 小时' and 'P90分钟' not in ex['最慢部门'][0], ex
+  assert ex['最长验收单'][0]['时长'] == '4.8 天', ex
 
 
 def main() -> int:

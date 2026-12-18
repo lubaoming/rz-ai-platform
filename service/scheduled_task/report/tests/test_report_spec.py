@@ -22,6 +22,7 @@
 """
 
 import dataclasses
+import re
 
 from core.sandbox.report_style import RZ_CSS
 from service.scheduled_task.report.common import _bar_offsets, _bar_width
@@ -170,7 +171,12 @@ def test_weekly_detail_table_goes_to_appendix():
   assert '共 3 条' in appendix
   assert 'href="#sec-appendix"' in html, '目录要补附录条目'
   assert html.count('href="#sec-') == 4, html.count('href="#sec-')
-  assert '.appendix' in RZ_CSS and 'break-before: page' in RZ_CSS, '附录要单独起页'
+  # 2026-12-17 空白页修复：附录改**接排**（`break-before: page` 会把前一章末尾被 WeasyPrint
+  # 拆开的 `.callout` 第 3 条单独挤成一整页空白）；改为 `.callout` 自身整块不跨页
+  assert not re.search(r'\.appendix\s*\{[^}]*break-(before|after):\s*page', RZ_CSS), \
+    '附录不应强制起页'
+  assert re.search(r'\.callout\s*\{[^}]*break-inside:\s*avoid', RZ_CSS), \
+    '.callout 必须整块不跨页（防跨页拆出单独一页）'
 
 
 def test_monthly_detail_table_stays_in_chapter():
@@ -359,49 +365,76 @@ def test_event_specialty_merged_into_park_chapter():
 
 
 def test_action_chapter_leads_with_positive_summary():
-  """章首顺序：本期整体表现（确定性）→ 总体评价（LLM）→ 改进项。
-
-  用户要求「综合评价里先说积极的」：正面段不依赖 LLM，模型挂掉也照出。2026-10-29 再改版式：
-  它是**正文结论**，用正常字号 + 淡绿底整块（此前误用 `.note` 9pt 灰字，用户反馈「小字」），
-  且逐句一个 `<p>`。
+  """「综合评价与改进方向」五段式（2026-12-17 按 DcOps 报告范式重做）：
+  综合总评 → 核心优势（要点列表，平台确定性）→ 重点改进方向（表格）→
+  基于历史数据的趋势参考（确定性）→ 综合结论；整章 `section eval` 与其他章节区分。
   """
   spec = dataclasses.replace(
     EVENT_SPEC, sections=('执行摘要', '综合评价与改进方向', '数据说明'),
     roles=('summary', 'action', 'notes'), charts=(), kpi=())
-  stats = {'total': 3, 'window': {'period': 'weekly',
-                                  'cur': ['2026-10-19', '2026-10-25'],
-                                  'prev': ['2026-10-12', '2026-10-18']}}
+  stats = {'total': 3, 'prev_total': 2, 'mom': {'delta': 1, 'pct': 50},
+           'scorecard': {'rows': [{'维度': '规模控制', '含义': '口径', '本期': 80,
+                                   '上一期': 100, '变化': '-20'}]},
+           'window': {'period': 'weekly',
+                      'cur': ['2026-10-19', '2026-10-25'],
+                      'prev': ['2026-10-12', '2026-10-18']}}
   sentences = ['单量 3 起，与上一期持平，规模可控', '驳回率 4%，处置规范']
   details = {'highlights': {'sentences': sentences, 'summary': '。'.join(sentences) + '。'}}
-  html = build_html(stats, details, {'总体评价': '整体平稳。', '行动计划': []}, spec, set())
-  i_pos = html.index('本期整体表现')
-  i_overall = html.index('整体平稳')
-  i_none = html.index('本期各维度未发现需要专项干预的项')
-  assert i_pos < i_overall < i_none, (i_pos, i_overall, i_none)
-  # 旧的亮点表已撤掉
-  assert '本期运行亮点' not in html, '亮点表应已被确定性结论段替换'
-  # 正面段是整块（绿条），逐句成 <p>，不再是 .note 小字
-  assert '<p class="panel-head">本期整体表现</p>' in html, html[:400]
-  assert '<div class="sum-panel">' in html, '正面段缺绿色整块容器'
+  narr = {
+    '总体评价': '整体平稳，处置规范。',
+    '综合结论': '本期处置规范、规模小幅扩大，最优先事项是保持验收时效。',
+    '行动计划': [{'优先级': 'P0', '改进方向': '验收时效', '行动项': '建立验收超时专项治理机制。',
+                  '预期收益': '压缩验收长尾耗时。', '责任维度': '流程与标准建设', '时限': '即刻'}],
+  }
+  html = build_html(stats, details, narr, spec, set())
+  # 整章加 eval 类：深蓝标题带 + 浅蓝章底，与其他章节区分开
+  assert 'class="section eval" id="sec-2"' in html, html[:600]
+  # 五段顺序
+  order = ('综合总评', '核心优势', '重点改进方向', '基于历史数据的趋势参考', '综合结论')
+  idx = [html.index(t) for t in order]
+  assert idx == sorted(idx), list(zip(order, idx))
+  # 综合总评（LLM）→ 浅蓝面板
+  assert '<p class="panel-head">综合总评</p>' in html
+  assert '<div class="sum-panel"><p>整体平稳，处置规范。</p></div>' in html, html[:600]
+  # 核心优势：要点列表（<ul><li>），不再是 <p> 段落
+  assert '<p class="panel-head ph-green">核心优势</p>' in html
   for s in sentences:
-    assert f'<p>{s}。</p>' in html, s
+    assert f'<li>{s}。</li>' in html, s
   assert 'class="note">单量' not in html, '正面段不应用 .note（9pt 灰字）'
-  # 总体评价与数值句同一块绿底，块内不分隔（用户 2026-10-30）
-  i_panel = html.index('<div class="sum-panel">')
-  panel = html[i_panel:html.index('</div>', i_panel)]
-  assert '整体平稳。' in panel, panel
-  assert '<hr' not in panel and 'sum-divider' not in panel, '块内不应有分隔线'
-  # 只有总体评价、没有 highlights 时也要出绿块
-  html3 = build_html(stats, {}, {'总体评价': '整体平稳。', '行动计划': []}, spec, set())
-  assert '<div class="sum-panel"><p>整体平稳。</p></div>' in html3, html3[:400]
-  # 两者都没有 → 不出空绿块
-  html4 = build_html(stats, {}, {'行动计划': []}, spec, set())
+  # 重点改进方向：表格（改进方向 | 具体建议 | 预期收益 | 时限）
+  assert '<p class="panel-head ph-orange">重点改进方向</p>' in html
+  for h in ('<th style="width:16%">改进方向</th>', '具体建议', '预期收益', '时限'):
+    assert h in html, h
+  assert '<td class="dir">验收时效<span class="meta">流程与标准建设</span></td>' in html
+  assert '建立验收超时专项治理机制。' in html and '压缩验收长尾耗时。' in html
+  assert 'P0｜立即执行' in html, '时限列应带 P0 标签'
+  # 趋势参考：确定性小表（单量 + scorecard 各维），仅在有解读时输出
+  trend = html[html.index('基于历史数据的趋势参考'):html.index('综合结论</p>')]
+  assert '单量（起）' in trend and '规模控制' in trend, trend
+  assert '+1（+50%）' in trend and '-20' in trend, trend
+  assert '未做外推' in trend
+  # 综合结论
+  assert '<div class="sum-panel"><p>本期处置规范、规模小幅扩大，最优先事项是保持验收时效。</p></div>' in html
+  # 旧亮点表已撤掉
+  assert '本期运行亮点' not in html
+  # 先有改进项为空时保留原提示
+  html_none = build_html(stats, details, {'总体评价': '整体平稳。', '行动计划': []}, spec, set())
+  assert '本期各维度未发现需要专项干预的项' in html_none
+  assert html_none.index('核心优势') < html_none.index('本期各维度未发现')
+  # 无 LLM（narr 为空）也照出核心优势；趋势参考仅在有解读时输出
+  html0 = build_html(stats, details, {}, spec, set())
+  for s in sentences:
+    assert f'<li>{s}。</li>' in html0, s
+  assert '基于历史数据的趋势参考' not in html0, '无解读时不出趋势参考（保 e2e 无 narr 快照）'
+  # 全空（无 highlights、无总体评价、无改进项、无趋势数据）→ 不出空块，只留原提示
+  stats_min = {'total': 3, 'window': stats['window']}
+  html4 = build_html(stats_min, {}, {'行动计划': []}, spec, set())
   assert 'sum-panel' not in html4 and 'panel-head' not in html4
   # 兼容只给 summary 的调用方：按句号切回逐句
   html2 = build_html(stats, {'highlights': {'summary': '。'.join(sentences) + '。'}},
                      {'总体评价': '整体平稳。', '行动计划': []}, spec, set())
   for s in sentences:
-    assert f'<p>{s}。</p>' in html2, s
+    assert f'<li>{s}。</li>' in html2, s
 
 
 def test_scoring_note_points_to_last_chapter():
@@ -487,6 +520,51 @@ def test_single_park_change_park_chapter_falls_back_to_departments():
   # 既没有园区也没有部门（理论上不会发生）：退回原有的单园区说明
   html3 = build_html({'total': 0}, {}, {}, spec, set())
   assert '本次统计范围为单个园区' in html3, html3[:400]
+
+
+def test_event_acceptance_charts_belong_to_duration_chapter():
+  """事件周报的三张验收时长图归「处理时效分析」章（曾误标到第 7 章重复聚类）。"""
+  dur = EVENT_SPEC.sections.index('处理时效分析') + 1
+  charts = {c.key: c.section for c in EVENT_SPEC.charts
+            if c.key in ('accept_hist', 'dc_level', 'accept_box')}
+  assert set(charts) == {'accept_hist', 'dc_level', 'accept_box'}, charts
+  assert all(sec == dur for sec in charts.values()), (charts, dur)
+  assert dur == 6, dur
+
+
+def test_period_specs_resolve_and_are_complete():
+  from service.scheduled_task.report import render
+  from service.scheduled_task.report.narrate import _BRIEFS
+  from service.scheduled_task.report.spec import _PERIOD_SPECS
+
+  for (ticket, period), sp in _PERIOD_SPECS.items():
+    assert get_report_spec(f'{ticket}__nationwide__{period}') is sp, (ticket, period)
+    assert sp.period == period, (ticket, period, sp.period)
+    assert len(sp.sections) == len(sp.roles), (ticket, period)
+    missing = [r for r in sp.roles if r not in render._SECTION_RENDERERS]
+    assert not missing, (ticket, period, missing)
+    for c in sp.charts:
+      assert 1 <= c.section <= len(sp.sections), (ticket, period, c.key, c.section)
+    unknown = [g for g in sp.glossary if g not in TERM_GLOSSARY]
+    assert not unknown, (ticket, period, unknown)
+    scored = [c for c in sp.charts if c.key == 'scorecard' and c.section == 2]
+    assert scored and scored[0].width, (ticket, period, 'scorecard')
+    notes = '\n'.join(sp.data_notes)
+    assert '综合评分' in notes and '100' in notes, (ticket, period)
+  for ticket in ('event', 'breakdown', 'question', 'threshold'):
+    m = get_report_spec(f'{ticket}__nationwide__monthly')
+    for role in ('mom_decomp', 'mix_shift', 'week_trend'):
+      assert role in m.roles and role in _BRIEFS, (ticket, role)
+    y = get_report_spec(f'{ticket}__nationwide__yearly')
+    for role in ('month_trend', 'mix_shift'):
+      assert role in y.roles and role in _BRIEFS, (ticket, role)
+    keys = {c.key for c in y.charts}
+    for banned in ('duration_trend', 'yoy_contrib', 'quarter',
+                   'long_term_repeat', 'month_rhythm'):
+      assert banned not in keys, (ticket, banned)
+  for ticket in ('event', 'breakdown', 'change', 'question', 'threshold'):
+    w = get_report_spec(f'{ticket}__nationwide__weekly')
+    assert w is _SPECS[ticket] and w.period == 'weekly', ticket
 
 
 def main() -> int:

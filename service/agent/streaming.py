@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from datetime import datetime
@@ -12,7 +11,12 @@ from config.settings import settings
 from core.agent.middlewares.loop_detect import LoopDetector
 from core.agent.middlewares.audit import save_agent_audit_log
 from core.agent.chart_spec import assemble_chart_bodies
-from core.agent.user_context import set_current_thread_id
+from service.agent.file_tags import (
+  ArtifactRegistry,
+  FileTagStreamFilter,
+  append_unreferenced,
+  canonicalize_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,44 +66,6 @@ def _build_current_uploads_block(thread_id: str, uploaded_filenames: list[str] |
     + '\n\n'.join(parts) +
     f'\n{_UPLOADS_CLOSE}'
   )
-
-
-_FILE_TAG_RE = re.compile(r'<file\b([^>]*)/>')
-_FILE_URL_RE = re.compile(r'url="([^"]*)"')
-_FILE_NAME_RE = re.compile(r'name="([^"]*)"')
-_ARTIFACT_URL_PREFIX = '/api/v1/chat/agent/artifacts/'
-# 其它本就权威的产物前缀，**原样保留不参与反查改写**。对话窗口的讲解视频走独立路由，
-# 且落盘的 out.mp4 就在会话目录里 —— 若不放行，`resolve_artifact_url` 会按文件名
-# 反查到它、把 URL 改写成 artifacts 路径（拼出来的路径指向 agent-video 子目录，取不到）。
-_AUTHORITATIVE_URL_PREFIXES = (_ARTIFACT_URL_PREFIX, '/api/v1/chat/agent-video/')
-
-
-def _normalize_file_urls(content: str, session_id: str) -> str:
-  """把 <file> 标签里 LLM 编造的 url 还原为权威下载 URL（防前端加载失败）。
-
-  仅当 url 非权威前缀且能按文件名反查到真实产物时改写，否则原样保留，
-  避免误伤（读路径上不存在的引用就交给前端显式失败）。
-  """
-  from core.sandbox.datasets import resolve_artifact_url
-
-  thread_id = f'rz-agent-{session_id}'
-  set_current_thread_id(thread_id)
-
-  def _fix(m: re.Match) -> str:
-    attrs = m.group(1)
-    url_m = _FILE_URL_RE.search(attrs)
-    name_m = _FILE_NAME_RE.search(attrs)
-    if not url_m or not name_m:
-      return m.group(0)
-    url = url_m.group(1)
-    if url.startswith(_AUTHORITATIVE_URL_PREFIXES):
-      return m.group(0)
-    resolved = resolve_artifact_url(thread_id, name_m.group(1))
-    if not resolved:
-      return m.group(0)
-    return f'<file url="{resolved}" name="{name_m.group(1)}"/>'
-
-  return _FILE_TAG_RE.sub(_fix, content)
 
 
 def _todos_from_event(data) -> list | None:
@@ -185,7 +151,9 @@ async def save_messages(
     if assistant_content:
       await message_service.create_message(MessageCreate(
         session_id=session_id, message_id=uuid.uuid4().hex, role='assistant',
-        content=_normalize_file_urls(assistant_content, session_id),
+        content=canonicalize_text(
+          assistant_content, registry=None, thread_id=f'rz-agent-{session_id}',
+        ),
         user_id=user_id, created_at=now,
         context_tokens=context_tokens,
         todos=todos,
@@ -442,6 +410,9 @@ async def stream_agent(
   # 改为 `<chart group="组名"/>` 只报"画哪一组"，数据由这里注入（来源=`analysis_exec` 的返回值，
   # 逐字节准确）。SSE 下发给前端做实时渲染，收尾随消息落库供刷新/历史重放。
   chart_data_all: dict = {}
+  # 本轮工具返回的权威产物登记表 + `<file>` 标签流式规范化（url 不信任模型抄写）
+  registry = ArtifactRegistry()
+  stream_filter = FileTagStreamFilter(registry, thread_id)
   logger.info(
     'agent 轮开始 thread=%s mode_inst=%s msg_len=%d',
     thread_id, bool(mode_instruction), len(message),
@@ -512,9 +483,11 @@ async def stream_agent(
         if chunk and hasattr(chunk, 'content') and chunk.content:
           text = chunk.content
           if isinstance(text, str) and text:
-            answer_parts.append(text)
-            display_parts.append(text)
-            yield format_sse('text', {'content': text})
+            emitted = stream_filter.feed(text)
+            if emitted:
+              answer_parts.append(emitted)
+              display_parts.append(emitted)
+              yield format_sse('text', {'content': emitted})
 
       elif kind == 'on_chat_model_end':
         usage = event.get('data', {}).get('output', {})
@@ -601,6 +574,9 @@ async def stream_agent(
         # 模型只在正文写 `<chart group="组名"/>`，数据由这里注入 —— 正文里不再出现 JSON。
         if tool_name == 'analysis_exec':
           chart_data_all.update(_extract_chart_data(result_str))
+        # 登记本轮工具产出的权威产物（artifacts/video_url/records_url/file_tag），
+        # 供 `<file>` 标签规范化与回合末自动补卡使用
+        registry.add_tool_result(tool_name, result_str)
 
         # 更新最后一条 tool_call 的结果
         for tc in reversed(tool_calls_log):
@@ -770,8 +746,18 @@ async def stream_agent(
     # 用户立刻点回会话时消息还没落库会返回空（「点好几次才出来」）；生成器被取消时
     # done-yield 抛 CancelledError 直接传播，save 更会被整体跳过导致会话永久空。
     # 故把落库放到 done 之前，并包 try/except 兜底（落库失败仅记日志，不影响流）。
+    # 流式规范化里截留的尾部残片原样放出（不再发 SSE）
+    tail = stream_filter.flush()
+    if tail:
+      answer_parts.append(tail)
+      display_parts.append(tail)
     final_answer = ''.join(answer_parts)
     display_answer = ''.join(display_parts) or final_answer
+    # 本轮工具产出但正文未引用的权威产物，回合末由服务端补成卡片（交付不依赖模型写标签）
+    appended, display_answer = append_unreferenced(display_answer, registry, thread_id)
+    if appended:
+      answer_parts.append(appended)
+      final_answer = ''.join(answer_parts)
     # 落库前把图表数据由**服务端**写回标签体（恢复「数据与正文同源」，刷新/重开不再断图）。
     # 只装配要落库的这份正文，不碰 SSE 流与审计用的 final_answer；未命中的组名告警，
     # 否则图表会「静默没数据」。
@@ -806,6 +792,9 @@ async def stream_agent(
     # 发送结束事件（生成器被关闭/取消时 yield 会抛 GeneratorExit/CancelledError，
     # 拦截避免 RuntimeError；取消则让异常继续传播——此时消息已落库，不影响）。
     try:
+      # 自动补的卡片以 SSE text 下发（与落库一致；放在落库之后，顺序在 done 之前）
+      if appended:
+        yield format_sse('text', {'content': appended})
       yield format_sse('done', {
         'session_id': session_id,
         'thread_id': thread_id,

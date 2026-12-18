@@ -139,7 +139,7 @@ async def list_report_presets(
   limit: int = Query(20, ge=1, le=200),
   ticket_type: str = Query('', description='按工单类型筛：change/breakdown/question/event/threshold/training'),
   space: str = Query('', description='按空间筛：nationwide / by_park'),
-  period: str = Query('', description='按周期筛：weekly / monthly'),
+  period: str = Query('', description='按周期筛：weekly / monthly / yearly'),
   park: str = Query('', description='按园区筛：nationwide 或园区短名（如 廊坊）'),
   days: int = Query(0, ge=0, le=3650, description='只要最近 N 天的产出；0=不限'),
 ):

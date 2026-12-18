@@ -53,4 +53,5 @@ ENDPOINTS: dict[str, EndpointSpec] = {
 
 # 非列表型接口
 PREVIEW_PATH = '/api/video/v2/cameras/previewURLs'
+PLAYBACK_PATH = '/api/video/v2/cameras/playbackURLs'
 ONLINE_ACS_PATH = '/api/nms/v1/online/acs_device/get'

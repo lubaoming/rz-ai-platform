@@ -19,7 +19,7 @@ from pathlib import Path
 
 from config.settings import settings
 
-from . import audio, compose, narration, ritl, slides, store, texts
+from . import audio, compose, cover, narration, ritl, slides, store, texts
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +282,8 @@ async def run_task(task_id: str) -> None:
       video = await _compose_all(task_id, pages, work, task['aspect_ratio'],
                                 motion=task.get('motion', ''),
                                 subtitles=task.get('subtitles', True))
-    await store.set_video(task_id, str(video), duration=compose.total_duration(pages))
+    await store.set_video(task_id, str(video), duration=compose.total_duration(pages),
+                          cover_path=cover.make_cover(pages, work))
     # 清理旧任务的中间产物（保留成片）：放在任务成功之后、best-effort——清理失败不影响交付
     try:
       keep = int(settings.VIDEO_AGENT_KEEP_FULL_TASKS)
@@ -352,6 +353,7 @@ async def rerun_pages(task_id: str, page_numbers: list[int] | None = None) -> di
   video = await _compose_all(task_id, pages, work, task['aspect_ratio'], reuse=True,
                             motion=task.get('motion', ''),
                             subtitles=task.get('subtitles', True))
-  await store.set_video(task_id, str(video), duration=compose.total_duration(pages))
+  await store.set_video(task_id, str(video), duration=compose.total_duration(pages),
+                        cover_path=cover.make_cover(pages, work))
   return {'ok': True, 'task_id': task_id, 'pages': sorted(targets),
           'video_path': str(video), 'duration': compose.total_duration(pages)}

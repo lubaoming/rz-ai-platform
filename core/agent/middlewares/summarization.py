@@ -178,6 +178,27 @@ def _dedupe_keep_order(messages: list) -> list:
   return result
 
 
+# 同一轮不重复压缩：thread_id → 该轮压缩时真实用户消息的 `_message_key`。
+# 进程内轻量状态（不落库、不改 state schema）：命中说明本轮已经压过一次，直接跳过
+# —— 2026-12-16 实测 15:04 同一轮连压 5 次（摘要调用 4~11s/次），且每次重写消息
+# 前缀让 prefix cache 永不命中。多 worker/重启丢记录只是少一次保护，不影响正确性。
+_COMPACTED_TURNS: dict[str, tuple] = {}
+_COMPACTED_TURNS_MAX = 512
+
+
+def _remember_compacted_turn(thread_id: str, turn_key: tuple) -> None:
+  if not thread_id:
+    return
+  _COMPACTED_TURNS.pop(thread_id, None)
+  _COMPACTED_TURNS[thread_id] = turn_key
+  while len(_COMPACTED_TURNS) > _COMPACTED_TURNS_MAX:
+    _COMPACTED_TURNS.pop(next(iter(_COMPACTED_TURNS)))
+
+
+def _already_compacted_this_turn(thread_id: str, turn_key: tuple) -> bool:
+  return bool(thread_id) and _COMPACTED_TURNS.get(thread_id) == turn_key
+
+
 class SummarizationMiddleware(AgentMiddleware):
   """上下文摘要压缩 Middleware。
 
@@ -214,6 +235,18 @@ class SummarizationMiddleware(AgentMiddleware):
     existing_summary = state.get('summary', '') or ''
 
     if not should_summarize(messages, existing_summary, triggers):
+      return None
+
+    # 同一轮只压一次：压完仍 ≥ 阈值时不再在工具循环中途反复压缩
+    guard_turn_head = _turn_head_index(messages)
+    guard_turn_key = (
+      _message_key(messages[guard_turn_head])
+      if guard_turn_head is not None else None
+    )
+    if guard_turn_key is not None and _already_compacted_this_turn(
+      _current_thread_id(), guard_turn_key,
+    ):
+      logger.info('本轮已压缩过，跳过重复压缩（避免反复重写前缀）')
       return None
 
     keep = parse_keep(settings.AGENT_SUMMARIZE_KEEP)
@@ -321,6 +354,9 @@ class SummarizationMiddleware(AgentMiddleware):
       len(new_summary), len(preserved_messages),
       (task_history or {}).get('status', 'skipped'),
     )
+
+    if guard_turn_key is not None:
+      _remember_compacted_turn(thread_id, guard_turn_key)
 
     return {
       # 核心修复：全删 + 只重放保留尾部（对齐 langchain/DeerFlow）

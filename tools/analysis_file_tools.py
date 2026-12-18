@@ -131,7 +131,9 @@ async def analysis_write_file(
      再用 analysis_exec(file='report.py') 执行；小改用 analysis_str_replace 精准替换。
   2. **成文交付**（无需数据集）：`dataset_id='workspace'` 写到会话工作区，用于交付
      文字成品（Markdown 报告、来源清单等）。返回值会给出服务端生成的 `url`，交付时
-     原样输出 `<file url="该 url" name="展示名"/>`，**对话里只给摘要，不要贴全文**。
+     输出 `<file url="该 url" name="展示名"/>`（带 url 须整段原样复制、禁止手改；也可只写
+     `<file name="展示名"/>` 交由服务端解析，或不写、由服务端自动补卡；url 写错会被
+     服务端校验修正或降级），**对话里只给摘要，不要贴全文**。
 
   单文件超大小上限会被拒绝。
 
@@ -166,7 +168,9 @@ async def analysis_write_file(
     )
     info['note'] = (
       '成品已落盘。交付方式：输出一行 '
-      f'<file url="{info["url"]}" name="展示名"/>（url 逐字符复制），'
+      f'<file url="{info["url"]}" name="展示名"/>'
+      '（带 url 须整段原样复制、禁止手改；也可只写 <file name="展示名"/> 交由服务端解析，'
+      '或不写、由服务端自动补卡；url 写错会被服务端校验修正或降级），'
       '对话回答只给结论摘要，不要把文件全文再贴一遍。'
     )
   return json.dumps(info, ensure_ascii=False)
