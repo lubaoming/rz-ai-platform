@@ -949,7 +949,7 @@ class Settings(BaseSettings):
   # ==================== 供应商平台资料检查 ====================
   # 综合管理平台取数：流程管理→供应商服务管理（工单）。检查范围复用文档更新的
   # 「园区 × 楼宇」清单（DOC_UPDATE_DEPTS），按楼宇归属。
-  SUPPLIER_COMPLIANCE_ENABLED: bool = False
+  SUPPLIER_COMPLIANCE_ENABLED: bool = True
   # 每季度首月 1 日 06:30 跑上一季（并重跑上上季）：避开 03:00–06:25 的分析报告预设窗口
   SUPPLIER_COMPLIANCE_CRON: str = '30 6 1 1,4,7,10 *'
   # 只跑指定楼宇，格式与 DOC_UPDATE_DEPTS 相同（`标签:companyId:部门,…`）；
