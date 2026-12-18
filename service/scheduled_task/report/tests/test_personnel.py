@@ -12,6 +12,7 @@ from service.scheduled_task.report.personnel import (
   _TABLE_CSS, _call_with_retry, build_html, dedupe_people, dept_summary, diff_certs, extract_certs,
   monthly_defer_local, rows_in_report, section4_non_prof_rows, section4_no_cert_rows,
   park_summary, person_row, sort_by_tenure, specialty_cert_rows, specialty_kpi,
+  cert_change_table_rows, week_change_lines, specialty_new_count,
   specialty_cert_type_table_rows, specialty_summary_rows, tenure_from_working_years,
 )
 from service.scheduled_task.report.personnel_cert_taxonomy import analyze_person_certs
@@ -148,10 +149,13 @@ def test_html_nationwide_section2_by_park():
   html = build_html(
     rows, [], has_prev=False, scope_label='全国各园区', period_label='2026 第 48 周',
     generated_at='2026-12-04 12:00', failed_profiles=0, with_park=True)
-  assert '按园区' in html and '按部门' not in html.split('id="sec-3"', 1)[0]
-  sec2 = html.split('id="sec-2"', 1)[1].split('id="sec-3"', 1)[0]
-  assert '部门' not in sec2 or '未填部门' not in sec2  # 表头无部门列
-  assert '廊坊园区' in sec2 and '惠州园区' in sec2
+  assert '2. 专业持证统计' in html
+  assert '2.2 园区持证信息' in html
+  sec1 = html.split('id="sec-2"', 1)[1].split('id="sec-3"', 1)[0]
+  assert sec1.find('2.1 本周持证信息变化') < sec1.find('2.2 园区持证信息')
+  assert '部门' not in sec1 or '未填部门' not in sec1  # 全国第 1 章是园区表，没有部门列
+  assert '廊坊园区' in sec1 and '惠州园区' in sec1
+  assert '3.1' not in html
 
 
 def test_html_contains_sections_and_appendix():
@@ -159,19 +163,37 @@ def test_html_contains_sections_and_appendix():
     [_row()], [], has_prev=False, scope_label='廊坊园区', period_label='2026 第 49 周',
     generated_at='2026-12-02 01:20', failed_profiles=0, with_park=False)
   assert '人员信息报告' in html
-  assert '按部门' in html and '按园区' not in html.split('id="sec-3"', 1)[0]
-  assert '专业与证书' in html
-  assert 'sec-appendix' not in html and '附录' not in html
-  assert '首份快照' in html
-  assert '口径' in html and '相较上一份快照' in html
+  assert '1. 总览' in html and '人员总数' in html and '新增人员' in html
+  sec1 = html.split('id="sec-1"', 1)[1].split('id="sec-2"', 1)[0]
+  assert sec1.find('1.1 员工年份统计') < sec1.find('1.2 新增员工统计') < sec1.find('1.3 员工变动统计') < sec1.find('1.4 离退员工统计')
+  assert html.find('id="sec-1"') < html.find('id="sec-2"')
+  assert '2. 专业持证统计' in html and '在册与持证' not in html
+  assert '工单统计期' not in html
+  assert '3. 专业与证书统计' in html
+  assert '4. 政治面貌与学历统计' in html and '4.1 政治面貌' in html and '4.2 学历统计' in html
+  assert '5. 员工户籍信息统计' in html and '3.1' not in html
+  assert '按园区' not in html.split('id="sec-notes"', 1)[0]
+  assert '3. 相较上一份快照' not in html
+  assert '2.2 部门持证信息' in html and '2.3 人员等级统计' in html
+  assert 'kpi-label">新登记<' in html
+  sec2cert = html.split('id="sec-2"', 1)[1].split('id="sec-3"', 1)[0]
+  assert sec2cert.find('2.1 本周持证信息变化') < sec2cert.find('2.2 部门持证信息') < sec2cert.find('2.3 人员等级统计')
+  assert '2.1 本周持证信息变化' in html
+  assert '首份快照，没有上一周可比较。' in html
+  assert '孙明华' not in html and '刁强龙' not in html
+  assert '口径' in html
+  assert html.find('id="sec-notes"') < html.find('id="sec-appendix-nonprof"')
+  assert '附录　非专业证人员' in html and '附录　无证书人员' in html
+  assert '4.1 非专业' not in html and '4.2 无证书' not in html
   assert '供配电人数' in html and '制冷人数' in html and '智能化人数' in html
-  sec3 = html.split('id="sec-3"', 1)[1].split('id="sec-4"', 1)[0]
-  assert '供配电人数' in sec3 and '持专业证人数' in sec3 and '持专业证率' in sec3
-  assert '证书类型' in sec3 and '证书名' not in sec3
-  assert 'rowspan="3"' in sec3
-  assert '非专业证与无证书人员' in html
-  assert '4.1 非专业证人员' in html and '4.2 无证书人员' in html
-  assert html.count('相较上一份快照') >= 1
+  sec2 = html.split('id="sec-3"', 1)[1].split('id="sec-4"', 1)[0]
+  assert html.find('id="sec-4"') < html.find('id="sec-5"') < html.find('id="sec-notes"')
+  sec4 = html.split('id="sec-4"', 1)[1].split('id="sec-5"', 1)[0]
+  assert sec4.find('4.1 政治面貌') < sec4.find('4.2 学历统计')
+  assert '供配电人数' in sec2 and '持专业证人数' in sec2 and '持专业证率' in sec2
+  assert '证书类型' in sec2 and '证书名' not in sec2
+  assert 'rowspan="3"' in sec2
+  assert '<details' not in html
 
 
 def test_specialty_kpi_counts_people_not_extra_certs():
@@ -182,16 +204,54 @@ def test_specialty_kpi_counts_people_not_extra_certs():
     _row(uid='u3', profession='制冷', certs='制冷证'),
     _row(uid='u4', profession='弱电', certs='AOS'),
   ]
-  changes = [
-    {'uid': 'u1', 'profession': '供配电', 'change': '新登记', 'cert': 'AOS'},
-    {'uid': 'u1', 'profession': '供配电', 'change': '新登记', 'cert': '低压电工作业证'},
-    {'uid': 'u4', 'profession': '弱电', 'change': '新登记', 'cert': 'AOS'},
+  power = specialty_kpi(rows, '供配电')
+  assert (power['n'], power['certified'], power['rate']) == (3, 1, '33.3%')
+  cold = specialty_kpi(rows, '制冷')
+  assert (cold['n'], cold['certified']) == (1, 1)
+  assert specialty_kpi(rows, '智能化')['n'] == 0
+
+
+def test_week_change_summary_and_people_table():
+  current = [
+    _row(uid='u1', name='甲', profession='制冷', dept='A1分部', tenure='2 年', certs='制冷证'),
+    _row(uid='u2', name='乙', profession='供配电', dept='A2分部', tenure='3 年', certs='低压电工作业证'),
   ]
-  power = specialty_kpi(rows, changes, '供配电', has_prev=True)
-  assert (power['n'], power['certified'], power['rate'], power['new_n']) == (3, 1, '33.3%', 1)
-  cold = specialty_kpi(rows, [], '制冷', has_prev=True)
-  assert (cold['n'], cold['certified'], cold['new_n']) == (1, 1, 0)
-  assert specialty_kpi(rows, changes, '智能化', has_prev=False)['new_n'] is None
+  previous = [
+    _row(uid='u1', name='甲', profession='制冷', dept='A1分部', tenure='2 年', certs=''),
+    _row(uid='u2', name='乙', profession='供配电', dept='A2分部', tenure='3 年', certs='低压电工作业证'),
+    _row(uid='u3', name='丙', profession='智能化', dept='A1分部', tenure='1 年', certs='消防设施操作员'),
+  ]
+  lines = week_change_lines(current, previous)
+  assert len(lines) <= 3
+  assert any('在册人数 2 人，较上周少 1 人' in line for line in lines)
+  assert any('智能化' in line for line in lines)
+  same = week_change_lines(current, current)
+  assert same == []
+  html = build_html(
+    current, [], has_prev=True, prev_rows=current, scope_label='廊坊园区',
+    period_label='2026 第 50 周', generated_at='2026-12-17 09:00',
+    failed_profiles=0, with_park=False)
+  assert '>无变化<' in html or '无变化' in html
+  assert '变化项' not in html
+  changed = build_html(
+    current, [], has_prev=True, prev_rows=previous, scope_label='廊坊园区',
+    period_label='2026 第 50 周', generated_at='2026-12-17 09:00',
+    failed_profiles=0, with_park=False)
+  assert '新增证书：制冷证' in changed and '去掉证书：消防设施操作员' in changed
+  assert '2.1 本周持证信息变化' in changed and '3. 相较上一份快照' not in changed
+  table = cert_change_table_rows(
+    [
+      {'profession': '制冷', 'name': '甲', 'dept': 'A1分部', 'tenure': '2 年',
+       'change': '新登记', 'cert': '制冷证', 'park': '廊坊园区'},
+    ],
+    with_park=True)
+  assert table[0][0] == '廊坊园区' and table[0][-1] == '新增证书：制冷证'
+  from service.scheduled_task.report.personnel import _diff_cert_pairs
+  changes = _diff_cert_pairs(current, previous)
+  assert specialty_new_count(changes, '制冷') == 1
+  assert specialty_new_count(changes, '供配电') == 0
+  assert specialty_new_count(changes, '智能化') == 0
+  assert '相较上一份快照，按人计' in changed
 
 
 def test_appendix_sorted_by_tenure_desc_blanks_last():
@@ -301,7 +361,7 @@ def test_grace_no_cert_left_out_of_headcount_and_section42():
   assert [r[1] for r in section4_no_cert_rows(rows, with_park=False)] == ['老人', '空龄']
   kept = rows_in_report(rows)
   assert {r['name'] for r in kept} == {'老人', '空龄', '有证'}
-  power = specialty_kpi(kept, [], '供配电', has_prev=False)
+  power = specialty_kpi(kept, '供配电')
   assert power['n'] == 3 and power['certified'] == 1
   table = specialty_cert_type_table_rows(kept)
   none = next(r for r in table if r[0] == '供配电' and r[1] == '无证书')
@@ -336,8 +396,8 @@ def test_pinghu_two_people_count_as_qualified_without_their_certs():
   same_name = _row(park='廊坊园区', uid='other', name='孙明华', profession='供配电',
                    certs='AOS证')
   rows = [sun, diao, same_name]
-  power = specialty_kpi(rows, [], '供配电', has_prev=False)
-  cold = specialty_kpi(rows, [], '制冷', has_prev=False)
+  power = specialty_kpi(rows, '供配电')
+  cold = specialty_kpi(rows, '制冷')
   assert power['certified'] == 1 and cold['certified'] == 1
   table = specialty_cert_type_table_rows(rows)
   power_pro = next(r for r in table if r[0] == '供配电' and r[1] == '专业证书')
@@ -384,6 +444,282 @@ def test_park_fetch_retries_login_failure_only():
   else:
     raise AssertionError('公司解析失败不应重试')
 
+def test_hukou_all_depts_nationwide_by_park():
+  import tempfile
+  from pathlib import Path
+
+  from service.scheduled_task.report.personnel_hukou import (
+    average_tenure, hukou_summary, province_of, render_hukou_map, top_province_text,
+  )
+
+  assert province_of('浙江省杭州市西湖区') == '浙江'
+  assert province_of('杭州市') == '浙江'
+  assert province_of('朝阳市') == '辽宁'
+  assert province_of('海南藏族自治州') == '青海'
+  assert province_of('') is None
+  assert province_of('写了但认不出') is None
+
+  rows = [
+    _row(uid='a', dept='廊坊A1', hukou='浙江省杭州市', tenure_days=365),
+    _row(uid='b', dept='廊坊A1', hukou='江苏省南京市', tenure_days=730),
+    _row(uid='c', dept='廊坊A1', hukou='', tenure_days=None),
+    _row(uid='d', dept='技术保障部', profession='职能', hukou='安徽省合肥市', tenure_days=365),
+    _row(uid='e', park='重庆园区', dept='重庆A1', hukou='四川省成都市', tenure_days=0),
+  ]
+  a1 = [row for row in rows if row['dept'] == '廊坊A1']
+  assert average_tenure(a1) == '1 年 6 个月'
+  assert average_tenure([_row(uid='z', tenure_days=None)]) == '—'
+  assert top_province_text(a1) == '江苏 1人、浙江 1人'
+  dept = {item['name']: item for item in hukou_summary(rows[:4], by='dept')}
+  assert dept['廊坊A1']['n'] == 3
+  assert dept['技术保障部']['n'] == 1
+  assert dept['技术保障部']['provinces'] == '安徽 1人'
+  assert all(row['dept'] != '技术保障部' for row in filter_scope_rows(rows[:4]))
+
+  html = build_html(
+    filter_scope_rows(rows[:4]), [], has_prev=False, scope_label='廊坊园区',
+    period_label='2026 第 49 周', generated_at='2026-12-17 10:00', failed_profiles=0,
+    with_park=False, hukou_rows=rows[:4], hukou_map='hukou-map.png')
+  sec3 = html.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
+  assert '3.1' not in sec3 and 'hukou-map.png' in sec3 and '主要城市' in sec3
+
+  assert [item['name'] for item in hukou_summary(rows, by='park')] == ['廊坊园区', '重庆园区']
+  html_n = build_html(
+    [], [], has_prev=False, scope_label='全国各园区', period_label='2026 第 49 周',
+    generated_at='2026-12-17 10:00', failed_profiles=0, with_park=True, hukou_rows=rows)
+  sec3n = html_n.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
+  assert '3.1' not in sec3n and '主要城市' in sec3n
+
+  detail = {'user': {'registeredResidence': '杭州市', 'name': '李四', 'workingYears': '1.5'}}
+  got = person_row(
+    {'uid': 'u9', 'name': '李四'}, detail, park='平湖园区', dept='技术保障部',
+    today=date(2026, 12, 17))
+  assert got['hukou'] == '杭州市' and province_of(got['hukou']) == '浙江'
+
+  dest = Path(tempfile.mkdtemp()) / 'hukou-map.png'
+  assert render_hukou_map({'浙江': 4, '江苏': 1}, dest)
+  assert dest.stat().st_size > 1000
+
+
+def test_province_rank_top10_and_cities():
+  from service.scheduled_task.report.personnel_hukou import city_of, province_of, province_rank_rows
+
+  assert province_of('朝阳市') == '辽宁' and city_of('朝阳市') == '朝阳'
+  assert province_of('北京市朝阳区') == '北京' and city_of('北京市朝阳区') == '朝阳'
+  assert province_of('河北省') == '河北' and city_of('河北省') is None
+  assert city_of('河北省廊坊市') == '廊坊'
+  assert city_of('浙江省杭州市西湖区') == '杭州'
+
+  rows = [
+    _row(uid='lf1', hukou='河北省廊坊市'),
+    _row(uid='lf2', hukou='河北省廊坊市'),
+    _row(uid='lf3', hukou='河北省廊坊市'),
+    _row(uid='hb', hukou='河北省'),
+    _row(uid='zjk', hukou='河北省张家口市'),
+    _row(uid='sjz', hukou='河北省石家庄市'),
+    _row(uid='blank', hukou=''),
+  ]
+  sizes = {
+    '浙江': 5, '江苏': 4, '广东': 4, '山东': 3, '河南': 3,
+    '四川': 2, '安徽': 2, '湖北': 2, '湖南': 1, '陕西': 1, '山西': 1,
+  }
+  for prov, n in sizes.items():
+    for i in range(n):
+      rows.append(_row(uid=f'{prov}{i}', hukou=prov))
+  ranked = province_rank_rows(rows)
+  assert len(ranked) == 10
+  assert ranked[0] == [1, '河北', 6, '廊坊 3人、张家口 1人、石家庄 1人']
+  assert [row[1] for row in ranked][-1] == '山西'
+  assert '湖南' not in [row[1] for row in ranked] and '陕西' not in [row[1] for row in ranked]
+
+  html = build_html(
+    [], [], has_prev=False, scope_label='廊坊园区', period_label='2026 第 49 周',
+    generated_at='2026-12-17 14:00', failed_profiles=0, with_park=False,
+    hukou_rows=rows)
+  sec3 = html.split('id="sec-5"', 1)[1].split('id="sec-notes"', 1)[0]
+  assert '3.1' not in sec3 and '主要城市' in sec3
+  assert '廊坊 3人、张家口 1人、石家庄 1人' in sec3
+
+
+def test_overview_before_chapter1():
+  import re
+  from service.scheduled_task.report.personnel import overview_html, tenure_year_table_rows
+
+  assert tenure_year_table_rows([
+    {'tenure_days': 0}, {'tenure_days': 364}, {'tenure_days': 365},
+    {'tenure_days': 1094}, {'tenure_days': 1095}, {'tenure_days': 1824},
+    {'tenure_days': 1825}, {'tenure_days': None},
+  ]) == [
+    ['1年以下', 2, '28.6%'],
+    ['1-3年', 2, '28.6%'],
+    ['3-5年', 2, '28.6%'],
+    ['5年以上', 1, '14.3%'],
+  ]
+
+  rows = [
+    _row(uid='a', profession='供配电', level='高级', tenure_days=365),
+    _row(uid='b', profession='供配电', level='中级', tenure_days=730),
+    _row(uid='c', profession='制冷', level='初级', tenure_days=None),
+    _row(uid='d', profession='智能化', level='无'),
+    _row(uid='e', profession='职能', dept='技术保障部', level=''),
+  ]
+  html = overview_html(rows, '50.0%', None)
+  assert html.find('人员总数') < html.find('专业持证率') < html.find('高级占比') < html.find('平均司龄')
+  assert 'kpi-label">高级占比</div><div class="kpi-value">20.0%' in html
+  assert 'kpi-label">平均司龄</div><div class="kpi-value">1 年 6 个月' in html
+  assert 'kpi-value">5<' in html
+  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>—</td>' in html
+  assert '<td>其他</td><td>1</td><td>—</td><td>—</td>' in html
+
+  compared = overview_html(rows, '50.0%', [{'uid': 'a', 'profession': '供配电'}])
+  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>1</td>' in compared
+  assert '<td>其他</td><td>1</td><td>—</td><td>1</td>' in compared
+  zero = overview_html(rows, '50.0%', [{'uid': row['uid']} for row in rows])
+  assert '<td>供配电</td><td>2</td><td>1 年 6 个月</td><td>0</td>' in zero
+
+  full = build_html(
+    rows[:4], [], has_prev=True, scope_label='平湖园区', period_label='2026 第 51 周',
+    generated_at='2026-12-17 15:20', failed_profiles=0, with_park=False,
+    hukou_rows=rows, prev_rows=rows[:1])
+  assert '1. 总览' in full and full.find('id="sec-1"') < full.find('id="sec-2"')
+  chapter = full.split('id="sec-2"', 1)[1].split('id="sec-3"', 1)[0]
+  overview = full.split('id="sec-1"', 1)[1].split('id="sec-2"', 1)[0]
+  assert '技术保障部' not in chapter
+
+  def _value(fragment, label):
+    match = re.search(rf'kpi-label">{label}</div><div class="kpi-value">([^<]+)', fragment)
+    assert match, label
+    return match.group(1)
+
+  assert _value(overview, '专业持证率') == _value(chapter, '持专业证率')
+  assert _value(overview, '人员总数') == '5'
+  assert '<td>—</td>' in overview  # 没有全员底稿时新增人员是「—」，不拿持证快照充数
+
+
+def test_level_same_scope_as_certified_table():
+  import tempfile
+  from pathlib import Path
+
+  from service.scheduled_task.report.personnel_profile import (
+    grade_of, level_counts, level_table_rows, render_level_donut,
+  )
+
+  assert grade_of('') == '无' and grade_of('无') == '无'
+  assert grade_of('2') == '中级' and grade_of('初级') == '初级'
+  rows = [
+    _row(uid='a', park='平湖园区', dept='平湖A1分部', level='高级'),
+    _row(uid='b', park='平湖园区', dept='平湖A1分部', level='中级'),
+    _row(uid='c', park='平湖园区', dept='平湖A1分部', level=''),
+    _row(uid='d', park='平湖园区', dept='平湖A2分部', level='初级'),
+    _row(uid='e', dept='技术保障部', profession='职能', level='高级'),
+  ]
+  kept = rows_in_report(filter_scope_rows(rows))
+  assert [row['uid'] for row in kept] == ['a', 'b', 'c', 'd']
+  headers, body = level_table_rows(kept, with_park=False)
+  assert headers == ['部门', '总人数', '高级', '中级', '初级', '无', '占比']
+  assert body[0][:6] == ['平湖A1分部', 3, 1, 1, 0, 1]
+  parts = [int(item[:-1]) for item in body[0][6].split('/')]
+  assert sum(parts) == 100 and parts[2] == 0
+  assert body[1][0] == '平湖A2分部'
+  assert '技术保障部' not in str(body)
+
+  national = [
+    _row(uid='n1', park='惠州园区', dept='惠州A2', level='无'),
+    _row(uid='n2', park='廊坊园区', dept='廊坊A1', level='高级'),
+  ]
+  headers_n, body_n = level_table_rows(national, with_park=True)
+  assert headers_n[0] == '园区'
+  assert [row[0] for row in body_n] == ['廊坊园区', '惠州园区']
+
+  got = person_row(
+    {'uid': 'u9', 'name': '李四', 'level': '中级'},
+    {'user': {'professionLevel': 3, 'name': '李四'}},
+    park='平湖园区', dept='平湖A1分部', today=date(2026, 12, 17))
+  assert got['level'] == '中级'
+  assert level_counts([got])['中级'] == 1
+
+  dest = Path(tempfile.mkdtemp()) / 'level-donut.png'
+  assert render_level_donut(level_counts(kept), dest)
+  assert dest.stat().st_size > 1000
+
+
+def test_politics_and_education_charts():
+  import tempfile
+  from pathlib import Path
+
+  from service.scheduled_task.report.personnel_profile import (
+    education_counts, education_of, politics_counts, politics_of,
+    render_education_bars, render_politics_pie,
+  )
+
+  assert politics_of('中共预备党员') == '中共预备党员'
+  assert politics_of('预备党员') == '中共预备党员'
+  assert politics_of('党员') == '中共党员'
+  assert politics_of('') == '未填'
+  assert education_of('博士研究生') == '博士'
+  assert education_of('大学本科') == '本科'
+  assert education_of('大学专科') == '大专'
+  assert education_of('高中') == '高中/中专'
+  assert education_of('') == '未填'
+
+  rows = [
+    _row(uid='a', politics='预备党员', education='博士研究生'),
+    _row(uid='b', politics='党员', education='大学本科'),
+    _row(uid='c', politics='党员', education='大学专科'),
+    _row(uid='d', dept='技术保障部', profession='职能', politics='群众', education='高中'),
+    _row(uid='e', politics='', education=''),
+  ]
+  assert politics_counts(rows) == [('中共党员', 2), ('中共预备党员', 1), ('群众', 1), ('未填', 1)]
+  assert [name for name, _ in education_counts(rows)] == ['博士', '本科', '大专', '高中/中专', '未填']
+  assert sum(n for _, n in politics_counts(rows)) == len(rows)
+  assert sum(n for _, n in education_counts(rows)) == len(rows)
+
+  folder = Path(tempfile.mkdtemp())
+  pie = folder / 'politics-pie.png'
+  bars = folder / 'education-bars.png'
+  assert render_politics_pie(politics_counts(rows), pie)
+  assert render_education_bars(education_counts(rows), bars)
+  assert pie.stat().st_size > 1000 and bars.stat().st_size > 1000
+
+  detail = {'user': {'politicalStatus': '共青团员', 'highestEducation': '硕士研究生', 'name': '李四'}}
+  got = person_row(
+    {'uid': 'u9', 'name': '李四'}, detail, park='平湖园区', dept='技术保障部',
+    today=date(2026, 12, 17))
+  assert got['politics'] == '共青团员' and politics_of(got['politics']) == '共青团员'
+  assert got['education'] == '硕士研究生' and education_of(got['education']) == '硕士'
+
+
+def test_staff_moves_names_and_park_column():
+  from service.scheduled_task.report.personnel import overview_html, staff_move_tables
+
+  current = [
+    _row(uid='new', name='新人', profession='职能', dept='技术保障部', park='平湖园区'),
+    _row(uid='stay', name='未动', profession='供配电', dept='平湖A1分部', park='平湖园区'),
+    _row(uid='move', name='调动', profession='制冷', dept='平湖A2分部', park='平湖园区'),
+    _row(uid='cross', name='跨园', profession='智能化', dept='惠州A1', park='惠州园区'),
+  ]
+  prev = [
+    {'uid': 'stay', 'name': '未动', 'profession': '供配电', 'dept': '平湖A1分部', 'park': '平湖园区'},
+    {'uid': 'move', 'name': '调动', 'profession': '供配电', 'dept': '平湖A1分部', 'park': '平湖园区'},
+    {'uid': 'gone', 'name': '离职', 'profession': '制冷', 'dept': '平湖A1分部', 'park': '平湖园区'},
+    {'uid': 'cross', 'name': '跨园', 'profession': '智能化', 'dept': '惠州A1', 'park': '廊坊园区'},
+  ]
+  tables = staff_move_tables(current, prev, with_park=True)
+  assert tables['joined'] == [['平湖园区', '职能', '技术保障部', '新人']]
+  assert tables['left'] == [['平湖园区', '制冷', '平湖A1分部', '离职']]
+  assert ['平湖园区', '调动', '平湖A1分部', '平湖A2分部', '供配电', '制冷'] in tables['moved']
+  assert ['廊坊园区 → 惠州园区', '跨园', '惠州A1', '惠州A1', '智能化', '智能化'] in tables['moved']
+  flat = ''.join(''.join(row) for row in tables['joined'] + tables['moved'] + tables['left'])
+  assert '未动' not in flat
+
+  old = staff_move_tables(current, [{'uid': 'stay', 'profession': '供配电'}], with_park=False)
+  assert old == {'joined': None, 'moved': None, 'left': None}
+  html = overview_html(current, '1.0%', prev, with_park=False)
+  assert '<td>新人</td>' in html and '1.3 员工变动统计' in html
+  assert overview_html(current, '1.0%', None).count('<p>—</p>') == 3
+  assert overview_html([], '—', []).count('<p>无</p>') == 3
+
+
 if __name__ == '__main__':
   test_preset_name_and_clock()
   test_monday_the_first_defers_to_tuesday_same_clock()
@@ -402,6 +738,13 @@ if __name__ == '__main__':
   test_park_summary_aggregates_by_park_only()
   test_html_nationwide_section2_by_park()
   test_html_contains_sections_and_appendix()
+  test_hukou_all_depts_nationwide_by_park()
+  test_province_rank_top10_and_cities()
+  test_overview_before_chapter1()
+  test_staff_moves_names_and_park_column()
+  test_level_same_scope_as_certified_table()
+  test_politics_and_education_charts()
   test_specialty_kpi_counts_people_not_extra_certs()
+  test_week_change_summary_and_people_table()
   test_appendix_sorted_by_tenure_desc_blanks_last()
   print('ok')
