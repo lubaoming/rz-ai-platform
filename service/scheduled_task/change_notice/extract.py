@@ -40,6 +40,7 @@ _SYSTEM = (
   ' "actual_start": str|null, "actual_end": str|null,'
   ' "contact": str|null, "reason": str|null, "title": str|null,'
   ' "dc": str|null, "level": str|null, "scope": str|null,'
+  ' "devices": str|null, "shield_devices": str|null,'
   ' "ticket_no": str|null, "progress": str|null}。\n'
   '时间一律写成 "YYYY-MM-DD HH:MM"。actual_start/actual_end 是实际开始/结束时间，'
   '「完成时间」算 actual_end；不要拿计划时间顶替。contact 只填变更操作人姓名，'
@@ -48,7 +49,8 @@ _SYSTEM = (
 
 _FENCE_RE = re.compile(r'^```[a-zA-Z]*\s*|\s*```$')
 _JSON_RE = re.compile(r'\{[\s\S]*\}')
-_TEXT_KEYS = ('contact', 'reason', 'title', 'scope', 'progress', 'level', 'ticket_no')
+_TEXT_KEYS = ('contact', 'reason', 'title', 'scope', 'devices', 'shield_devices',
+              'progress', 'level', 'ticket_no')
 # 原文出现这些词 → 说明本该有负责人字段；确定性解析却没抽出姓名时交给模型兜底
 _PERSON_CUE = re.compile(r'负责人|工程师|联系人|操作人|值班人员|姓名')
 
@@ -134,7 +136,7 @@ def apply(event: dict, norm: dict) -> bool:
     if names:
       event['contact'] = '、'.join(names)
       changed = True
-  for key in ('reason', 'title', 'scope', 'progress'):
+  for key in ('reason', 'title', 'scope', 'devices', 'shield_devices', 'progress'):
     if norm.get(key) and not event.get(key):
       event[key] = norm[key]
       changed = True

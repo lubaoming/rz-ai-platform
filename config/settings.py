@@ -511,6 +511,23 @@ class Settings(BaseSettings):
   KAFKA_TOPIC_ALARM_ORDER: str = 'ems-alarm-order-rz'
   KAFKA_ALARM_ORDER_GROUP_ID: str = 'rz-dcim-alarm-order'
 
+  # ==================== DCIM 变更计划（计划快照 + 计划范围内告警 → PG） ====================
+  # 文档 §11 `ems-alter-plan`：每次推送是**全量快照**（plan/parentPlan/shieldList/scopeList
+  # 都在一条里），Kafka key == planId；`stop`（0-开始 / 1-结束）是同一消息里的字段，
+  # 同一 planId 可反复启停 → 落库 `(cluster, planId)` upsert 成当前态、分区内最后一条为准。
+  # 时间窗只在 `parentPlan.startTime/endTime`（叶子 plan 的恒为 0）。
+  # 落库：`dcim_alter_plans` + `dcim_alter_plan_history`。
+  DCIM_ALTER_PLAN_ENABLED: bool = False
+  KAFKA_TOPIC_ALTER_PLAN: str = 'ems-alter-plan'
+  KAFKA_ALTER_PLAN_GROUP_ID: str = 'rz-dcim-alter-plan'
+
+  # 文档 §12 `ems-alter-plan-alarm`：计划范围内的告警（key == alterationPlanId）。
+  # 同一 eventLogId 按多个计划各推一次 → 复合 guid `eventLogId:alterationPlanId` 去重，
+  # `event_log_id` 可回查 `dcim_alarms.guid`（补 status/alarm_level/alarm_type/shield_alarm）。
+  # 落库：`dcim_alter_plan_alarms` + `dcim_alter_plan_alarm_history`。
+  KAFKA_TOPIC_ALTER_PLAN_ALARM: str = 'ems-alter-plan-alarm'
+  KAFKA_ALTER_PLAN_ALARM_GROUP_ID: str = 'rz-dcim-alter-plan-alarm'
+
   # ==================== 数据中心事件统计表（以飞书园区群通报为入口） ====================
   # 一行 = 一次已通报事件（速报 + 首报），关联告警与工单补全原因/进展/时长。
   # 通报原文落 PG `dcim_incident_reports`，往期窗口可直接重算，不固化 22 列快照。
@@ -986,6 +1003,10 @@ class Settings(BaseSettings):
   SECURITY_VIDEO_FRAME_FPS: float = 1.0       # 抽帧帧率
   SECURITY_VIDEO_FRAME_WIDTH: int = 960       # 抽帧宽度（ffmpeg scale=w:-2）
   SECURITY_VIDEO_MAX_FRAMES: int = 60         # 送入模型的最大帧数（超出均匀抽稀，不截时长）
+  # 空间关系台账（区域树/监控点/门禁点/门禁设备落 Mongo，定时全量同步上游）
+  SECURITY_TOPOLOGY_SYNC_ENABLED: bool = True   # 仅 SECURITY_ENABLED 时生效
+  SECURITY_TOPOLOGY_SYNC_INTERVAL_SECONDS: int = 3600
+  SECURITY_TOPOLOGY_DROP_GUARD_RATIO: float = 0.5  # 新拉条数较旧快照骤降超此比例则不覆盖
 
   # ==================== Mage-VL 视频分析（Gradio REST） ====================
   # 服务：http://10.102.170.26:7861（已开登录鉴权，账号 rangeIDC；

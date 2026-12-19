@@ -28,6 +28,10 @@
   python -m service.query.security.cli --mage-probe /tmp/clip.mp4 \\
     --question "描述画面内容，200字以内"
 
+  # 空间关系台账（区域/监控点/门禁点/门禁设备）手动全量同步与状态查看（读写 Mongo）
+  python -m service.query.security.cli --sync-topology [--instance 平湖A1] [--force]
+  python -m service.query.security.cli --topology-status [--instance 平湖A1]
+
 抓拍/录制/分析会把产物落到会话目录 `{thread}/security/`（thread_id=security-cli），
 打印可访问的 URL 与本地路径。
 """
@@ -40,7 +44,7 @@ import sys
 from pathlib import Path
 
 from core.agent.user_context import set_current_thread_id
-from service.query.security import client
+from service.query.security import client, config, topology
 
 # 列表查询能力 → 中文名（--check 逐条核对）
 _CHECK_CAPS = (
@@ -213,6 +217,53 @@ async def _mage_probe(args) -> int:
   return 0
 
 
+def _target_instances(args):
+  """--instance 指定单个园区，未指定用配置里的全部实例。"""
+  if args.instance:
+    return [config.resolve(args.instance)]
+  return config.instances()
+
+
+async def _sync_topology(args) -> int:
+  try:
+    insts = _target_instances(args)
+  except config.SecurityConfigError as e:
+    print(f'配置错误：{e}')
+    return 1
+  failures = 0
+  for inst in insts:
+    for rec in await topology.sync_instance(inst, force=args.force):
+      counts = rec.get('counts') or {}
+      changes = rec.get('changes') or {}
+      tag = 'OK' if rec.get('ok') else ('SKIP' if rec.get('skipped') else 'FAIL')
+      if not rec.get('ok'):
+        failures += 1
+      print(
+        f"[{tag}] {rec.get('instance')} / {rec.get('kind')}  "
+        f"{counts.get('old', 0)} -> {counts.get('new', 0)}  "
+        f"变化={changes}  {rec.get('duration_ms', 0)}ms  "
+        f"{rec.get('error') or ''}"
+      )
+  return failures
+
+
+async def _topology_status(args) -> int:
+  try:
+    insts = _target_instances(args)
+  except config.SecurityConfigError as e:
+    print(f'配置错误：{e}')
+    return 1
+  rows = await topology.status(insts)
+  for row in rows:
+    tag = 'STALE' if row.get('stale') else 'FRESH'
+    print(
+      f"[{tag}] {row.get('instance')} / {row.get('kind')}  "
+      f"count={row.get('count')}  synced_at={row.get('synced_at') or '-'}  "
+      f"{row.get('last_error') or ''}"
+    )
+  return 0
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description='安防平台本机核对')
   group = parser.add_mutually_exclusive_group(required=True)
@@ -224,7 +275,10 @@ def main() -> None:
   group.add_argument('--live-clip', metavar='CAMERA', help='实时录一段（支持逗号多路）')
   group.add_argument('--analyze-video', metavar='CAMERA', help='录片段并按 --question 做视频分析')
   group.add_argument('--mage-probe', metavar='MP4', help='本地 mp4 直连 Mage-VL')
+  group.add_argument('--sync-topology', action='store_true', help='全量同步空间关系台账到 Mongo')
+  group.add_argument('--topology-status', action='store_true', help='查看台账各园区各类型条数与同步时间')
   parser.add_argument('--instance', default='', help='园区/地点名（多实例必填）')
+  parser.add_argument('--force', action='store_true', help='--sync-topology 绕过缩水保护强制覆盖')
   parser.add_argument('--question', default='', help='--analyze/--analyze-video/--mage-probe 的问题')
   parser.add_argument('--start', default='', help='起始时间（YYYY-MM-DD 或 ISO8601）')
   parser.add_argument('--end', default='', help='结束时间（YYYY-MM-DD 或 ISO8601）')
@@ -234,6 +288,10 @@ def main() -> None:
 
   if args.check:
     sys.exit(1 if asyncio.run(_check(args)) else 0)
+  if args.sync_topology:
+    sys.exit(1 if asyncio.run(_sync_topology(args)) else 0)
+  if args.topology_status:
+    sys.exit(asyncio.run(_topology_status(args)))
   if args.snapshot:
     sys.exit(asyncio.run(_snapshot(args)))
   if args.recordings:

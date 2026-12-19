@@ -27,6 +27,8 @@ _TZ = ZoneInfo('Asia/Shanghai')
 
 _HTML_BREAK = re.compile(r'<\s*br\s*/?\s*>|<\s*/\s*(?:p|div)\s*>', re.I)
 _HTML_TAG = re.compile(r'<[^>]+>')
+_MD_HEADING = re.compile(r'(?m)^[ \t]{0,3}#{1,6}[ \t]+')
+_MD_SEP_CELL = re.compile(r'^:?-{1,}:?$')
 
 _RE_PH = re.compile(r'【[^】]{0,30}(?:维护通告|变更通告)】\s*[-－]?\s*(开启|开始|完成|结束|关闭)')
 _RE_LF = re.compile(r'【\s*变更\s*(开始|完成|结束)\s*-?\s*通知\s*】')
@@ -65,6 +67,8 @@ _ALIASES = {
   '变更名称': 'title',
   '变更等级': 'level', '等级': 'level',
   '变更影响范围': 'scope', '变更范围': 'scope', '影响范围': 'scope', '影响': 'scope',
+  '变更设备': 'devices', '变更设备表': 'devices', '变更设备清单': 'devices',
+  '屏蔽设备': 'shield_devices', '屏蔽设备表': 'shield_devices', '屏蔽设备清单': 'shield_devices',
   # 负责人三档（出口只取命中最高的一档、不合并）：① 变更操作人 = 真正执行变更的人，最高优先；
   # ② 负责人性质标签作兜底；③ 值班工程师/值班人员最后兜底。把「变更操作人」和「相关负责人/
   # 现场联系人(值班)」并进同一列，会把值班名单也当成操作人（一张卡片 4~6 个名字的根因）。
@@ -106,7 +110,7 @@ _ENABLED_FORMATS = frozenset({'lf', 'bracket', 'ph', 'card', 'repair', 'part'})
 
 # 未登记标签里命中这些词才值得交给模型兜底；否则仍按续行处理
 # （`5F-3#电力室:` 这类影响范围的续行没有语义提示词，不能被当成缺失字段）。
-_HINT_RE = re.compile(r'时间|描述|负责人|联系人|操作人|地点|位置|内容|等级|范围|工单|单号|标题|'
+_HINT_RE = re.compile(r'时间|描述|负责人|联系人|操作人|地点|位置|内容|等级|范围|设备|工单|单号|标题|'
                       r'原因|进展|进度|告警|人员')
 
 # 负责人字段清洗：先合并「秦   昊」这类大字间距，再按分隔符切，剥掉前缀标签与电话/工号。
@@ -167,7 +171,9 @@ def normalize_text(text: str) -> str:
   value = (text or '').replace('\u00a0', ' ').replace('**', '')
   value = _HTML_BREAK.sub('\n', value)
   value = _HTML_TAG.sub('', value)
-  return unicodedata.normalize('NFKC', value)
+  value = unicodedata.normalize('NFKC', value)
+  # markdown 标题前缀（`### 变更设备`）剥掉，标题行才能作为字段锚点被识别
+  return _MD_HEADING.sub('', value)
 
 
 def _status_of(verb: str) -> str:
@@ -255,7 +261,31 @@ def _classify_line(line: str, is_start: bool = False) -> tuple[str, str, str]:
       return 'field', _field_key(label, is_start), m.group(2).strip()
     if _HINT_RE.search(label):
       return 'unknown', label, m.group(2).strip()
+  # 无冒号的裸标题行（`变更设备` / `### 变更设备` / `【变更设备】` 剥括号后）＝字段锚点，
+  # 开一个空值字段，后续表格行 / 续行并入它。
+  bare = line.strip().lstrip('-•·* \t').strip()
+  if bare and _field_key(bare, is_start):
+    return 'field', _field_key(bare, is_start), ''
   return 'cont', '', line
+
+
+def _is_table_sep(line: str) -> bool:
+  """markdown 表格分隔行（`|---|---|` / `|:--|--:|`）。"""
+  s = line.strip()
+  if '|' not in s:
+    return False
+  cells = [c.strip() for c in s.strip('|').split('|')]
+  return bool(cells) and all(_MD_SEP_CELL.match(c) for c in cells)
+
+
+def _table_cells(line: str) -> list[str]:
+  """表格行 → 去空白、去空单元格的单元格文本列表。"""
+  s = line.strip()
+  if s.startswith('|'):
+    s = s[1:]
+  if s.endswith('|'):
+    s = s[:-1]
+  return [c.strip() for c in s.split('|') if c.strip()]
 
 
 def _extract_fields(norm: str, is_start: bool = False) -> tuple[dict[str, str], list[str]]:
@@ -264,32 +294,77 @@ def _extract_fields(norm: str, is_start: bool = False) -> tuple[dict[str, str], 
   负责人三档键（`contact` / `contact_owner` / `contact_fallback`）**累加**而非首见即定：
   现场常把值班电话、值班工程师、变更负责人堆在多个标签里，先出现的可能是电话串。
   返回 `(fields, unknown_labels)`；未知语义标签只记名字，值交给模型兜底。
+
+  表格（markdown 表格 / 卡片 table 组件经 `workflow` 渲染成 markdown 行）不当普通行拆：
+  分隔行与表头行跳过，数据行首格命中标签→成字段，否则作为 `last_key` 的续行并入
+  （单元格用 `；` 连成一行可读文本）；非表格行仍按 `|` 拆段（`lf` 格式的 `标签：值 | 标签：值`）。
   """
   fields: dict[str, str] = {}
   unknown: list[str] = []
   last_key = ''
-  for raw in norm.replace('|', '\n').split('\n'):
-    line = raw.strip()
-    if not line or _is_header_line(line):
-      continue
-    kind, key, value = _classify_line(line, is_start)
-    if kind == 'field':
-      if key in _ACCUMULATE_KEYS:
-        prev = fields.get(key, '')
-        if value and value not in prev:
-          fields[key] = f'{prev}\n{value}' if prev else value
-        elif not prev:
-          fields[key] = value
-      elif key not in fields or (not fields[key] and value):
+  lines = norm.split('\n')
+
+  def set_field(key: str, value: str) -> None:
+    if key in _ACCUMULATE_KEYS:
+      prev = fields.get(key, '')
+      if value and value not in prev:
+        fields[key] = f'{prev}\n{value}' if prev else value
+      elif not prev:
         fields[key] = value
-      last_key = key
-    elif kind == 'unknown':
-      if key not in unknown:
-        unknown.append(key)
-      last_key = ''
-    elif kind == 'cont':
-      if last_key and line:
-        fields[last_key] = f'{fields.get(last_key, "")}\n{line}'.strip('\n')
+    elif key not in fields or (not fields[key] and value):
+      fields[key] = value
+
+  in_table = False
+  for idx, raw in enumerate(lines):
+    line = raw.strip()
+    if not line:
+      continue
+    if _is_table_sep(line):
+      in_table = True
+      continue
+    nxt = next((l.strip() for l in lines[idx + 1:] if l.strip()), '')
+    if '|' in line and _is_table_sep(nxt):
+      # 表头行（下一行是分隔行）→ 跳过，进入表格态
+      in_table = True
+      continue
+    # 非表格行可能是单行 `lf` 报文（`【变更开始-通知】 | 标签：值 | …`）：表头判断必须在
+    # 按 `|` 拆段之后做，否则整行会被 `_is_header_line` 吞掉。
+    wrapped = line.startswith('|') or line.endswith('|')
+    plain = _PLAIN.match(line)
+    label = plain.group(1).strip() if plain else ''
+    looks_field = bool(label and (_field_key(label, is_start)
+                                  or _HINT_RE.search(label)))
+    is_row = '|' in line and (
+      wrapped or (in_table and not looks_field and not _is_header_line(line)))
+    if is_row:
+      cells = _table_cells(line)
+      in_table = True
+      if not cells:
+        continue
+      first_key = _field_key(cells[0], is_start)
+      if first_key:
+        set_field(first_key, '；'.join(cells[1:]))
+        last_key = first_key
+      elif last_key:
+        row_text = cells[0] if len(cells) == 1 else f'{cells[0]}：{"；".join(cells[1:])}'
+        fields[last_key] = f'{fields.get(last_key, "")}\n{row_text}'.strip('\n')
+      continue
+    in_table = False
+    for seg in raw.split('|'):
+      seg = seg.strip()
+      if not seg or _is_header_line(seg):
+        continue
+      kind, key, value = _classify_line(seg, is_start)
+      if kind == 'field':
+        set_field(key, value)
+        last_key = key
+      elif kind == 'unknown':
+        if key not in unknown:
+          unknown.append(key)
+        last_key = ''
+      elif kind == 'cont':
+        if last_key and seg:
+          fields[last_key] = f'{fields.get(last_key, "")}\n{seg}'.strip('\n')
   return fields, unknown
 
 
@@ -493,6 +568,8 @@ def parse_message(text: str, create_time: int, park: str = '', sender: str = '')
     'actual_end': parse_dt(fields.get('aend', '')),
     'reason': fields.get('reason', '').strip(),
     'scope': fields.get('scope', '').strip(),
+    'devices': fields.get('devices', '').strip(),
+    'shield_devices': fields.get('shield_devices', '').strip(),
     'contact': '、'.join(contact),
     'progress': fields.get('progress', '').strip(),
     'sender': (sender or '').strip(),

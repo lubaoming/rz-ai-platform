@@ -337,11 +337,32 @@ async def _scan(
   return await _scan_once(inst, path, name_field, stripped, extra_body)
 
 
+async def _ledger_resolve(inst, path: str, name: str, label: str) -> dict | None:
+  """台账优先按名称解析（命中直接返回；无快照/0 命中返回 None 回退实时扫描）。"""
+  from service.query.security import topology
+
+  kind = topology.ledger_kind_for_path(path)
+  if not kind:
+    return None
+  try:
+    return await topology.resolve_from_ledger(inst, kind, name, label)
+  except SecurityError:
+    raise
+  except Exception as e:
+    logger.warning(
+      'security 台账解析异常，回退实时扫描（%s/%s）: %s', inst.name, kind, e,
+    )
+    return None
+
+
 async def _resolve_one(
   inst, path: str, name_field: str, name: str, label: str,
   extra_body: dict | None = None,
 ) -> dict:
   """名称 → 唯一对象；0/多命中报错并列候选，不猜。"""
+  hit = await _ledger_resolve(inst, path, name, label)
+  if hit is not None:
+    return hit
   records = await _scan(inst, path, name_field, name, extra_body)
   target = _norm(name)
   exact = [r for r in records if _norm(_rec_name(r)) == target]
@@ -459,9 +480,27 @@ async def _query_elevator_events(inst, params: dict) -> dict:
   return _list_result(data, 'list', page_no, page_size, inst, extra)
 
 
+async def _ledger_query(inst, kind: str, **kwargs) -> dict | None:
+  """台账查询（有快照走本地过滤分页；无快照/异常返回 None 回退实时接口）。"""
+  from service.query.security import topology
+
+  try:
+    return await topology.query_ledger(inst, kind, **kwargs)
+  except Exception as e:
+    logger.warning(
+      'security 台账查询异常，回退实时接口（%s/%s）: %s', inst.name, kind, e,
+    )
+    return None
+
+
 async def _query_doors(inst, params: dict) -> dict:
   keyword = (params.pop('keyword', '') or '').strip()
   page_no, page_size = _page(params)
+  result = await _ledger_query(
+    inst, 'doors', keyword=keyword, page_no=page_no, page_size=page_size,
+  )
+  if result is not None:
+    return result
   body: dict = {'pageNo': page_no, 'pageSize': page_size}
   if keyword:
     body['name'] = keyword
@@ -473,11 +512,15 @@ async def _query_acs_devices(inst, params: dict) -> dict:
   keyword = (params.pop('keyword', '') or '').strip()
   with_online = _truthy(params.pop('with_online', ''))
   page_no, page_size = _page(params)
-  body: dict = {'pageNo': page_no, 'pageSize': page_size}
-  if keyword:
-    body['name'] = keyword
-  data = await http.post(inst, endpoints.ENDPOINTS['security.query_acs_devices'].path, body)
-  result = _list_result(data, 'list', page_no, page_size, inst)
+  result = await _ledger_query(
+    inst, 'acs_devices', keyword=keyword, page_no=page_no, page_size=page_size,
+  )
+  if result is None:
+    body: dict = {'pageNo': page_no, 'pageSize': page_size}
+    if keyword:
+      body['name'] = keyword
+    data = await http.post(inst, endpoints.ENDPOINTS['security.query_acs_devices'].path, body)
+    result = _list_result(data, 'list', page_no, page_size, inst)
   if with_online:
     status = await _online_map(inst)
     for rec in result['records']:
@@ -518,6 +561,11 @@ async def _query_orgs(inst, params: dict) -> dict:
 async def _query_regions(inst, params: dict) -> dict:
   keyword = (params.pop('keyword', '') or '').strip()
   page_no, page_size = _page(params)
+  result = await _ledger_query(
+    inst, 'regions', keyword=keyword, page_no=page_no, page_size=page_size,
+  )
+  if result is not None:
+    return result
   body: dict = {
     'pageNo': page_no, 'pageSize': page_size, 'resourceType': 'region',
   }
@@ -528,20 +576,39 @@ async def _query_regions(inst, params: dict) -> dict:
 
 
 async def _query_cameras(inst, params: dict) -> dict:
+  from service.query.security import topology
+
   keyword = (params.pop('keyword', '') or '').strip()
   region = (params.pop('region', '') or '').strip()
   page_no, page_size = _page(params)
-  body: dict = {'pageNo': page_no, 'pageSize': page_size}
-  if keyword:
-    body['name'] = keyword
   extra: dict = {}
+  region_id = None
+  region_codes: set[str] | None = None
   if region:
     rec = await _resolve_one(
       inst, endpoints.ENDPOINTS['security.query_regions'].path, 'name', region, '区域',
       extra_body={'resourceType': 'region'},
     )
-    body['regionIndexCodes'] = [_rec_id(rec)]
+    region_id = _rec_id(rec)
     extra['resolved_region'] = _rec_name(rec)
+    try:
+      region_codes = await topology.camera_region_filter(inst, region_id)
+    except Exception as e:
+      logger.warning('security 区域子树展开异常，回退单区域过滤（%s）: %s', inst.name, e)
+      region_codes = None
+    if region_codes is None:
+      region_codes = {str(region_id)} if region_id is not None else set()
+  result = await _ledger_query(
+    inst, 'cameras', keyword=keyword, page_no=page_no, page_size=page_size,
+    region_codes=region_codes, extra=extra,
+  )
+  if result is not None:
+    return result
+  body: dict = {'pageNo': page_no, 'pageSize': page_size}
+  if keyword:
+    body['name'] = keyword
+  if region:
+    body['regionIndexCodes'] = [region_id]
   data = await http.post(inst, endpoints.ENDPOINTS['security.query_cameras'].path, body)
   return _list_result(data, 'list', page_no, page_size, inst, extra)
 

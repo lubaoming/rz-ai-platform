@@ -25,14 +25,13 @@ _BORDER = Border(bottom=_THIN)
 _WRAP_TOP = Alignment(vertical='top', wrap_text=True)
 _CENTER = Alignment(horizontal='center', vertical='center')
 
-# 20 列宽度：时间列固定 22（`YYYY年MM月DD日HH时MM分SS秒` 单行可读），
-# 名称/原因/进展宽一些，留空的人工填写列窄
+# 14 列宽度：时间列固定 22（`YYYY年MM月DD日HH时MM分SS秒` 单行可读），
+# 名称/原因/进展宽一些
 _WIDTHS: dict[str, float] = {
   '序号': 6, '日期': 12, '发生时间': 22, '速报时间': 22, '首报时间': 22,
-  '地点': 26, '事件等级': 9, '事件类型': 20, '事件名称': 50, '专业': 8,
-  '事件原因': 34, '事件进展': 20, '是否完成': 9, '完成时间': 22,
-  '处理结果': 20, '处理时长': 10, '过程有无违规': 18, '应急超15min违规': 16,
-  '实时跟踪人员': 12, '经手人': 10,
+  '地点': 26, '事件类型': 20, '事件名称': 50,
+  '事件原因': 34, '事件进展': 20, '完成时间': 22,
+  '处理结果': 20, '处理时长': 10, '过程有无违规': 18,
 }
 
 # 行高按内容自适应，封顶 8 行（约 112pt）：超长原文不撑爆表格，
@@ -96,7 +95,7 @@ def _write_rows(ws, rows: list[dict]) -> None:
       if name == '日期' and cell.value:
         cell.number_format = 'yyyy-mm-dd'
         cell.alignment = _CENTER
-      elif name in ('序号', '事件等级', '专业', '是否完成', '处理时长'):
+      elif name in ('序号', '处理时长'):
         cell.alignment = _CENTER
 
 

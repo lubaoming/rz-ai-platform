@@ -19,6 +19,7 @@ import json
 import pandas as pd
 
 from service.scheduled_task.report.question_compute import compute_stats
+from service.scheduled_task.report.common import _pct
 
 _WINDOW = {'cur': ('2026-08-21', '2026-08-27'), 'prev': ('2026-08-14', '2026-08-20')}
 
@@ -261,12 +262,19 @@ def test_scorecard_dimensions_and_meanings():
   assert (sc['rows'][0]['本期'], sc['rows'][0]['上一期']) == (0, 100), sc
   ag, q = s['aging'], s['quality']
   assert sc['cur'][1] == float(q['close_rate']), sc
-  over_rate = round(ag['over_n'] / ag['open_n'] * 100, 1) if ag['open_n'] else 0.0
+  over_rate = _pct(ag['over_n'], ag['open_n']) if ag['open_n'] else 0
   assert sc['cur'][2] == round(100 - over_rate, 1), sc
   # 录入滞后 P90=17.1 小时 → 落 ≤24h 档（85 分）
   assert s['entry_lag']['p90'] == 17.1, s['entry_lag']
   assert sc['cur'][3] == 85, sc
   assert sc['cur'][4] == round(100 - q['repeat_rate'], 1), sc
+  # 每行并列真实指标文案（趋势参考表用，与评分同源）
+  assert all(r.get('本期数据') and r.get('上一期数据') for r in sc['rows']), sc
+  assert sc['rows'][0]['本期数据'] == f"{s['total']} 单", sc
+  assert sc['rows'][1]['本期数据'] == f"关闭率 {q['close_rate']}%", sc
+  assert sc['rows'][2]['本期数据'] == f"老化超期占比 {over_rate}%", sc
+  assert sc['rows'][3]['本期数据'] == '录入滞后 P90 17.1 小时', sc
+  assert sc['rows'][4]['本期数据'] == f"重复问题占比 {q['repeat_rate']}%", sc
 
 
 def main() -> int:

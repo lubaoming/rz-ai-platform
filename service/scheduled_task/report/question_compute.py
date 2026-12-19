@@ -25,14 +25,17 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _band_score, _bar_width,
-    _build_scorecard, _date_axis, _day_str, _delta_attribution, _draw_cum_trend,
+    _build_scorecard, _cur_label, _date_axis, _day_str, _delta_attribution,
+    _draw_cum_trend,
     _draw_mix_comp, _draw_mom_contrib, _draw_month_rates, _draw_month_trend,
     _draw_rhythm, _draw_scorecard, _draw_week_metrics, _dt_series, _dumbbell, _emit,
-    _human_minutes, _int_ticks, _legend_below, _mix_composition, _mix_shift,
+    _human_hours, _human_minutes, _int_ticks, _legend_below, _mix_composition, _mix_shift,
     _month_rates, _month_rhythm, _month_series, _quarter_series, _severity_colors,
     _week_rates, _week_series, _year_repeat_block,
+    _LAG_SCORE_BANDS, _entry_lag_block, _num,
     _delta_text, _matrix_counts, _mom_attribution, _mom_top, _pct, _pct_text,
-    _peak_day_extras, _repeat_problems, _scale_score, _stacked_barh, _top_card, _trim0,
+    _peak_day_extras, _period_text, _prev_label, _repeat_problems, _scale_score,
+    _stacked_barh, _top_card,
     _window_trend,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入
@@ -72,30 +75,7 @@ def _aging_bands(window: dict) -> tuple:
   """按周期选滞留档位：周报 4 档（≤7 天），月报 6 档（≤90+ 天）。"""
   return _WEEKLY_AGING_BANDS if (window or {}).get('period') == 'weekly' else _AGING_BANDS
 
-# 录入滞后 5 档（小时，固定边界）
-_LAG_BANDS = (
-  ('≤1时', 0, 1),
-  ('1-24时', 1, 24),
-  ('1-3天', 24, 72),
-  ('3-7天', 72, 168),
-  ('>7天', 168, 10 ** 9),
-)
-_LAG_LABELS = [b[0] for b in _LAG_BANDS]
-
 _EQUIP_SPLIT = re.compile(r'[、，,；;。\n]+')
-
-
-def _num(df: pd.DataFrame, column: str) -> pd.Series:
-  """取数值列（缺失列返回全 NaN，非法值转 NaN）。"""
-  if column not in df.columns:
-    return pd.Series([float('nan')] * len(df), index=df.index, dtype='float64')
-  return pd.to_numeric(df[column], errors='coerce')
-
-
-def _human_hours(h) -> str:
-  if h is None:
-    return '—'
-  return f'{_trim0(h)} 小时' if h < 48 else f'{_trim0(h / 24)} 天'
 
 
 def _dist(values: list) -> dict:
@@ -111,20 +91,6 @@ def _dist(values: list) -> dict:
                        'p90': _human_minutes(q90 * 1440),
                        'mean': _human_minutes(float(s.mean()) * 1440),
                        'max': _human_minutes(float(s.max()) * 1440)}}
-
-
-def _dist_hours(values: list) -> dict:
-  """录入滞后分布（小时）。"""
-  vals = [float(v) for v in values if v is not None and v >= 0]
-  if not vals:
-    return {'p50': None, 'p90': None, 'mean': None, 'max': None, 'readable': {}}
-  s = pd.Series(vals)
-  q50, q90 = float(s.quantile(0.5)), float(s.quantile(0.9))
-  return {'p50': round(q50, 1), 'p90': round(q90, 1),
-          'mean': round(float(s.mean()), 1), 'max': round(float(s.max()), 1),
-          'readable': {'p50': _human_hours(q50), 'p90': _human_hours(q90),
-                       'mean': _human_hours(float(s.mean())),
-                       'max': _human_hours(float(s.max()))}}
 
 
 def _scope(df: pd.DataFrame, window: dict, which: str = 'cur'
@@ -252,25 +218,6 @@ def _aging_block(df: pd.DataFrame, window: dict, aging: dict) -> dict:
           'rows': rows, 'dc_aging': {'dcs': dcs, 'bins': labels, 'matrix': matrix}}
 
 
-def _entry_lag_block(df: pd.DataFrame) -> dict:
-  """录入滞后（创建 − 发生，小时）；负值属补录/脏数据，剔除并计数。"""
-  occ, cre = _num(df, 'occurrenceTime'), _num(df, 'createTime')
-  vals, invalid_n, missing_n = [], 0, 0
-  for i in df.index:
-    o, c = occ.at[i], cre.at[i]
-    if pd.isna(o) or pd.isna(c) or o <= 0 or c <= 0:
-      missing_n += 1
-      continue
-    diff = float((c - o) / 3600000.0)
-    if diff < 0:
-      invalid_n += 1
-    else:
-      vals.append(diff)
-  counts = [sum(1 for v in vals if lo <= v < hi) for _, lo, hi in _LAG_BANDS]
-  return {**_dist_hours(vals), 'valid': len(vals), 'invalid_n': invalid_n,
-          'missing_n': missing_n, 'bins': _LAG_LABELS, 'counts': counts}
-
-
 def _problem_objects(df: pd.DataFrame) -> dict:
   """涉及设备/系统：按中英文标点切分后计数（自由文本字段，平台未结构化）。"""
   if 'involveEquipment' not in df.columns:
@@ -387,9 +334,6 @@ _SCORE_DIMS = (
   ('重复管控', '未落在重复问题簇中的问题单占比（100 − 重复单占比）。'),
 )
 
-# 录入滞后 P90（小时）→ 分：≤1h 100、≤24h 85、≤72h 70、≤168h 55，更长 40
-_LAG_SCORE_BANDS = ((1, 100), (24, 85), (72, 70), (168, 55), (10 ** 9, 40))
-
 
 def _score_inputs(df: pd.DataFrame, window: dict) -> dict:
   """本期/上一期各算一遍的评分原始指标（与章节统计同口径）。"""
@@ -416,6 +360,18 @@ def _scores(metrics: dict, prev_total: int) -> dict:
     '老化管控': 100.0 - float(metrics['over_rate'] or 0),
     '录入及时': _band_score(metrics['lag_p90'], _LAG_SCORE_BANDS),
     '重复管控': 100.0 - float(metrics['repeat_rate'] or 0),
+  }
+
+
+def _score_raw(m: dict) -> dict:
+  """各维度的真实指标文案（与评分同源，趋势参考表并列展示）。"""
+  p90 = m.get('lag_p90')
+  return {
+    '规模控制': f"{m['total']} 单",
+    '闭环进度': f"关闭率 {m['close_rate']}%",
+    '老化管控': f"老化超期占比 {m['over_rate']}%",
+    '录入及时': f'录入滞后 P90 {_human_hours(p90)}' if p90 is not None else '—',
+    '重复管控': f"重复问题占比 {m['repeat_rate']}%",
   }
 
 
@@ -604,14 +560,15 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
   quality = _quality_block(cur, repeat)
 
   # 综合评分：上一期按与本期完全相同的口径重算（老化/录入滞后都用上一期窗口期末）
-  prev_window = {'cur': (window or {}).get('prev'),
-                 'period': (window or {}).get('period')}
+  period = (window or {}).get('period')
+  prev_window = {'cur': (window or {}).get('prev'), 'period': period}
   cur_m, prev_m = _score_inputs(cur, window), _score_inputs(prev, prev_window)
   cur_scores = _scores(cur_m, prev_m['total'])
   prev_scores = _scores(prev_m, cur_m['total'])
   scorecard = _build_scorecard([
-    (dim, meaning, cur_scores[dim], prev_scores[dim]) for dim, meaning in _SCORE_DIMS
-  ])
+    (dim, _period_text(period, meaning), cur_scores[dim], prev_scores[dim])
+    for dim, meaning in _SCORE_DIMS
+  ], cur_raw=_score_raw(cur_m), prev_raw=_score_raw(prev_m))
 
   space = _space_column(cur)
   mom_key = '园区环比变动最大' if space == 'companyName' else '部门环比变动最大'
@@ -642,12 +599,12 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
 
   repeat_share = quality['repeat_rate']
   kpi = {
-    'total': {'value': str(total), 'sub': f'上一期 {prev_total} 单'},
+    'total': {'value': str(total), 'sub': f'{_prev_label(period)} {prev_total} 单'},
     'daily_avg': {'value': f'{round(total / max(len(trend["labels"]), 1), 1)}',
                   'sub': f'覆盖 {len(trend["labels"])} 天'},
     'mom': {'value': (_delta_text(mom["delta"]) if prev_total else '—'),
             'sub': (_pct_text(mom['pct'], signed=True)
-                    if mom['pct'] is not None else '无上期基数')},
+                    if mom['pct'] is not None else _period_text(period, '无上期基数'))},
     'top_level': _top_card(level, '最多级别', '单'),
     'backlog': {'value': str(aging_block['open_n']),
                 'sub': (f'占 {aging_block["rate"]}%（期末仍未关闭）'
@@ -681,7 +638,6 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
   # 周期专属维度（周报**不写这些键**，输出逐字不变）
-  period = (window or {}).get('period')
   rate_specs = (_q_rate_specs({r['name'] for r in repeat}, window)
                 if period in ('monthly', 'yearly') else [])
   if period == 'monthly':
@@ -734,15 +690,18 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     return
   colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
   _CUR, _PREV = colors[0], colors[1]
+  period = (stats.get('window') or {}).get('period')
+  cur_l, prev_l = _cur_label(period), _prev_label(period)
 
-  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save)
+  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save,
+                  cur_label=cur_l, prev_label=prev_l)
 
   # 图 1 日趋势
   fig, ax = plt.subplots()
   ax.plot(range(len(stats['trend']['cur'])), stats['trend']['cur'], marker='o',
-          label='本期', color=_CUR)
+          label=cur_l, color=_CUR)
   ax.plot(range(len(stats['trend']['prev'])), stats['trend']['prev'], marker='o',
-          linestyle='--', label='上一期', color=_PREV)
+          linestyle='--', label=prev_l, color=_PREV)
   _date_axis(ax, stats['trend']['labels'])
   ax.set_xlabel('日期'), ax.set_ylabel('问题单量')
   _int_ticks(ax)
@@ -759,7 +718,6 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
     _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '单')
   if stats.get('mix_shift'):
-    period = (stats.get('window') or {}).get('period')
     rows, cols, pct = _q_mix_comp(
       df_cur, df_prev, stats.get('level') or [], stats.get('park') or [], period)
     _draw_mix_comp(rows, cols, pct, _level_colors(cols), '03b_mix_shift',
@@ -827,7 +785,8 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     fig, ax = plt.subplots()
     _dumbbell(ax, [p['name'] for p in stats['park']],
               [p['count'] for p in stats['park']],
-              [p['prev'] for p in stats['park']], colors)
+              [p['prev'] for p in stats['park']], colors,
+              cur_label=cur_l, prev_label=prev_l)
     _emit(fig, '05_park', plt, rz_save)
 
   # 图 6 各专业问题单量（横向）

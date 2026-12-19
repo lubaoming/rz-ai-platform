@@ -283,7 +283,8 @@ CAPABILITIES: tuple[Capability, ...] = (
     name='告警事件查询',
     description=(
       '查询**对方系统推过来的告警事件**（触发/刷新/恢复三态，同一告警串成一条）。'
-      '**「现在有哪些告警在跑」「某房间报过什么告警」「有没有紧急告警」就用它**。\n'
+      '**「某房间报过什么告警」「有没有紧急告警」「有哪些告警」就用它**；'
+      '**默认查全部状态（含已恢复）**，问「现在有哪些告警在跑 / 未恢复的」**必须显式传 `status=active`**。\n'
       '⚠️ **别和 `query_over_threshold` 混** —— 那个是**我们自己算的**「此刻值越没越限」'
       '（没有生命周期、没有恢复状态）；这里是**对方告警引擎的事件**，有 触发→刷新→恢复 的完整生命周期。\n'
       '⚠️ 判「在跑的」**只看 `status`**（`<>` 恢复），**不要看解除值是不是 0** —— '
@@ -292,8 +293,8 @@ CAPABILITIES: tuple[Capability, ...] = (
       '`status` / `alarm_level` / `alarm_type` 已换成中文 —— **直接展示，不要再做时区换算或查码表。**\n'
       '**屏蔽告警**：返回字段 `shield_alarm` 已解码成 `屏蔽告警` / `未屏蔽`；为空 = 老数据未上报，'
       '**别把空当成未屏蔽**。问「屏蔽告警 / 被屏蔽的告警 / 有没有屏蔽告警」用参数 `shield_alarm`'
-      '（**别用 `keyword`**，它搜不到屏蔽状态）；屏蔽告警常常已经恢复，记得配 `status=all`'
-      '（默认 `active` 只查未恢复的）。\n'
+      '（**别用 `keyword`**，它搜不到屏蔽状态）；默认即全部状态（含已恢复），'
+      '查屏蔽告警不用另外传 `status`。\n'
       '**地点直接用 `space_name`**：它是空间全名（园区 + 数据中心 + 模组 + 楼层 + 房间，'
       '如「廊坊园区A12数据中心M1模组三层M1-3F-强电间2」），**不要拿 `space_guid` 当地点展示**。\n'
       '**每条告警若已建处置工单，会自带嵌套 `work_order`**（`order_no` / `status` / `responder` / '
@@ -323,10 +324,10 @@ CAPABILITIES: tuple[Capability, ...] = (
                          '（重要及以上），问「哪些重要告警没人管」直接这么传，不要反问。'
                          '⚠️ 判据是**有没有关联该告警的工单**（人员点响应会自动建单）；'
                          '已响应但慢的单用 `query_alarm_orders` 的 `response_timeout_min`',
-      'status': 'active（默认，**在跑的**，含触发+刷新）/ recovered（已恢复）/ '
-                'all（**全部**：触发+恢复）/ 1 / 2 / 3。'
-                '⚠️ 用户要「所有告警 / 含已恢复」时**必须传 `all`** —— '
-                '不传 = 只看在跑的，会漏掉已恢复的',
+      'status': 'all（默认，**全部**：触发+刷新+恢复）/ active（**在跑的**，未恢复）/ '
+                'recovered（已恢复）/ 1 / 2 / 3。'
+                '⚠️ 问「现在在跑的 / 未恢复的告警」时**必须显式传 `active`** —— '
+                '不传会连已恢复的一起返回',
       'shield_alarm': '只看屏蔽状态：`true`/`屏蔽`/`屏蔽告警`（屏蔽的告警）、'
                       '`false`/`未屏蔽`（未屏蔽的告警）、`all`/`全部`（不过滤）；'
                       '不传 = 不按屏蔽筛选。⚠️ 空值（NULL）是老数据未上报，不参与「未屏蔽」',
@@ -462,5 +463,81 @@ CAPABILITIES: tuple[Capability, ...] = (
     domain='pue',
     kind='query',
     param_enums=_PUE_ENUMS,
+  ),
+  Capability(
+    id='dcim_meta.query_alter_plans',
+    name='变更计划查询',
+    description=(
+      '查询**动环侧的变更计划**（对方系统推送的变更计划：计划名、时间窗、所属/父计划、'
+      '执行与告警标记）。**「某园区/某房间有没有变更计划」「这段时间有哪些变更」就用它。**\n'
+      '⚠️ **与 mgmt 的「变更工单」（work_order 分类）不是同一数据源** —— '
+      '这里只有对方动环侧的变更计划（用于告警屏蔽/执行标记），不含审批/执行人等工单字段。\n'
+      '⚠️ **上游是全量快照推送，同 `planId` 最后一条覆盖**（当前态，不是历史）。\n'
+      '⚠️ **时间窗取 `parentPlan.startTime/endTime`**（叶子 `plan.startTime/endTime` 恒 0 → 为空）。'
+      '按时间筛是**计划时间窗交集**（有计划与 [start,end] 有重叠即命中）。\n'
+      '`stop` 已解码成中文（`进行中` / `已结束`）；`is_enable` 已解码（`启用` / `停用`）；'
+      '`is_execute` / `is_alarm` 保留原值。时间列已渲染成**北京时间**（`YYYY-MM-DD HH:MM:SS`）。\n'
+      '地点用 `space_name`（空间全名），不要拿 `addr_id` 展示。'
+    ),
+    params={
+      'cluster': _CLUSTER_DESC,
+      'park': _PARK_DESC,
+      'space': _SPACE_NAME_DESC,
+      'space_guid': _SPACE_DESC,
+      'keyword': '关键词（模糊匹配计划编号 / 计划名 / 描述 / 父计划名 / 空间全名）',
+      'parent_plan_id': '按父计划编号过滤（查某个大计划下的全部子计划）',
+      'stop': '推送状态：`0` 进行中（开始推送）/ `1` 已结束（结束推送）',
+      'is_enable': '启用标记：`1` 启用 / `2` 停用',
+      'is_execute': '是否已执行（0/1，按原文）',
+      'is_alarm': '是否告警（0/1，按原文）',
+      'start_ms': '起始时间（计划时间窗与之**相交**即命中）；直接传日期（北京时间）或毫秒/秒时间戳。可选。\n'
+                  + _POINT_IN_TIME_RULE,
+      'end_ms': '结束时间，写法同 start_ms。**只传日期＝含当天整天**。可选',
+      'page': '页码，默认 1',
+      'page_size': '每页条数，默认 100',
+    },
+    category='change',
+    domain='alter_plan',
+    kind='query',
+    param_enums=_ALARM_ENUMS,
+  ),
+  Capability(
+    id='dcim_meta.query_alter_plan_alarms',
+    name='变更计划告警查询',
+    description=(
+      '查询**变更计划范围内的告警**（对方在某个变更计划下遇到的告警事件，如变更期间设备报的'
+      '温度/状态异常）。**「某次变更期间报了哪些告警」「某个变更计划关联的告警」就用它。**\n'
+      '⚠️ **这是「变更计划内的告警」不是全部告警** —— 全部告警用 `query_alarms`；'
+      '本能力只覆盖挂在某个变更计划下的告警。\n'
+      '⚠️ **同一告警可挂在多个计划下 → 多行**（唯一键 `eventLogId:alterationPlanId`），'
+      '按 `alteration_plan_id` 能看清归属。\n'
+      '报文本身只有告警内容/值/时间/对象，**`status` / `alarm_level` / `alarm_type` / '
+      '`shield_alarm` 由关联的告警事件补齐并已解码中文**；关联不到时这些字段为空。\n'
+      '时间列（`alarm_time` / `remove_time`）已渲染成**北京时间**（`YYYY-MM-DD HH:MM:SS`）；'
+      '`space_name` 为空间全名。'
+    ),
+    params={
+      'cluster': _CLUSTER_DESC,
+      'park': _PARK_DESC,
+      'space': _SPACE_NAME_DESC,
+      'space_guid': _SPACE_DESC,
+      'alteration_plan_id': '按变更计划编号过滤（查某个计划下的全部告警）',
+      'event_log_id': '按告警事件编号过滤（查某条告警挂在哪些计划下）',
+      'mgr_obj_id': '按对象编号（设备 guid）过滤',
+      'keyword': '关键词（模糊匹配地址名 / 设备名 / 测点名 / 告警内容 / 告警事件编号 / 空间全名）',
+      'level': '只看**该档及以上**：紧急 / 重要 / 一般 / 提示（= 对方的 4 / 3 / 2 / 1）',
+      'status': 'active（在跑的，含触发+刷新）/ recovered（已恢复）/ '
+                'all（**全部**，默认：触发+刷新+恢复）/ 1 / 2 / 3。'
+                '⚠️ 默认查全部状态；只看在跑的传 `active`',
+      'start_ms': '起始时间（按告警发生时间过滤）；直接传日期（北京时间）或毫秒/秒时间戳。可选。\n'
+                  + _POINT_IN_TIME_RULE,
+      'end_ms': '结束时间，写法同 start_ms。**只传日期＝含当天整天**。可选',
+      'page': '页码，默认 1',
+      'page_size': '每页条数，默认 100',
+    },
+    category='change',
+    domain='alter_plan',
+    kind='query',
+    param_enums=_ALARM_ENUMS,
   ),
 )

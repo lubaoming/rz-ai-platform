@@ -133,12 +133,53 @@ def _build_workers(
       for c in cluster_list
     ]
 
+  # 变更计划（`ems-alter-plan`）：全量快照，key == planId，upsert 当前态 + 历史。
+  # 独立消费组（理由同告警：避免被其它 topic 的重启 rebalance 带停）。
+  if settings.DCIM_ALTER_PLAN_ENABLED:
+    plan_confs = {
+      c.cluster: consumer_config(c, group_id=settings.KAFKA_ALTER_PLAN_GROUP_ID)
+      for c in cluster_list
+    }
+    workers += [
+      TopicConsumer(
+        cluster=c.cluster,
+        kind='alter_plan',
+        topic=settings.KAFKA_TOPIC_ALTER_PLAN,
+        consumer_config=plan_confs[c.cluster],
+        dsn=settings.DCIM_PG_DSN,
+        batch_size=settings.KAFKA_BATCH_SIZE,
+        stop_event=stop,
+      )
+      for c in cluster_list
+    ]
+
+  # 变更计划范围内告警（`ems-alter-plan-alarm`）：另有独立消费组。
+  if settings.DCIM_ALTER_PLAN_ENABLED:
+    plan_alarm_confs = {
+      c.cluster: consumer_config(c, group_id=settings.KAFKA_ALTER_PLAN_ALARM_GROUP_ID)
+      for c in cluster_list
+    }
+    workers += [
+      TopicConsumer(
+        cluster=c.cluster,
+        kind='alter_plan_alarm',
+        topic=settings.KAFKA_TOPIC_ALTER_PLAN_ALARM,
+        consumer_config=plan_alarm_confs[c.cluster],
+        dsn=settings.DCIM_PG_DSN,
+        batch_size=settings.KAFKA_BATCH_SIZE,
+        stop_event=stop,
+      )
+      for c in cluster_list
+    ]
+
   picked = shard_slice(workers, shard, shards)
   logger.info(
     '启动 DCIM 接入 worker（分片 %d/%d）：集群 %d 个 %s；配置类 topic %s（group=%s，手动提交）'
     ' + 实时 topic %s（enabled=%s，group=%s，手动提交，线程数 %s）'
     ' + 告警 topic %s（enabled=%s，group=%s，手动提交）'
-    ' + 告警工单 topic %s（enabled=%s，group=%s，手动提交）；本进程 %d/%d 条线程，batch=%d',
+    ' + 告警工单 topic %s（enabled=%s，group=%s，手动提交）'
+    ' + 变更计划 topic %s / %s（enabled=%s，group=%s / %s，手动提交）；'
+    '本进程 %d/%d 条线程，batch=%d',
     shard + 1, shards,
     len(cluster_list), [c.cluster for c in cluster_list],
     [t for _, t in topics()], settings.KAFKA_GROUP_ID,
@@ -149,6 +190,9 @@ def _build_workers(
     settings.KAFKA_ALARM_GROUP_ID,
     settings.KAFKA_TOPIC_ALARM_ORDER, settings.DCIM_ALARM_ORDER_ENABLED,
     settings.KAFKA_ALARM_ORDER_GROUP_ID,
+    settings.KAFKA_TOPIC_ALTER_PLAN, settings.KAFKA_TOPIC_ALTER_PLAN_ALARM,
+    settings.DCIM_ALTER_PLAN_ENABLED,
+    settings.KAFKA_ALTER_PLAN_GROUP_ID, settings.KAFKA_ALTER_PLAN_ALARM_GROUP_ID,
     len(picked), len(workers), settings.KAFKA_BATCH_SIZE,
   )
   return picked

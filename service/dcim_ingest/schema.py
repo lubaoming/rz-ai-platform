@@ -223,6 +223,116 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
   ''',
   'CREATE INDEX IF NOT EXISTS idx_dcim_alarm_orders_history_guid'
   ' ON dcim_alarm_orders_history (cluster, guid, ingested_at)',
+  # ── 当前态：变更计划（`ems-alter-plan`）──
+  # 每次推送都是全量快照，Kafka key == planId；同一 planId 可反复启停 → upsert 一行，
+  # 最后一条为准。⚠️ 时间窗取 `parentPlan.startTime/endTime`（叶子 plan 恒为 0）。
+  # shieldList / scopeList 体积大且无查询需求 → 只留 payload JSONB。
+  '''
+  CREATE TABLE IF NOT EXISTS dcim_alter_plans (
+    cluster              TEXT NOT NULL,
+    guid                 TEXT NOT NULL,       -- = 报文的 planId（叶子计划）
+    plan_name            TEXT,                -- = plan.alterationPlanName
+    plan_desc            TEXT,                -- = plan.alterationDescribe
+    addr_id              TEXT,                -- = 报文 addrId → dcim_spaces.guid
+    parent_plan_id       TEXT,                -- = parentPlan.alterationPlanId
+    parent_plan_name     TEXT,                -- = parentPlan.alterationPlanName
+    start_time           BIGINT,              -- = parentPlan.startTime（秒级 epoch）
+    end_time             BIGINT,              -- = parentPlan.endTime
+    stop                 INTEGER,             -- 0-开始推送 / 1-结束推送
+    is_enable            INTEGER,             -- plan.isEnable（1 启用 / 2 停用）
+    is_execute           INTEGER,             -- plan.isExecute
+    is_alarm             INTEGER,             -- plan.isAlarm
+    execute_start_time   BIGINT,
+    execute_end_time     BIGINT,
+    create_time          BIGINT,
+    create_user_id       TEXT,
+    execute_start_user_id TEXT,
+    execute_end_user_id  TEXT,
+    operator_id          TEXT,                -- = 报文顶层 userId
+    operator_time        BIGINT,              -- = 报文顶层 time（秒级 epoch）
+    payload              JSONB,
+    is_deleted           BOOLEAN NOT NULL DEFAULT FALSE,
+    deleted_at           TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (cluster, guid)
+  )
+  ''',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plans_parent'
+  ' ON dcim_alter_plans (cluster, parent_plan_id)',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plans_addr'
+  ' ON dcim_alter_plans (cluster, addr_id)',
+  '''
+  CREATE TABLE IF NOT EXISTS dcim_alter_plan_history (
+    id          BIGSERIAL PRIMARY KEY,
+    cluster     TEXT NOT NULL,
+    guid        TEXT NOT NULL,
+    op          TEXT NOT NULL,
+    payload     JSONB,
+    valid_from  TIMESTAMPTZ,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kafka_topic TEXT,
+    partition   INTEGER,
+    "offset"    BIGINT,
+    UNIQUE (cluster, kafka_topic, partition, "offset")
+  )
+  ''',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_history_guid'
+  ' ON dcim_alter_plan_history (cluster, guid, ingested_at)',
+  # ── 当前态：变更计划范围内告警（`ems-alter-plan-alarm`）──
+  # 同一 eventLogId 按多个计划各推一次 → `guid` 存复合键 `eventLogId:alterationPlanId`；
+  # `event_log_id` 可回查 `dcim_alarms.guid` 补 status/alarm_level/alarm_type/shield_alarm。
+  '''
+  CREATE TABLE IF NOT EXISTS dcim_alter_plan_alarms (
+    cluster                  TEXT NOT NULL,
+    guid                     TEXT NOT NULL,   -- = 复合键 `eventLogId:alterationPlanId`
+    event_log_id             TEXT,            -- → dcim_alarms.guid
+    alteration_plan_id       TEXT,            -- → dcim_alter_plans.guid
+    addr_id                  TEXT,            -- = addrId → dcim_spaces.guid
+    addr_name                TEXT,
+    building                 TEXT,
+    mgr_obj_id               TEXT,            -- → dcim_devices.guid
+    mgr_obj_name             TEXT,
+    mgr_obj_attribute_id     TEXT,            -- → dcim_points.guid（同 dcim_alarms.point_guid）
+    mgr_obj_attribute_name   TEXT,
+    standard_id              TEXT,
+    standard_type_id         TEXT,
+    content                  TEXT,
+    alarm_value              DOUBLE PRECISION,
+    unit                     TEXT,
+    alarm_time               BIGINT,          -- 秒级 epoch（实测是 int，非文档的字符串）
+    order_no                 BIGINT,
+    payload                  JSONB,
+    is_deleted               BOOLEAN NOT NULL DEFAULT FALSE,
+    deleted_at               TIMESTAMPTZ,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (cluster, guid)
+  )
+  ''',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_event'
+  ' ON dcim_alter_plan_alarms (cluster, event_log_id)',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_plan'
+  ' ON dcim_alter_plan_alarms (cluster, alteration_plan_id)',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_time'
+  ' ON dcim_alter_plan_alarms (cluster, alarm_time)',
+  '''
+  CREATE TABLE IF NOT EXISTS dcim_alter_plan_alarm_history (
+    id          BIGSERIAL PRIMARY KEY,
+    cluster     TEXT NOT NULL,
+    guid        TEXT NOT NULL,
+    op          TEXT NOT NULL,
+    payload     JSONB,
+    valid_from  TIMESTAMPTZ,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kafka_topic TEXT,
+    partition   INTEGER,
+    "offset"    BIGINT,
+    UNIQUE (cluster, kafka_topic, partition, "offset")
+  )
+  ''',
+  'CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarm_history_guid'
+  ' ON dcim_alter_plan_alarm_history (cluster, guid, ingested_at)',
   # ── 死信 ──
   '''
   CREATE TABLE IF NOT EXISTS dcim_dlq (

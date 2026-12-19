@@ -83,14 +83,68 @@ def _human_only(rows: list[dict]) -> list[dict]:
 _CARD_PARKS = frozenset({'佛山', '惠州'})
 
 
+def _cell_text(cell) -> str:
+  """表格单元格取文本（可能是裸字符串、`{text/content}` 对象或嵌套 dict）。"""
+  if isinstance(cell, str):
+    return cell.replace('\n', '；').strip()
+  if isinstance(cell, dict):
+    for key in ('content', 'text', 'display_name', 'name', 'title'):
+      val = cell.get(key)
+      if isinstance(val, str):
+        return val.replace('\n', '；').strip()
+      if isinstance(val, dict) and isinstance(val.get('content'), str):
+        return val['content'].replace('\n', '；').strip()
+  return ''
+
+
+def _render_table(node: dict) -> str:
+  """卡片表格组件（`tag:'table'` / `columns`+`rows`）→ markdown 表格文本。
+
+  表头取 `columns[].display_name`（缺则 name/title），数据行在 `rows[].cells`（也兼容裸数组）。
+  表头 + 分隔行 + 各行用标准 `| a | b |` 形态，交给 `parse._extract_fields` 按表格行归一化。
+  """
+  cols = node.get('columns') or []
+  rows = node.get('rows') or []
+  if not isinstance(cols, list) or not isinstance(rows, list):
+    return ''
+  header = [_cell_text(col.get('display_name') or col.get('name') or col.get('title'))
+            if isinstance(col, dict) else _cell_text(col) for col in cols]
+  body: list[list[str]] = []
+  for row in rows:
+    cells = row.get('cells') if isinstance(row, dict) else row
+    if not isinstance(cells, (list, tuple)):
+      cells = []
+    body.append([_cell_text(cell) for cell in cells])
+  lines: list[str] = []
+  if header:
+    lines.append('| ' + ' | '.join(header) + ' |')
+    lines.append('|' + '|'.join('---' for _ in header) + '|')
+  for cells in body:
+    lines.append('| ' + ' | '.join(cells) + ' |')
+  return '\n'.join(lines)
+
+
 def _collect_texts(node, out: list[str]) -> None:
-  """递归收集任意层级下 `text`/`title` 节点的 `content`（顺序保真，去重交给调用方）。"""
+  """递归收集任意层级下的文本（顺序保真，去重交给调用方）。
+
+  覆盖三种节点：`text`/`title` 的 dict 值（`{'content': '…'}`）、任意 dict 的字符串
+  `content`（`{"tag":"markdown","content":"…"}` / `plain_text`）、卡片表格组件
+  （`tag=='table'` 或带 `columns`+`rows`）→ 渲染成 markdown 表格行。
+  """
   if isinstance(node, dict):
+    if node.get('tag') == 'table' or ('columns' in node and 'rows' in node):
+      rendered = _render_table(node)
+      if rendered.strip():
+        out.append(rendered)
+      return
     for key, val in node.items():
       if (key in ('text', 'title') and isinstance(val, dict)
           and isinstance(val.get('content'), str)):
         if val['content'].strip():
           out.append(val['content'])
+      elif key == 'content' and isinstance(val, str):
+        if val.strip():
+          out.append(val)
       elif isinstance(val, (dict, list)):
         _collect_texts(val, out)
   elif isinstance(node, list):
@@ -105,7 +159,9 @@ def _card_text(raw: dict) -> str:
   `user_dsl` 里，故交互卡片统计前必须走本函数重建。存储形态
   `raw = {"body": "<JSON字符串>", "msg_type": "interactive"}`，`body = {"title", "elements",
   "user_dsl"}`，`user_dsl` 再一层 JSON：卡片头 `header.title.content`（如
-  `【A12分部】-变更开始通知`）+ 正文 `body.elements[*].text.content`（一整块 `标签：值` 文本）。
+  `【A12分部】-变更开始通知`）+ 正文 `body.elements[*]`：整块 `text.content` / `markdown.content`
+  文本或表格组件（`tag:'table'` 的 `columns`+`rows`，渲染成 markdown 表格行，
+  还原「变更设备 / 屏蔽设备 / 影响范围」等表）。
   body/user_dsl 字段既可能是 str 也可能是 dict，两种都兼容；任何异常一律返回 ''，绝不送半截
   文本进解析。
   """

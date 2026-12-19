@@ -251,6 +251,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
       logger.warning('变更群消息回查启动失败: %s', e)
 
+  # 安防空间关系台账定期同步（区域/监控点/门禁点/门禁设备落 Mongo；Redis 选主）
+  if settings.SECURITY_ENABLED and settings.SECURITY_TOPOLOGY_SYNC_ENABLED:
+    try:
+      from service.query.security.topology import start_background as topology_start
+      await topology_start()
+    except Exception as e:
+      logger.warning('安防空间台账同步启动失败: %s', e)
+
   # 预热：把 agent/平台工具/LangGraph 图的构建提前到启动时后台做，
   # 避免每个 worker 的**首个用户请求**承担 2–3s 冷启动（多 worker 时各进程各预热一次）。
   async def _warmup_agent():
@@ -327,6 +335,12 @@ async def lifespan(app: FastAPI):
     try:
       from service.scheduled_task.change_notice.resync import stop_background as resync_stop
       await resync_stop()
+    except Exception:
+      pass
+  if settings.SECURITY_ENABLED and settings.SECURITY_TOPOLOGY_SYNC_ENABLED:
+    try:
+      from service.query.security.topology import stop_background as topology_stop
+      await topology_stop()
     except Exception:
       pass
   mongodb_manager.close()

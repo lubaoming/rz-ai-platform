@@ -19,7 +19,7 @@
 """
 
 from service.scheduled_task.report.common import (
-  DEPT_TABLE_LIMIT, _delta_text, _human_minutes, _pct_text,
+  DEPT_TABLE_LIMIT, _delta_text, _human_minutes, _pct_text, _period_text,
 )
 
 
@@ -134,9 +134,30 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
     lines += _pareto_facts(stats.get('equipment'))
   elif role == 'duration':
     lines += _hist_facts(stats.get('accept'), spec)
-    if _has_chart(spec, 'dc_level'):
+    # 按本章收限：年度事件报告的热力图归第 5 章「结构分布」（role=structure），
+    # 本章不再拿机房×级别事实；其余 spec 的 dc_level 仍在本章 → 行为不变。
+    if _has_chart(spec, 'dc_level', role):
       lines += _matrix_facts(stats.get('dc_level'), 'dcs', 'levels', '机房×级别')
+    if getattr(spec, 'ticket', '') == 'event':
+      lines += _entry_lag_facts(stats.get('entry_lag'))
     lines += _impact_facts((details or {}).get('impact'))
+  elif role == 'structure':
+    # 年度事件报告「工单多维结构分布」：合并 级别 / 专业 / 园区 三小节的事实
+    bl = impact_level(stats, details)
+    if bl:
+      if _has_chart(spec, 'level_duration', role):
+        lines += _matrix_facts(bl, 'levels', 'bins', '级别×影响时长')
+      lines += _impact_level_facts((details or {}).get('impact'))
+    else:
+      ld = stats.get('level_duration') or {}
+      if _has_chart(spec, 'level_duration', role):
+        lines += _matrix_facts(ld, 'levels', 'bins', '级别×验收时长')
+      lines += _level_dur_facts(ld)
+    lines += _mix_shift_facts(stats.get('mix_shift'), spec, yearly)
+    if _has_chart(spec, 'park_specialty', role):
+      lines += _matrix_facts(stats.get('park_specialty'), 'parks', 'specialties', '园区×专业')
+    if _has_chart(spec, 'dc_level', role):
+      lines += _matrix_facts(stats.get('dc_level'), 'dcs', 'levels', '机房×级别')
   elif role == 'level':
     bl = impact_level(stats, details)
     # 周报改用**影响时长**（详情口径）时本表与图都是它，事实必须同源 —— 否则模型会照着
@@ -180,7 +201,8 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
   elif role == 'execution':
     sd = (stats.get('execution') or {}).get('start_delay') or {}
     lines += _pair_facts(sd.get('hist'), '档位', '单数', '实际开始相对计划开始的偏差')
-  return [{'编号': f'F{i}', '事实': t} for i, t in enumerate(lines, 1)]
+  return [{'编号': f'F{i}', '事实': _period_text('yearly', t) if yearly else t}
+          for i, t in enumerate(lines, 1)]
 
 
 def _trend_facts(t: dict | None, spec) -> list[str]:
@@ -477,6 +499,31 @@ def _bands_facts(labels, counts, note: str) -> list[str]:
     return []
   return [f'{note}分布（共 {len(labels)} 档）'] + [
     f'{lab} {counts[i] if i < len(counts) else 0} 单' for i, lab in enumerate(labels)]
+
+
+def _entry_lag_facts(el: dict | None) -> list[str]:
+  """事件单建单延迟（建单时间 − 事件发生时间）事实：分档 + 分位 + 超 1 天 + 按部门。"""
+  el = el or {}
+  if not el.get('bins'):
+    return []
+  rd = el.get('readable') or {}
+  out = _bands_facts(el.get('bins'), el.get('counts'), '建单延迟')
+  out.append(
+    f'建单延迟 P50 {rd.get("p50", "—")}、P90 {rd.get("p90", "—")}、'
+    f'平均 {rd.get("mean", "—")}、最长 {rd.get("max", "—")}'
+    f'（可统计 {el.get("valid", 0)} 单；负值 {el.get("invalid_n", 0)} 单已剔除；'
+    f'时间缺失 {el.get("missing_n", 0)} 单）')
+  if el.get('over_1d_n') is not None:
+    head = f'建单延迟超过 1 天的工单 {el["over_1d_n"]} 单'
+    if el.get('over_1d_rate') is not None:
+      head += f'（占可统计单 {el["over_1d_rate"]}%）'
+    by_dc = el.get('over_1d_by_dc') or []
+    if by_dc:
+      head += '，按部门：' + '、'.join(f'{r["dc"]} {r["n"]} 单' for r in by_dc)
+      if len(by_dc) >= 10:
+        head += '（列出前 10）'
+    out.append(head)
+  return out
 
 
 def _pair_facts(rows, label_key: str, value_key: str, note: str) -> list[str]:

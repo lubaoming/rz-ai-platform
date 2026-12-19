@@ -102,6 +102,20 @@ def _scores(metrics: dict, prev_total: int) -> dict:
   }
 
 
+def _score_raw(m: dict) -> dict:
+  """各维度的真实指标文案（与评分同源，趋势参考表并列展示）。"""
+  on_time, approve, open_r = m.get('on_time_rate'), m.get('approve_timeout_rate'), \
+      m.get('open_rate')
+  return {
+    '规模控制': f"{m['total']} 单",
+    '计划达成': f'按时完成率 {on_time}%' if on_time is not None else '—',
+    '审批时效': f'审批超时率 {approve}%' if approve is not None else '—',
+    '闭环质量': (f"未关闭率 {open_r}% · 驳回率 {m['reject_rate']}%" if open_r is not None
+                 else f"驳回率 {m['reject_rate']}%"),
+    '紧急变更管控': f"紧急变更占比 {m['emergency_rate']}%",
+  }
+
+
 def _num(df: pd.DataFrame, column: str) -> pd.Series:
   """取数值列（缺失列返回全 NaN，非法值转 NaN）。"""
   if column not in df.columns:
@@ -709,7 +723,7 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
   prev_scores = _scores(prev_m, cur_m['total'])
   scorecard = _build_scorecard([
     (dim, meaning, cur_scores[dim], prev_scores[dim]) for dim, meaning in _SCORE_DIMS
-  ])
+  ], cur_raw=_score_raw(cur_m), prev_raw=_score_raw(prev_m))
 
   longest_actual = sorted(timing['actual'].items(), key=lambda kv: (-kv[1], str(kv[0])))[:3]
   # 单园区查询不带 companyName（只有全国聚合才补）→ 环比归因退回到「部门 × 专业」

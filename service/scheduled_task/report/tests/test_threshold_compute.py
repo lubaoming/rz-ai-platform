@@ -176,7 +176,8 @@ def test_quality_and_kpi():
 
 def test_scorecard_dimensions_and_prev_baseline():
   """综合评分：6 个业务维度、0~100、本期与上一期同口径（雷达两条线可直接比）。"""
-  sc = _stats()['scorecard']
+  s = _stats()
+  sc = s['scorecard']
   assert [r['维度'] for r in sc['rows']] == \
          ['规模控制', '计划前瞻', '执行达成', '闭环质量', '高危管控', '数据规范'], sc
   # 本期：单量 1→6 增幅扣到 0；提前期 P50=720 分档 85；按时率 75；
@@ -187,6 +188,16 @@ def test_scorecard_dimensions_and_prev_baseline():
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   # 每个维度都要带「含义」：第 2 章分值表下方会逐条渲染，空串等于没解释
   assert all(r['含义'].strip() for r in sc['rows']), sc
+  # 每行并列真实指标文案（趋势参考表用，与 `_score_once` 同一算式）
+  assert all(r.get('本期数据') and r.get('上一期数据') for r in sc['rows']), sc
+  assert sc['rows'][0]['本期数据'] == f"{s['total']} 单", sc
+  assert sc['rows'][1]['本期数据'].startswith('计划提前期 P50 '), sc
+  assert sc['rows'][2]['本期数据'].startswith('按时执行率 ') \
+         and sc['rows'][2]['本期数据'].endswith('%'), sc
+  assert '关闭率' in sc['rows'][3]['本期数据'] and '驳回率' in sc['rows'][3]['本期数据'], sc
+  assert sc['rows'][4]['本期数据'].startswith('高危调整 ') \
+         and sc['rows'][4]['本期数据'].endswith(' 单'), sc
+  assert sc['rows'][5]['本期数据'].count(' · ') == 2, sc
 
 
 def test_intent_park_and_initiator_intent_matrices():

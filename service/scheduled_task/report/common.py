@@ -22,6 +22,34 @@ CHART_MIN_ROWS = 3
 DEPT_TABLE_LIMIT = 12
 
 
+def _cur_label(period) -> str:
+  """报告期当期口径词：年度写「本年」，其余周期写「本期」。"""
+  return '本年' if period == 'yearly' else '本期'
+
+
+def _prev_label(period) -> str:
+  """报告期对比期口径词：年度写「去年」，其余周期写「上一期」。"""
+  return '去年' if period == 'yearly' else '上一期'
+
+
+def _mom_label(period) -> str:
+  """跨期变化口径词：年度写「同比」，其余周期写「环比」。"""
+  return '同比' if period == 'yearly' else '环比'
+
+
+def _period_text(period, text):
+  """年度报告措辞替换（本期→本年、上一期→去年、环比→同比）；非年度原样返回。
+
+  顺序固定：本周期先于本期、上一期先于上期，避免「本年度期」这类残串。
+  """
+  if period != 'yearly' or not isinstance(text, str):
+    return text
+  for a, b in (('本周期', '本年度'), ('上一期', '去年'), ('上期', '去年'),
+               ('环比', '同比'), ('本期', '本年')):
+    text = text.replace(a, b)
+  return text
+
+
 def _trim0(value: float) -> str:
   """数值去掉无意义的 `.0`（12.0 → 12），真实差异保留一位（0.9 → 0.9）。
 
@@ -250,6 +278,64 @@ def _human_minutes(m) -> str:
   hours = m / 60.0
   return (f'{_trim0(hours)} 小时' if hours < 48
           else f'{_trim0(hours / 24)} 天')
+
+def _num(df: pd.DataFrame, column: str) -> pd.Series:
+  """取数值列（缺失列返回全 NaN，非法值转 NaN）。"""
+  if column not in df.columns:
+    return pd.Series([float('nan')] * len(df), index=df.index, dtype='float64')
+  return pd.to_numeric(df[column], errors='coerce')
+
+# 建单延迟 5 档（小时，固定边界；问题单叫「录入滞后」、事件单叫「建单延迟」，同一口径）
+_LAG_BANDS = (
+  ('≤1时', 0, 1),
+  ('1-24时', 1, 24),
+  ('1-3天', 24, 72),
+  ('3-7天', 72, 168),
+  ('>7天', 168, 10 ** 9),
+)
+_LAG_LABELS = [b[0] for b in _LAG_BANDS]
+
+# 建单延迟 P90（小时）→ 分：≤1h 100、≤24h 85、≤72h 70、≤168h 55，更长 40
+_LAG_SCORE_BANDS = ((1, 100), (24, 85), (72, 70), (168, 55), (10 ** 9, 40))
+
+
+def _human_hours(h) -> str:
+  if h is None:
+    return '—'
+  return f'{_trim0(h)} 小时' if h < 48 else f'{_trim0(h / 24)} 天'
+
+
+def _dist_hours(values: list) -> dict:
+  """建单延迟分布（小时）。"""
+  vals = [float(v) for v in values if v is not None and v >= 0]
+  if not vals:
+    return {'p50': None, 'p90': None, 'mean': None, 'max': None, 'readable': {}}
+  s = pd.Series(vals)
+  q50, q90 = float(s.quantile(0.5)), float(s.quantile(0.9))
+  return {'p50': round(q50, 1), 'p90': round(q90, 1),
+          'mean': round(float(s.mean()), 1), 'max': round(float(s.max()), 1),
+          'readable': {'p50': _human_hours(q50), 'p90': _human_hours(q90),
+                       'mean': _human_hours(float(s.mean())),
+                       'max': _human_hours(float(s.max()))}}
+
+
+def _entry_lag_block(df: pd.DataFrame) -> dict:
+  """建单延迟（创建 − 发生，小时）；负值属补录/脏数据，剔除并计数。"""
+  occ, cre = _num(df, 'occurrenceTime'), _num(df, 'createTime')
+  vals, invalid_n, missing_n = [], 0, 0
+  for i in df.index:
+    o, c = occ.at[i], cre.at[i]
+    if pd.isna(o) or pd.isna(c) or o <= 0 or c <= 0:
+      missing_n += 1
+      continue
+    diff = float((c - o) / 3600000.0)
+    if diff < 0:
+      invalid_n += 1
+    else:
+      vals.append(diff)
+  counts = [sum(1 for v in vals if lo <= v < hi) for _, lo, hi in _LAG_BANDS]
+  return {**_dist_hours(vals), 'valid': len(vals), 'invalid_n': invalid_n,
+          'missing_n': missing_n, 'bins': _LAG_LABELS, 'counts': counts}
 
 def _counts_by_label(series: pd.Series, labels: dict | None = None) -> list[dict]:
   """按值计数 → 稳定的 [{label,count,pct}]（按值的自然顺序排，保证跨期一致）。"""
@@ -655,7 +741,8 @@ _NEUTRAL_VOLUME_CALIBER = {
 _NEUTRAL_CALIBER_DEFAULT = '单量反映活动或需求规模'
 
 
-def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '') -> dict | None:
+def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '',
+                    period: str = '') -> dict | None:
   """单量方向判据（确定性）：下降 / 上升 / 持平 + 口径说明。
 
   为什么要有：解读层只拿到「环比 −4」这类**无极性**差值时，会按运维报告的先验把它当
@@ -667,6 +754,8 @@ def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '') -> d
   减少是改善方向）；变更 / 问题 / 阈值单给出中性口径（按 `_NEUTRAL_VOLUME_CALIBER`
   写明该类单的量是什么，增减本身不直接判好坏），但仍注明评分维度「规模控制」口径不变，
   避免与第 2 章矛盾。
+
+  `period == 'yearly'` 时用「本年 / 去年」措辞（年度报告不写「本期 / 上一期」）。
 
   无上期基数（或基数 ≤ 0）返回 `None`：没有对比就不评判，避免"无对比也说改善"。
   """
@@ -683,8 +772,9 @@ def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '') -> d
     direction, word = '上升', '增加'
   else:
     direction, word = '持平', '持平'
-  detail = (f'本期 {cur} {unit}，与上一期 {prev} {unit} 持平' if delta == 0
-            else f'本期 {cur} {unit}，较上一期 {prev} {unit}{word} {abs(delta)} {unit}')
+  cur_w, prev_w = _cur_label(period), _prev_label(period)
+  detail = (f'{cur_w} {cur} {unit}，与{prev_w} {prev} {unit} 持平' if delta == 0
+            else f'{cur_w} {cur} {unit}，较{prev_w} {prev} {unit}{word} {abs(delta)} {unit}')
   neutral = (ticket and ticket not in _GOOD_WHEN_DOWN and ticket != '')
   if neutral:
     caliber = (f'{_NEUTRAL_VOLUME_CALIBER.get(ticket, _NEUTRAL_CALIBER_DEFAULT)}，'
@@ -694,6 +784,9 @@ def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '') -> d
   else:
     caliber = ('单量下降为正向（与第 2 章综合评分「规模控制」同口径：增长扣分、持平或下降满分）；'
                '增长如实写「规模扩大」，不写成「恶化」')
+  if period == 'yearly':
+    detail = detail.replace('本期', cur_w).replace('上一期', prev_w)
+    caliber = caliber.replace('本期', cur_w).replace('上一期', prev_w)
   return {
     '方向': direction,
     '说明': detail,
@@ -716,22 +809,32 @@ def _band_score(value, bands) -> float:
   return float(bands[-1][1]) if bands else 0.0
 
 
-def _build_scorecard(items) -> dict:
-  """[(维度, 含义, 本期分, 上一期分)] → 渲染与绘图共用的 scorecard 结构。"""
+def _build_scorecard(items, cur_raw: dict = None, prev_raw: dict = None) -> dict:
+  """[(维度, 含义, 本期分, 上一期分)] → 渲染与绘图共用的 scorecard 结构。
+
+  `cur_raw`/`prev_raw`：`{维度: 真实指标文案}`（如「验收超时率 12%」）—— 趋势参考表
+  同时列真实数据与评分；两参数都 None 时不加这两个键（老路径逐字不变）。
+  """
   rows, cur, prev = [], [], []
+  has_raw = cur_raw is not None or prev_raw is not None
   for dim, meaning, cur_score, prev_score in items:
     c, p = _round_score(cur_score), _round_score(prev_score)
-    rows.append({'维度': dim, '含义': meaning, '本期': c, '上一期': p})
+    row = {'维度': dim, '含义': meaning, '本期': c, '上一期': p}
+    if has_raw:
+      row['本期数据'] = (cur_raw or {}).get(dim) or '—'
+      row['上一期数据'] = (prev_raw or {}).get(dim) or '—'
+    rows.append(row)
     cur.append(c)
     prev.append(p)
   return {'rows': rows, 'cur': cur, 'prev': prev}
 
 
-def _draw_scorecard(sc, name, plt, rz_save, show_prev: bool = True) -> None:
+def _draw_scorecard(sc, name, plt, rz_save, show_prev: bool = True,
+                    cur_label: str = '本期', prev_label: str = '上一期') -> None:
   """雷达图：上一期虚线 + 本期实线；环线不标数字（图上不加数值标签的硬规则）。
 
   `show_prev=False`（无上一期可用时）不画上一期虚线/填充，图例只留本期。
-  默认 True → 五类兄弟报告行为逐字不变。
+  默认 True → 五类兄弟报告行为逐字不变。年度报告传「本年 / 去年」。
   """
   rows = (sc or {}).get('rows') or []
   if len(rows) < 3:
@@ -755,9 +858,9 @@ def _draw_scorecard(sc, name, plt, rz_save, show_prev: bool = True) -> None:
   if show_prev:
     prev_vals = [float(v) for v in sc['prev']] + [float(sc['prev'][0])]
     ax.plot(angles, prev_vals, color=prev_c, linewidth=1.6, linestyle='--',
-            label='上一期')
+            label=prev_label)
     ax.fill(angles, prev_vals, color=prev_c, alpha=0.10)
-  ax.plot(angles, cur_vals, color=cur_c, linewidth=2.0, label='本期')
+  ax.plot(angles, cur_vals, color=cur_c, linewidth=2.0, label=cur_label)
   ax.fill(angles, cur_vals, color=cur_c, alpha=0.18)
   _legend_below(ax)
   _emit(fig, name, plt, rz_save)
@@ -794,8 +897,13 @@ def _dumbbell(ax, labels: list, cur: list, prev: list, colors: list,
             frameon=False)
 
 
-def _donut(ax, labels: list, values: list, colors: list) -> None:
-  """环形图（构成对比）：楔形上不写数值，类别靠图例（图例是名称，不是数据标签）。"""
+def _donut(ax, labels: list, values: list, colors: list,
+           center=None, ncol=None) -> None:
+  """环形图（构成对比）：楔形上不写数值，类别靠图例（图例是名称，不是数据标签）。
+
+  `center`：`(headline, note)` 环心文字（用户明确要求的例外：环心总量 + 说明）；
+  `ncol`：图例列数，None 保持原 `min(max(len(labels), 1), 4)`。
+  """
   vals = [float(v) for v in values]
   if not vals or sum(vals) <= 0:
     return
@@ -807,8 +915,16 @@ def _donut(ax, labels: list, values: list, colors: list) -> None:
   ax.set_xticks([])
   ax.set_yticks([])
   ax.grid(False)
+  if center:
+    head, note = center
+    ax.text(0, 0.10 if note else 0, head, ha='center', va='center',
+            fontsize=15, fontweight='bold', color='#134b70')
+    if note:
+      ax.text(0, -0.16, note, ha='center', va='center', fontsize=8.5,
+              color='#6b7a8d', linespacing=1.5)
   ax.legend(wedges, labels, loc='upper center', bbox_to_anchor=(0.5, -0.02),
-            ncol=min(max(len(labels), 1), 4), frameon=False)
+            ncol=min(max(len(labels), 1), 4) if ncol is None else ncol,
+            frameon=False)
 
 
 def _dots_rate(ax, labels: list, values: list, colors: list) -> None:
@@ -882,23 +998,39 @@ def _ordered_colors(n: int, anchors=None) -> list:
 
 
 def _stacked_barh(ax, rows: list, cols: list, matrix: list, colors: list,
-                  ncol: int = 4) -> None:
+                  ncol: int = 4, labels: bool = False) -> None:
   """横向堆叠条：`rows[i]` 为纵轴类别，`cols[j]` 为堆叠段，`matrix[i][j]` 为计数。
 
   `ncol` 是图例列数：段数比默认的 4 多时（如时长 6 档）传段数本身，让图例排成一行；
   否则折成 4+2 两行，与 x 轴标签挤在一起。
+  `labels`：条末写行合计、段内份额 ≥10% 写数值（年度事件报告专用，默认关）。
   """
   if not rows or not cols:
     return
   ys = list(range(len(rows)))[::-1]
   left = [0] * len(rows)
   height = _bar_width(len(rows))
+  totals = [sum(matrix[i]) if i < len(matrix) else 0 for i in range(len(rows))]
   for j, col in enumerate(cols):
     vals = [matrix[i][j] if i < len(matrix) and j < len(matrix[i]) else 0
             for i in range(len(rows))]
     ax.barh(ys, vals, left=left, height=height, color=colors[j % len(colors)],
             edgecolor='white', linewidth=0.8, label=col)
+    if labels:
+      for i, v in enumerate(vals):
+        if v > 0 and totals[i] > 0 and v / totals[i] >= 0.10:
+          ax.text(left[i] + v / 2.0, ys[i], f'{int(v)}', ha='center',
+                  va='center', fontsize=8.5, color='white', fontweight='bold')
     left = [a + b for a, b in zip(left, vals)]
+  if labels:
+    for i, total in enumerate(totals):
+      if total > 0:
+        ax.annotate(f'{int(total)}', (total, ys[i]), xytext=(4, 0),
+                    textcoords='offset points', ha='left', va='center',
+                    fontsize=8.5, color='#134b70', fontweight='bold')
+    hi = max(totals) if totals else 0
+    if hi > 0:
+      ax.set_xlim(0, hi * 1.12)
   ax.set_yticks(ys)
   ax.set_yticklabels(rows)
   ax.set_xlabel('工单量')
@@ -1013,6 +1145,43 @@ def _month_series(df_cur, df_prev, dt_col, window=None):
   return {'labels': list(_MONTH_LABELS), 'cur': cur, 'prev': prev,
           'cur_total': sum(cur), 'prev_total': sum(prev),
           'peaks': peaks, 'troughs': troughs, 'zero_months': zero_months}
+
+
+def _month_key_points(ms):
+  """年度单量走势的关键点（绘图标签与图注共用同一口径）。
+
+  返回 `{'peak': [i], 'trough': [i], 'second': i|None, 'declines': [i], 'has_zero': bool}`：
+  峰值＝本年最大月（并列全列；各月全同则无）；谷值＝无零单月时的非零最小月；
+  次高＝非峰非谷月里最大的那个月（并列取第一个）；回落月＝去年有值且去年 > 本年的月份。
+  """
+  ms = ms or {}
+  cur = [int(v or 0) for v in (ms.get('cur') or [])]
+  if not cur:
+    return {'peak': [], 'trough': [], 'second': None, 'declines': [],
+            'has_zero': False}
+  labels = list(ms.get('labels') or _MONTH_LABELS)
+  n = min(len(cur), len(labels))
+  cur = cur[:n]
+  prev = [int(v or 0) for v in (ms.get('prev') or [])]
+  has_zero = any(v == 0 for v in cur)
+  nonzero = [(i, v) for i, v in enumerate(cur) if v > 0]
+  peak, trough, second = [], [], None
+  if len(nonzero) >= 2:
+    hi = max(v for _, v in nonzero)
+    lo = min(v for _, v in nonzero)
+    if hi > lo:
+      peak = [i for i, v in nonzero if v == hi]
+      if not has_zero:
+        trough = [i for i, v in nonzero if v == lo]
+      cands = [(v, i) for i, v in nonzero
+               if i not in peak and i not in trough]
+      if cands:
+        best = max(v for v, _ in cands)
+        second = min(i for v, i in cands if v == best)
+  declines = [i for i in range(n)
+              if i < len(prev) and prev[i] > cur[i]]
+  return {'peak': peak, 'trough': trough, 'second': second,
+          'declines': declines, 'has_zero': has_zero}
 
 
 def _quarter_series(df_cur, df_prev, dt_col, window=None):
@@ -1217,8 +1386,11 @@ def _mix_composition(row_vals, seg_vals, row_labels, seg_labels):
   return out
 
 
-def _composition_barh(ax, rows, cols, pct, colors, ncol=4):
-  """100% 横向堆叠条（行=rows，列=cols）；图上不加任何文字/数字标签。"""
+def _composition_barh(ax, rows, cols, pct, colors, ncol=4, labels=False):
+  """100% 横向堆叠条（行=rows，列=cols）。
+
+  `labels`：段份额 ≥10% 时在段内写百分数（年度事件报告专用，默认关）。
+  """
   from matplotlib.patches import Patch
 
   y = list(range(len(rows)))[::-1]
@@ -1229,6 +1401,12 @@ def _composition_barh(ax, rows, cols, pct, colors, ncol=4):
     ax.barh(y, vals, left=left, height=0.52,
             color=colors[j % len(colors)], label=col,
             edgecolor='white', linewidth=1.6)
+    if labels:
+      for i, v in enumerate(vals):
+        if v >= 10:
+          ax.text(left[i] + v / 2.0, y[i], f'{v:.0f}%', ha='center',
+                  va='center', fontsize=8.5, color='white',
+                  fontweight='bold')
     left = [l + v for l, v in zip(left, vals)]
   ax.set_yticks(y)
   ax.set_yticklabels(list(rows))
@@ -1381,8 +1559,88 @@ def _draw_cum_trend(trend, name, plt, rz_save, unit='起'):
   _emit(fig, name, plt, rz_save)
 
 
-def _draw_month_trend(ms, name, plt, rz_save, unit='起'):
-  """年度月度单量走势：本年实线 vs 去年虚灰线（12 月对齐）。"""
+_QUARTER_FILLS = ('#f5f9fd', '#ecf4fb')
+
+
+def _quarter_shading(ax, n: int) -> None:
+  """12 月 X 轴后铺 Q1–Q4 极淡分块底色（年度事件报告专用）。"""
+  if n != 12:
+    return
+  edges = [-0.5, 2.5, 5.5, 8.5, 11.5]
+  for q in range(4):
+    ax.axvspan(edges[q], edges[q + 1], color=_QUARTER_FILLS[q % 2],
+               zorder=0, linewidth=0)
+    ax.text((edges[q] + edges[q + 1]) / 2.0, 0.96, _QUARTER_LABELS[q],
+            transform=ax.get_xaxis_transform(), ha='center', va='top',
+            fontsize=8.5, color='#9db3c8', zorder=1)
+  ax.set_xlim(-0.5, 11.5)
+  ax.set_axisbelow(True)
+
+
+def _month_trend_labels(ax, ms, cur, prev, unit) -> None:
+  """本年峰值/谷值/次高/同比回落月标签（年度事件报告专用）。"""
+  kp = _month_key_points(ms)
+  placed = set()
+
+  def _put(i, text, dy, color):
+    if i is None or i >= len(cur) or i in placed:
+      return
+    placed.add(i)
+    ax.annotate(text, (i, cur[i]), xytext=(0, dy),
+                textcoords='offset points', ha='center',
+                va='bottom' if dy > 0 else 'top', fontsize=9,
+                fontweight='bold', color=color)
+
+  for i in kp['peak']:
+    _put(i, f'{cur[i]} {unit}', 10, '#134b70')
+  for i in kp['trough']:
+    _put(i, f'{cur[i]} {unit}', -18, '#5a6b7d')
+  for i in kp['declines']:
+    pv = prev[i] if i < len(prev) else 0
+    _put(i, f'本年 {cur[i]}｜去年 {pv}', -18, '#5a6b7d')
+  _put(kp['second'], f'{cur[kp["second"]]} {unit}' if kp['second'] is not None
+       else '', 10, '#134b70')
+
+
+def _rate_extreme_labels(ax, ys, color, seen=None) -> None:
+  """率值线最高/最低月的数值标签（年度事件报告专用）。
+
+  `seen`：跨线共用的月份撞位计数，同月多处标签时逐级上/下错开；
+  最低点贴近轴底时标签改放点上方，避免压到 X 轴刻度文字。
+  """
+  pts = [(i, v) for i, v in enumerate(ys) if v is not None]
+  if len(pts) < 2:
+    return
+  hi = max(v for _, v in pts)
+  lo = min(v for _, v in pts)
+  if hi == lo:
+    return
+  hi_i = next(i for i, v in pts if v == hi)
+  lo_i = next(i for i, v in pts if v == lo)
+  seen = seen if seen is not None else {}
+  ymin, ymax = ax.get_ylim()
+  span = (ymax - ymin) or 1.0
+  bump_hi = seen.get(('hi', hi_i), 0)
+  seen[('hi', hi_i)] = bump_hi + 1
+  ax.annotate(f'{hi:.1f}%', (hi_i, hi), xytext=(0, 10 + 11 * bump_hi),
+              textcoords='offset points', ha='center', va='bottom',
+              fontsize=8, fontweight='bold', color=color)
+  below = lo - 0.10 * span >= ymin
+  bump_lo = seen.get(('lo', lo_i), 0)
+  seen[('lo', lo_i)] = bump_lo + 1
+  dy = (-16 - 11 * bump_lo) if below else (10 + 11 * bump_lo)
+  ax.annotate(f'{lo:.1f}%', (lo_i, lo), xytext=(0, dy),
+              textcoords='offset points', ha='center',
+              va='top' if below else 'bottom',
+              fontsize=8, fontweight='bold', color=color)
+
+
+def _draw_month_trend(ms, name, plt, rz_save, unit='起', enhance=False):
+  """年度月度单量走势：本年实线 vs 去年虚灰线（12 月对齐）。
+
+  `enhance`：年度事件报告专用（默认关，其它报告逐字不变）—— 本年深蓝加粗实线、
+  去年深灰虚线、Q1–Q4 极淡底色、峰值/谷值/次高/同比回落月标签。
+  """
   ms = ms or {}
   labels = list(ms.get('labels') or _MONTH_LABELS)
   cur = list(ms.get('cur') or [])
@@ -1392,10 +1650,13 @@ def _draw_month_trend(ms, name, plt, rz_save, unit='起'):
   colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
   fig, ax = plt.subplots(figsize=(8.2, 4.8))
   xs = list(range(len(labels)))
+  if enhance:
+    _quarter_shading(ax, len(labels))
   if len(prev) >= len(cur):
-    ax.plot(xs, prev[:len(xs)], color='#8a97a6', linewidth=1.8,
-            linestyle='--', marker='o', markersize=4, label='去年')
-  ax.plot(xs, cur, color=colors[0], linewidth=2.2, marker='o',
+    ax.plot(xs, prev[:len(xs)], color='#5a6b7d' if enhance else '#8a97a6',
+            linewidth=1.8, linestyle='--', marker='o', markersize=4, label='去年')
+  ax.plot(xs, cur, color='#134b70' if enhance else colors[0],
+          linewidth=2.5 if enhance else 2.2, marker='o',
           markersize=5, label='本年')
   ax.set_xticks(xs)
   ax.set_xticklabels(labels)
@@ -1403,13 +1664,24 @@ def _draw_month_trend(ms, name, plt, rz_save, unit='起'):
   ax.set_ylabel(f'单量（{unit}）')
   ax.grid(True, axis='y')
   ax.grid(False, axis='x')
+  if enhance:
+    vals = list(cur) + [v for v in prev[:len(xs)] if v is not None]
+    hi = max(vals) if vals else 0
+    if hi:
+      ax.set_ylim(top=hi * 1.25)  # 顶部留白给 Q1–Q4 标签
   _int_ticks(ax)
+  if enhance:
+    _month_trend_labels(ax, ms, cur, prev, unit)
   _legend_below(ax, ncol=2)
   _emit(fig, name, plt, rz_save)
 
 
-def _draw_month_rates(ms, name, plt, rz_save):
-  """年度各月关键率值折线：ms['rates'] = {率名: [12 个月]}。"""
+def _draw_month_rates(ms, name, plt, rz_save, enhance=False):
+  """年度各月关键率值折线：ms['rates'] = {率名: [12 个月]}。
+
+  `enhance`：年度事件报告专用 —— Q1–Q4 底色、顶部留白、每条线标最高/最低月
+  （线条配色沿用默认 prop_cycle）。
+  """
   ms = ms or {}
   labels = list(ms.get('labels') or _MONTH_LABELS)
   rates = ms.get('rates') or {}
@@ -1419,10 +1691,25 @@ def _draw_month_rates(ms, name, plt, rz_save):
   colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
   fig, ax = plt.subplots(figsize=(8.2, 4.8))
   xs = list(range(len(labels)))
+  if enhance:
+    _quarter_shading(ax, len(labels))
+  series = []
   for j, (series_name, vals) in enumerate(rates.items()):
     ys = [None if v is None else float(v) for v in (vals or [])]
+    color = colors[j % len(colors)]
     ax.plot(range(len(ys)), ys, marker='o', markersize=5, linewidth=2.0,
-            color=colors[j % len(colors)], label=series_name)
+            color=color, label=series_name)
+    series.append((ys, color))
+  if enhance:
+    vals_all = [v for ys, _ in series for v in ys if v is not None]
+    if vals_all:
+      gmin, gmax = min(vals_all), max(vals_all)
+      span = (gmax - gmin) or 1.0
+      # 顶部留白给 Q1–Q4 标签，底部按数据下缘留边距
+      ax.set_ylim(max(0.0, gmin - 0.15 * span), gmax + 0.30 * span)
+    seen = {}
+    for ys, color in series:
+      _rate_extreme_labels(ax, ys, color, seen)
   ax.set_xticks(xs)
   ax.set_xticklabels(labels)
   ax.set_xlabel('月份')
@@ -1433,12 +1720,13 @@ def _draw_month_rates(ms, name, plt, rz_save):
   _emit(fig, name, plt, rz_save)
 
 
-def _draw_mix_comp(rows, cols, pct, colors, name, plt, rz_save, ncol=None):
-  """100% 横向堆叠构成图（结构占比迁移）。"""
+def _draw_mix_comp(rows, cols, pct, colors, name, plt, rz_save, ncol=None,
+                   enhance=False):
+  """100% 横向堆叠构成图（结构占比迁移）。`enhance`：段内 ≥10% 写百分数。"""
   if not rows or not cols:
     return
   h = min(6.0, max(4.8, 0.42 * len(rows) + 1.8))
   fig, ax = plt.subplots(figsize=(8.2, h))
   _composition_barh(ax, rows, cols, pct, colors,
-                    ncol=ncol or min(max(len(cols), 2), 4))
+                    ncol=ncol or min(max(len(cols), 2), 4), labels=enhance)
   _emit(fig, name, plt, rz_save)

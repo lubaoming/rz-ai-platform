@@ -199,6 +199,17 @@ def _build_breakdown(stats: dict) -> list[dict]:
   ]
 
 
+def _build_event(stats: dict) -> list[dict]:
+  """事件单的**补充**风险项：建单延迟 P90（建单时间 − 事件发生时间）。"""
+  entry = stats.get('entry_lag') or {}
+  lag = _num(entry.get('p90'))
+  return [
+    _row('建单延迟 P90', f'P90 {_t(lag)} 小时' if lag is not None else '',
+         _level_high(lag, 24, 8), '≥24 小时 高 / 8–24 小时 中 / <8 小时 不列',
+         '核对建单延迟集中在哪些部门，评估事件发生到建单的交接与录入流程'),
+  ]
+
+
 def _build_change(stats: dict) -> list[dict]:
   change_type = stats.get('change_type') or {}
   schedule = stats.get('schedule') or {}
@@ -273,6 +284,7 @@ def _build_threshold(stats: dict) -> list[dict]:
 
 
 _BUILDERS = {
+  'event': _build_event,
   'breakdown': _build_breakdown,
   'change': _build_change,
   'question': _build_question,

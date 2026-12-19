@@ -75,6 +75,16 @@ _COMPILED: tuple[tuple[re.Pattern, str], ...] = tuple(
 _ORDER_RESULT_LABELS = {1: '确认告警', 2: '已恢复正常'}
 _ALARM_STATUS_RECOVERED = '3'
 
+# B1-M4 / B1-M2 的事件通报（格式有问题）暂不计入事件统计，只看标题
+_IGNORED_TITLE_RE = re.compile(
+  r'(?<![0-9A-Za-z])B1[\s\-_]?M[24](?![0-9A-Za-z])', re.IGNORECASE,
+)
+
+
+def is_ignored_report_title(title: str) -> bool:
+  """B1-M4 / B1-M2 事件通报（格式有问题）暂不计入事件统计。"""
+  return bool(_IGNORED_TITLE_RE.search(title or ''))
+
 
 def event_type(name: str) -> str:
   """告警名称 → 事件类型短标签；未命中时取名称最后一段并去掉报警/告警后缀。"""

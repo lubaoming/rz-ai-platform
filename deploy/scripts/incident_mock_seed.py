@@ -47,7 +47,6 @@ PREV = {'廊坊': 4, '平湖': 6, '惠州': 0, '佛山': 2, '重庆': 3}
 DEVICES = ['PDU-01', 'UPS-02', '精密空调-07', '配电柜-12', '蓄电池组-A']
 POINTS = ['输入电压', '输出电流', '有功功率', '回风温度', '电池电压']
 CONTENTS = ['输入电压过高', '输出电流超限', '电池温度过高', 'UPS 旁路运行', '配电柜过载']
-OPERATORS = ['张伟', '李强', '王敏', '赵磊', '陈静']
 
 
 def _fmt(t) -> str:
@@ -76,7 +75,6 @@ def _rows_for(park: str, n: int, window: dict, rng: random.Random) -> list[dict]
       '处理结果': rng.choice(['已恢复正常', '确认告警']),
       '处理时长': f'{rng.randint(5, 120)}分钟',
       '过程有无违规': '无',
-      '经手人': rng.choice(OPERATORS),
     })
   return rows
 

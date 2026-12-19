@@ -50,7 +50,9 @@ def load_reports(start_s: int, end_s: int, cluster_prefix: str | None = None,
   try:
     with repo.conn.cursor() as cur:
       cur.execute(sql, args)
-      return list(cur.fetchall())
+      rows = list(cur.fetchall())
+      return [r for r in rows
+              if not rules.is_ignored_report_title(r.get('title') or '')]
   finally:
     repo.close()
 
@@ -430,8 +432,8 @@ def pending_reports(limit: int = 500, *, start_s: int | None = None,
   结构信号重试**不受它影响**（迟到告警仍能被配上）。
   """
   sql = (
-    'SELECT id, chat_id, cluster, kind, create_time, event_time, text, report_value,'
-    '       llm_tried_at'
+    'SELECT id, chat_id, cluster, kind, title, create_time, event_time, text,'
+    '       report_value, llm_tried_at'
     '  FROM dcim_incident_reports'
     " WHERE event_log_id IS NULL AND kind IN ('sos', 'first')"
     '   AND event_time IS NOT NULL'
@@ -446,7 +448,9 @@ def pending_reports(limit: int = 500, *, start_s: int | None = None,
   try:
     with repo.conn.cursor() as cur:
       cur.execute(sql, tuple(params))
-      return list(cur.fetchall())
+      rows = list(cur.fetchall())
+      return [r for r in rows
+              if not rules.is_ignored_report_title(r.get('title') or '')]
   finally:
     repo.close()
 

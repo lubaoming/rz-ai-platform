@@ -16,8 +16,8 @@ from service.scheduled_task.change_notice import parse
 _TZ = ZoneInfo('Asia/Shanghai')
 
 COLUMNS = (
-  '园区', '数据中心', '变更类型', '维护事项', '执行状态',
-  '计划开始', '计划结束', '实际开始', '实际结束',
+  '园区', '数据中心', '变更类型', '维护事项', '影响范围', '变更设备', '屏蔽设备',
+  '执行状态', '计划开始', '计划结束', '实际开始', '实际结束',
   '工单号', '变更等级', '变更操作人', '变更操作人等级', '消息时间',
 )
 
@@ -41,7 +41,8 @@ _STATUS_RANK = {'已完成': 3, '已取消': 2, '进行中': 1}
 _REQUIRED_RANK = {'低风险变更': 1, '中风险变更': 2,
                   '高风险变更': 2, '临时新增紧急变更': 2}
 _LEVEL_RANK = {'初级': 1, '中级': 2, '高级': 3}
-_TEXT_FIELDS = ('dc', 'title', 'level_raw', 'ticket_no', 'reason', 'scope', 'contact', 'fmt')
+_TEXT_FIELDS = ('dc', 'title', 'level_raw', 'ticket_no', 'reason', 'scope',
+                'devices', 'shield_devices', 'contact', 'fmt')
 _SENDER_FIELDS = ('sender', 'sender_id', 'sender_id_type')
 _TIME_FIELDS = ('planned_start', 'planned_end', 'actual_start', 'actual_end')
 
@@ -176,6 +177,11 @@ def multi_of(contact: str) -> str:
   return '符合' if len(names) >= 2 else '不符合'
 
 
+def _flat_cell(value: str) -> str:
+  """单元格多行（表格转出的续行）压成 `；` 单行，避免撑破 markdown 表 / xlsx 单元格。"""
+  return '；'.join(line.strip() for line in (value or '').splitlines() if line.strip())
+
+
 def to_rows(events: list[dict], *, with_match: bool = False) -> list[dict]:
   rows: list[dict] = []
   for ev in events:
@@ -184,6 +190,9 @@ def to_rows(events: list[dict], *, with_match: bool = False) -> list[dict]:
       '数据中心': ev.get('dc', ''),
       '变更类型': ev.get('type', '未标注'),
       '维护事项': ev.get('title', ''),
+      '影响范围': _flat_cell(ev.get('scope', '')),
+      '变更设备': _flat_cell(ev.get('devices', '')),
+      '屏蔽设备': _flat_cell(ev.get('shield_devices', '')),
       '执行状态': ev.get('status', ''),
       '计划开始': _fmt_time(ev.get('planned_start')),
       '计划结束': _fmt_time(ev.get('planned_end')),

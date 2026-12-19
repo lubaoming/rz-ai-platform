@@ -1341,6 +1341,9 @@ def _query_alarms(params: dict) -> dict:
 
   `shield_alarm` = 屏蔽告警筛选（`true`/`屏蔽` → 屏蔽 / `false`/`未屏蔽` / `all` 不过滤）。
   返回的 `shield_alarm` 已解码成中文（`屏蔽告警`/`未屏蔽`）；NULL = 老数据未上报，**不是未屏蔽**。
+
+  `status` 未传默认 `all`（含已恢复）；只看在跑的显式传 `status=active`。
+  `unresponded_min` 在 SQL 层始终限定 `a.status <> '3'`，不受默认值影响。
   """
   cluster = _scope(params)
   limit, offset = _page(params, default_size=200)
@@ -1349,7 +1352,7 @@ def _query_alarms(params: dict) -> dict:
   device_guid = str(params['device_guid']) if params.get('device_guid') else None
   keyword = str(params['keyword']) if params.get('keyword') else None
   level = str(params['level']) if params.get('level') else None
-  status = str(params['status']) if params.get('status') else 'active'
+  status = str(params['status']) if params.get('status') else 'all'
   shield_alarm = str(params['shield_alarm']) if params.get('shield_alarm') else None
   # 列是**epoch 秒**（DDL 注释曾误写"毫秒"），入参统一归一到秒
   start_s = _epoch_seconds(params.get('start_ms'))
@@ -1593,6 +1596,124 @@ def _query_alarm_orders(params: dict) -> dict:
   return out
 
 
+# 变更计划（`ems-alter-plan` / `ems-alter-plan-alarm`）的码值 → 中文
+_PLAN_STOP_LABELS = {0: '进行中', 1: '已结束'}
+_PLAN_ENABLE_LABELS = {1: '启用', 2: '停用'}
+_PLAN_TIME_FIELDS = (
+  'start_time', 'end_time', 'execute_start_time', 'execute_end_time',
+  'create_time', 'operator_time',
+)
+
+
+def _render_alter_plan(r: dict) -> dict:
+  """时间列 → 北京时间；`stop` / `is_enable` → 中文；None 原样保留。"""
+  for key in _PLAN_TIME_FIELDS:
+    if key in r and r[key] is not None:
+      r[key] = _local_time(r[key])
+  stop = r.get('stop')
+  if isinstance(stop, int) and stop in _PLAN_STOP_LABELS:
+    r['stop'] = _PLAN_STOP_LABELS[stop]
+  enable = r.get('is_enable')
+  if isinstance(enable, int) and enable in _PLAN_ENABLE_LABELS:
+    r['is_enable'] = _PLAN_ENABLE_LABELS[enable]
+  return r
+
+
+def _opt_int(params: dict, key: str):
+  raw = params.get(key)
+  if raw is None or raw == '':
+    return None
+  try:
+    return int(raw)
+  except (TypeError, ValueError):
+    return None
+
+
+def _query_alter_plans(params: dict) -> dict:
+  """**动环侧变更计划**清单（上游全量快照，同 planId 最后一条覆盖）。
+
+  - 时间窗取 `parentPlan`（叶子 plan 的 start/end 恒 0 → NULL）；
+  - 按时间筛是**计划时间窗交集**（`p.start_time <= end_s` 且 `p.end_time >= start_s`）；
+  - 与 mgmt 的变更工单（`work_order` 分类）不是同一数据源。
+  """
+  cluster = _scope(params)
+  limit, offset = _page(params, default_size=100)
+  space = str(params['space']) if params.get('space') else None
+  filters = dict(
+    space_guid=str(params['space_guid']) if params.get('space_guid') else None,
+    keyword=str(params['keyword']) if params.get('keyword') else None,
+    parent_plan_id=str(params['parent_plan_id']) if params.get('parent_plan_id') else None,
+    stop=_opt_int(params, 'stop'),
+    is_enable=_opt_int(params, 'is_enable'),
+    is_execute=_opt_int(params, 'is_execute'),
+    is_alarm=_opt_int(params, 'is_alarm'),
+    start_s=_epoch_seconds(params.get('start_ms')),
+    end_s=_epoch_seconds_end(params.get('end_ms')),
+  )
+  resolved = None
+  with _Backend() as b:
+    if space and not filters['space_guid']:
+      resolved = _resolve_space_guid(b, cluster, space)
+      filters['space_guid'] = str(resolved.get('guid') or '') or None
+    total = b.pg.count_alter_plans(cluster, **filters)
+    records = b.pg.find_alter_plans(cluster, limit=limit, offset=offset, **filters)
+  out = _paged([_render_alter_plan(r) for r in records], total)
+  echo = _echo_space(resolved)
+  if echo:
+    out['space'] = echo
+  if filters['start_s'] or filters['end_s']:
+    out['window'] = {
+      'start': _local_time(filters['start_s']) if filters['start_s'] else None,
+      'end': _local_time(filters['end_s']) if filters['end_s'] else None,
+    }
+  return out
+
+
+def _query_alter_plan_alarms(params: dict) -> dict:
+  """**变更计划范围内的告警**（guid = `eventLogId:alterationPlanId`，同一告警可挂多个计划 → 多行）。
+
+  报文本身没有 status/level/type/shield → SQL LEFT JOIN `dcim_alarms` 补齐，这里解码中文。
+  """
+  cluster = _scope(params)
+  limit, offset = _page(params, default_size=100)
+  space = str(params['space']) if params.get('space') else None
+  filters = dict(
+    space_guid=str(params['space_guid']) if params.get('space_guid') else None,
+    alteration_plan_id=(
+      str(params['alteration_plan_id']) if params.get('alteration_plan_id') else None
+    ),
+    event_log_id=str(params['event_log_id']) if params.get('event_log_id') else None,
+    mgr_obj_id=str(params['mgr_obj_id']) if params.get('mgr_obj_id') else None,
+    keyword=str(params['keyword']) if params.get('keyword') else None,
+    level=str(params['level']) if params.get('level') else None,
+    status=str(params.get('status') or 'all'),
+    start_s=_epoch_seconds(params.get('start_ms')),
+    end_s=_epoch_seconds_end(params.get('end_ms')),
+  )
+  resolved = None
+  with _Backend() as b:
+    if space and not filters['space_guid']:
+      resolved = _resolve_space_guid(b, cluster, space)
+      filters['space_guid'] = str(resolved.get('guid') or '') or None
+    total = b.pg.count_alter_plan_alarms(cluster, **filters)
+    records = b.pg.find_alter_plan_alarms(cluster, limit=limit, offset=offset, **filters)
+  for r in records:
+    for key in ('alarm_time', 'remove_time'):
+      if key in r and r[key] is not None:
+        r[key] = _local_time(r[key])
+    _decode_alarm(r)
+  out = _paged(records, total)
+  echo = _echo_space(resolved)
+  if echo:
+    out['space'] = echo
+  if filters['start_s'] or filters['end_s']:
+    out['window'] = {
+      'start': _local_time(filters['start_s']) if filters['start_s'] else None,
+      'end': _local_time(filters['end_s']) if filters['end_s'] else None,
+    }
+  return out
+
+
 _HANDLERS = {
   'dcim_meta.query_space_tree': _query_space_tree,
   'dcim_meta.query_devices': _query_devices,
@@ -1603,6 +1724,8 @@ _HANDLERS = {
   'dcim_meta.query_alarm_orders': _query_alarm_orders,
   'dcim_meta.query_over_threshold': _query_over_threshold,
   'dcim_meta.check_consistency': _check_consistency,
+  'dcim_meta.query_alter_plans': _query_alter_plans,
+  'dcim_meta.query_alter_plan_alarms': _query_alter_plan_alarms,
 }
 
 

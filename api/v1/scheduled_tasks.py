@@ -755,8 +755,12 @@ async def list_incident_periods(
 
 
 _SUMMARY_SHEET = '事件汇总'
-# 已从生成侧移除的两列：旧产物仍带着，看板读时即时隐藏，不必等重跑
-_INCIDENT_HIDDEN_COLUMNS = ('速报内容', '首报内容')
+# 已从生成侧移除的列（恒空的人工列 + 旧的速报内容/首报内容）：旧产物仍带着，
+# 看板读时即时隐藏，不必等重跑
+_INCIDENT_HIDDEN_COLUMNS = (
+  '速报内容', '首报内容',
+  '事件等级', '专业', '是否完成', '应急超15min违规', '实时跟踪人员', '经手人',
+)
 
 
 def _pick_incident_runs(runs: list, key_of: dict) -> dict[str, object]:

@@ -18,7 +18,8 @@
 
 from service.scheduled_task.report import meta_guard, name_guard
 from service.scheduled_task.report.narrate import (
-  _action_system, _section_payload, _trim_extras, _trim_stats, _validate_section)
+  _action_system, _normalize_terms, _section_payload, _trim_extras, _trim_stats,
+  _validate_section, _yearly_obj)
 from service.scheduled_task.report.spec import (
   EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC)
 
@@ -265,29 +266,34 @@ def test_section_payload_repeat_yearly_adds_long_term():
   assert p['长期反复'] == yr, p
 
 
-# ---------------- 行动计划系统提示词：周期时限 / 年度扩容 ----------------
+# ---------------- 改进方向系统提示词：周期时限 / 两类条数分档 / 年度层级 ----------------
 
 def test_action_system_period_timeboxes():
-  """三周期时限各用各的；周报/月报逐字保留 4~6 句 / 0~3 条，年度才扩到 5~8 句 / 0~5 条。"""
+  """三周期时限各用各的；两类改进条数按周期分档（周 3+2 / 月 4+4 / 年 6+6），年度另加层级要求。"""
   weekly, monthly, yearly = (_action_system(p) for p in ('weekly', 'monthly', 'yearly'))
   assert 'P1 本周完成' in weekly and 'P2 下周完成' in weekly, weekly
   assert 'P1 本月完成' in monthly and 'P2 下季度完成' in monthly, monthly
   assert 'P1 本季度完成' in yearly and 'P2 下一年度规划' in yearly, yearly
   assert 'P0 立即执行（1 个月内）' in yearly, yearly
+  assert '流程改进 ≤3 条、内容改进 ≤2 条' in weekly, weekly[:200]
+  assert '流程改进 ≤4 条、内容改进 ≤4 条' in monthly, monthly[:200]
   for text in (weekly, monthly):
-    assert '0~3 条' in text and '4~6 句' in text, text[:200]
+    assert '4~6 句' in text, text[:200]
     assert '下一年度规划' not in text and '年度报告补充要求' not in text, text[:200]
-  assert '0~5 条' in yearly and '5~8 句' in yearly, yearly
-  assert '年度报告补充要求' in yearly, yearly
-  assert '{TIMEBUX}' not in yearly
+    assert '{ACTION_CAPS}' not in text and '层级' not in text, text[:200]
+  assert '流程改进 ≤6 条、内容改进 ≤6 条' in yearly, yearly[:200]
+  assert '5~8 句' in yearly, yearly
+  assert '年度报告补充要求' in yearly and '层级' in yearly, yearly
+  assert '{TIMEBUX}' not in yearly and '{ACTION_CAPS}' not in yearly
   # 未知周期回退月报（不抛错）
   assert _action_system('bogus') == monthly
 
 
 def test_action_system_constant_kept():
-  """`_ACTION_SYSTEM` 常量本体不动（`test_speculation_guard` 直接断言它）。"""
+  """`_ACTION_SYSTEM` 常量本体保留占位符（条数按周期替换、不写死）。"""
   from service.scheduled_task.report import narrate as N
-  assert '0~3 条（可以是 0 条）' in N._ACTION_SYSTEM
+  assert '{ACTION_CAPS}' in N._ACTION_SYSTEM
+  assert '流程改进' in N._ACTION_SYSTEM and '内容改进' in N._ACTION_SYSTEM
   assert '周期性运行评价' in N._ACTION_SYSTEM
   assert '{TIMEBUX}' in N._ACTION_SYSTEM
   # 五段式新增输出字段（2026-12-17）
@@ -295,26 +301,59 @@ def test_action_system_constant_kept():
     assert f'`{k}`' in N._ACTION_SYSTEM, k
 
 
-def test_validate_keeps_action_direction_benefit_and_conclusion():
-  """行动计划表格新字段（改进方向/预期收益）与综合结论保留；越界优先级仍整行丢。"""
-  from service.scheduled_task.report.narrate import _validate
+def test_validate_splits_flow_and_content_with_caps():
+  """两类改进分别截断；越界优先级仍整行丢；年度补「层级」且「总体」最多 2 条。"""
+  from service.scheduled_task.report.narrate import _ACTION_CAPS, _validate
   val = _validate({
     '总体评价': '平稳',
     '综合结论': '整体平稳，最优先事项是验收时效',
-    '行动计划': [
+    '流程改进': [
       {'优先级': 'P0', '改进方向': '验收时效', '行动项': '建机制',
        '预期收益': '压缩长尾', '责任维度': '流程', '时限': '即刻', '多余键': 'x'},
       {'优先级': 'P3', '行动项': '越界'},
     ],
-  })
+    '内容改进': [
+      {'优先级': 'P1', '改进方向': '高频告警', '行动项': '点名对象', '预期收益': '收敛',
+       '责任维度': '内容详情', '时限': '本周'},
+    ],
+  }, caps=_ACTION_CAPS['weekly'])
   assert val['综合结论'] == '整体平稳，最优先事项是验收时效', val
-  assert len(val['行动计划']) == 1, val['行动计划']
-  a = val['行动计划'][0]
+  assert len(val['流程改进']) == 1 and len(val['内容改进']) == 1, val
+  a = val['流程改进'][0]
   assert a['改进方向'] == '验收时效' and a['预期收益'] == '压缩长尾', a
-  assert '多余键' not in a, a
+  assert '多余键' not in a and '层级' not in a, a
+  # 各按 caps 截断
+  many = {'流程改进': [{'优先级': 'P1', '行动项': f'f{i}'} for i in range(5)],
+          '内容改进': [{'优先级': 'P1', '行动项': f'c{i}'} for i in range(5)]}
+  capped = _validate(many, caps={'流程': 3, '内容': 2})
+  assert len(capped['流程改进']) == 3 and len(capped['内容改进']) == 2, capped
   # 缺字段时补空串（渲染层按空回退），不抛
-  empty = _validate({'行动计划': [{'优先级': 'P1', '行动项': 'x'}]})
-  assert empty['综合结论'] == '' and empty['行动计划'][0]['改进方向'] == '', empty
+  empty = _validate({'内容改进': [{'优先级': 'P1', '行动项': 'x'}]})
+  assert empty['综合结论'] == '' and empty['内容改进'][0]['改进方向'] == '', empty
+  # 年度：层级归一（未知值按细化），「总体」超过 2 条降级为「细化」
+  yr = _validate({
+    '流程改进': [
+      {'优先级': 'P0', '行动项': 'a', '层级': '总体'},
+      {'优先级': 'P1', '行动项': 'b', '层级': '总体'},
+      {'优先级': 'P1', '行动项': 'c', '层级': '总体'},
+      {'优先级': 'P2', '行动项': 'd'},
+    ],
+  }, caps=_ACTION_CAPS['yearly'], yearly=True)
+  assert [i['层级'] for i in yr['流程改进']] == ['总体', '总体', '细化', '细化'], yr
+  # 非年度不带「层级」
+  no_yr = _validate({'流程改进': [{'优先级': 'P0', '行动项': 'a', '层级': '总体'}]})
+  assert '层级' not in no_yr['流程改进'][0], no_yr
+
+
+def test_content_evidence_gate_clears_content_items():
+  """内容证据闸：载荷里没有任何内容详情证据时 `内容改进` 被清空、`流程改进` 保留。"""
+  from service.scheduled_task.report.narrate import _gate_content_items
+  act = {'流程改进': [{'优先级': 'P0', '行动项': 'x'}],
+         '内容改进': [{'优先级': 'P1', '行动项': 'y'}]}
+  got = _gate_content_items(dict(act), False)
+  assert got['流程改进'] == act['流程改进'] and got['内容改进'] == [], got
+  kept = _gate_content_items(dict(act), True)
+  assert kept['内容改进'] == act['内容改进'], kept
 
 
 # ---------------- duration 载荷：只给可读串，不给裸分钟 ----------------
@@ -364,6 +403,19 @@ def test_duration_payload_is_readable_not_raw_minutes():
   ex = _trim_extras(with_extras)
   assert ex['最慢部门'][0]['P90'] == '5 小时' and 'P90分钟' not in ex['最慢部门'][0], ex
   assert ex['最长验收单'][0]['时长'] == '4.8 天', ex
+
+
+def test_yearly_wording_normalization_and_payload():
+  """年度出口归一：本期→本年、上一期/上期→去年、环比→同比、本周期→本年度；非年度原样。"""
+  s = '本期单量较上一期环比增加，本周期趋势'
+  assert _normalize_terms(s) == s
+  assert _normalize_terms(s, yearly=True) == '本年单量较去年同比增加，本年度趋势'
+  obj = _yearly_obj({'本期单量': 3,
+                     '对比': {'上一期总量': 5, '环比': {'delta': -2}},
+                     '列表': ['本期数据']})
+  assert obj == {'本年单量': 3,
+                 '对比': {'去年总量': 5, '同比': {'delta': -2}},
+                 '列表': ['本年数据']}, obj
 
 
 def main() -> int:

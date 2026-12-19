@@ -19,6 +19,7 @@ import json
 import pandas as pd
 
 from service.scheduled_task.report.breakdown_compute import compute_stats
+from service.scheduled_task.report.common import _pct
 
 _WINDOW = {'cur': ('2026-10-05', '2026-10-11'), 'prev': ('2026-09-28', '2026-10-04')}
 
@@ -326,6 +327,15 @@ def test_scorecard_dimensions_and_meanings():
   assert sc['cur'][2] == round(0.6 * q['closed_rate'] + 0.4 * (100 - q['reject_rate']), 1), sc
   assert sc['cur'][3] == round(100 - q['repeat_rate'], 1), sc
   assert sc['cur'][4] == round(100 - s['risk']['high_open_n'] / s['total'] * 100, 1), sc
+  # 每行并列真实指标文案（趋势参考表用，与评分同源）
+  assert all(r.get('本期数据') and r.get('上一期数据') for r in sc['rows']), sc
+  assert sc['rows'][0]['本期数据'] == f"{s['total']} 起", sc
+  assert sc['rows'][1]['本期数据'] == f"超 6 小时占比 {q['over_6h_rate']}%", sc
+  assert sc['rows'][2]['本期数据'] == \
+         f"关闭率 {q['closed_rate']}% · 驳回率 {q['reject_rate']}%", sc
+  assert sc['rows'][3]['本期数据'] == f"重复故障占比 {q['repeat_rate']}%", sc
+  assert sc['rows'][4]['本期数据'] == \
+         f"高风险未关闭占比 {_pct(int(s['risk']['high_open_n']), s['total'])}%", sc
 
 
 def main() -> int:

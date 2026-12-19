@@ -413,6 +413,17 @@ def test_scorecard_dimensions_and_meanings():
                                + 0.4 * (100 - q['reject_rate']), 1), sc
   # 紧急变更 2 单 / 6 单 = 33.3% → 66.7 分
   assert sc['cur'][4] == 66.7, sc
+  # 每行并列真实指标文案（趋势参考表用，与评分同源）
+  assert all(r.get('本期数据') and r.get('上一期数据') for r in sc['rows']), sc
+  assert sc['rows'][0]['本期数据'] == f"{s['total']} 单", sc
+  assert sc['rows'][1]['本期数据'] == \
+         f"按时完成率 {s['schedule']['on_time_rate']}%", sc
+  assert sc['rows'][2]['本期数据'] == \
+         f"审批超时率 {q['approve_timeout_rate']}%", sc
+  assert sc['rows'][3]['本期数据'] == \
+         f"未关闭率 {q['open_rate']}% · 驳回率 {q['reject_rate']}%", sc
+  assert sc['rows'][4]['本期数据'] == \
+         f"紧急变更占比 {s['change_type']['emergency_rate']}%", sc
 
 
 def test_negative_zero_is_normalized():

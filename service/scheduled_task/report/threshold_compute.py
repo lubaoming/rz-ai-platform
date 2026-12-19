@@ -28,14 +28,14 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _bar_width, _build_scorecard,
-    _date_axis, _day_str, _delta_attribution,
+    _cur_label, _date_axis, _day_str, _delta_attribution,
     _draw_cum_trend, _draw_mix_comp, _draw_mom_contrib, _draw_month_rates,
     _draw_month_trend, _draw_week_metrics,
     _dumbbell, _dots_rate, _draw_rhythm, _draw_scorecard, _emit, _human_minutes,
     _int_ticks, _legend_below, _delta_text, _matrix_counts, _mix_composition,
     _mix_shift, _month_rates, _month_rhythm, _month_series, _mom_attribution,
-    _mom_top, _pct, _pct_text, _quarter_series, _scale_score, _top_card,
-    _week_rates, _week_series, _window_trend,
+    _mom_top, _pct, _pct_text, _period_text, _prev_label, _quarter_series,
+    _scale_score, _top_card, _trim0, _week_rates, _week_series, _window_trend,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入
   pass
@@ -537,6 +537,30 @@ def _prev_quality(prev: pd.DataFrame, flow: dict, total: int) -> dict:
           'close_rate': _pct(closed, total)}
 
 
+def _score_raw(total: int, lead: dict, timing: dict, execution: dict,
+               quality: dict, high_risk_n: int, unrecognized_n: int,
+               initiator_unknown_n: int) -> dict:
+  """各维度的真实指标文案（与 `_score_once` 同一算式，趋势参考表并列展示）。"""
+  n = max(int(total), 1)
+  recognized = (total - unrecognized_n) / n * 100
+  parsed = (total - initiator_unknown_n) / n * 100
+  times_ok = (timing['sched_valid'] + timing['exec_valid']) / (2 * n) * 100
+  p50 = lead.get('p50')
+  on_time = execution.get('on_time_rate')
+  close_rate = quality.get('close_rate') or 0.0
+  reject_rate = quality.get('reject_rate') or 0.0
+  return {
+    '规模控制': f'{total} 单',
+    '计划前瞻': (f'计划提前期 P50 {_human_minutes(p50)}'
+                 if lead.get('valid') and p50 is not None else '—'),
+    '执行达成': f'按时执行率 {_trim0(on_time)}%' if on_time is not None else '—',
+    '闭环质量': f'关闭率 {_trim0(close_rate)}% · 驳回率 {_trim0(reject_rate)}%',
+    '高危管控': f'高危调整 {high_risk_n} 单',
+    '数据规范': (f'意图识别 {_trim0(recognized)}% · 发起人解析 {_trim0(parsed)}% · '
+                 f'时间规范 {_trim0(times_ok)}%'),
+  }
+
+
 def _th_rate_specs() -> list:
   """月报/年度关键率值：(名称, fn(sub) → 0~100)。"""
   def _on_time(sub):
@@ -699,10 +723,15 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
   prev_scores = _score_once(prev_total, total, prev_lead, prev_timing, prev_execution,
                             prev_quality, prev_high, prev_unrecognized,
                             prev_initiator['unknown_n'])
+  period = (window or {}).get('period')
   scorecard = _build_scorecard([
-    (dim, _SCORE_MEANINGS[dim], cur_scores[dim], prev_scores[dim])
+    (dim, _period_text(period, _SCORE_MEANINGS[dim]), cur_scores[dim], prev_scores[dim])
     for dim in _SCORE_DIMS
-  ])
+  ], cur_raw=_score_raw(total, lead, timing, execution, cur_quality, cur_high,
+                        intent['unrecognized_n'], initiator['unknown_n']),
+     prev_raw=_score_raw(prev_total, prev_lead, prev_timing, prev_execution,
+                         prev_quality, prev_high, prev_unrecognized,
+                         prev_initiator['unknown_n']))
 
   sizes ={i: _batch_size(_normalize_text(cur.at[i, 'projectName']))
            if 'projectName' in cur.columns else 0 for i in cur.index}
@@ -746,12 +775,12 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
 
   top_intent = _top_card(intent['rows'], '主要方向', '单')
   kpi = {
-    'total': {'value': str(total), 'sub': f'上一期 {prev_total} 单'},
+    'total': {'value': str(total), 'sub': f'{_prev_label(period)} {prev_total} 单'},
     'daily_avg': {'value': f'{round(total / max(len(trend["labels"]), 1), 1)}',
                   'sub': f'覆盖 {len(trend["labels"])} 天'},
     'mom': {'value': (_delta_text(mom["delta"]) if prev_total else '—'),
             'sub': (_pct_text(mom['pct'], signed=True)
-                    if mom['pct'] is not None else '无上期基数')},
+                    if mom['pct'] is not None else _period_text(period, '无上期基数'))},
     'intent_top': top_intent,
     'lead_p50': {'value': (lead['readable'].get('p50') or '—'),
                  'sub': f'{lead["valid"]} 单可统计'},
@@ -783,7 +812,6 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
   # 周期专属维度（周报**不写这些键**，输出逐字不变）
-  period = (window or {}).get('period')
   rate_specs = _th_rate_specs() if period in ('monthly', 'yearly') else []
   if period == 'monthly':
     out['rhythm'] = _month_rhythm(trend, window, '单')
@@ -835,15 +863,18 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   _C_BLUE, _C_GREEN, _C_ORANGE, _C_MID = (colors[0], colors[1], colors[2],
                                           colors[3] if len(colors) > 3 else colors[0])
 
+  period = (stats.get('window') or {}).get('period')
+  cur_l, prev_l = _cur_label(period), _prev_label(period)
   # 图 0 关键指标综合评分（雷达：本期 vs 上一期；顶点不标数字，分数见章内表格）
-  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save)
+  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save,
+                  cur_label=cur_l, prev_label=prev_l)
 
   # 图 1 日趋势
   fig, ax = plt.subplots()
   ax.plot(range(len(stats['trend']['cur'])), stats['trend']['cur'], marker='o',
-          label='本期', color=_CUR)
+          label=cur_l, color=_CUR)
   ax.plot(range(len(stats['trend']['prev'])), stats['trend']['prev'], marker='o',
-          linestyle='--', label='上一期', color=_PREV)
+          linestyle='--', label=prev_l, color=_PREV)
   _date_axis(ax, stats['trend']['labels'])
   ax.set_xlabel('日期'), ax.set_ylabel('阈值单量')
   _int_ticks(ax)
@@ -860,7 +891,6 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
     _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '单')
   if stats.get('mix_shift'):
-    period = (stats.get('window') or {}).get('period')
     rows, cols, pct = _th_mix_comp(
       df_cur, df_prev, stats.get('park') or [], period)
     if rows and cols:
@@ -877,7 +907,8 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   if it:
     fig, ax = plt.subplots(figsize=(8.4, max(2.6, 0.45 * len(it) + 1.2)))
     _dumbbell(ax, [r['label'] for r in it], [r['count'] for r in it],
-              [r['prev'] for r in it], colors)
+              [r['prev'] for r in it], colors,
+              cur_label=cur_l, prev_label=prev_l)
     _emit(fig, '02_intent', plt, rz_save)
 
   # 图 3 各专业阈值单量（横向）

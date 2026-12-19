@@ -19,7 +19,7 @@ domain: alarm
 ```
 analysis_load('dcim_meta.query_alarms', {
   'level': '重要',          # 重要及以上（含紧急）
-  'status': 'all',          # 必须传，否则默认只看在跑的
+  'status': 'all',          # 默认即 all（含已恢复），显式写上便于阅读
   'park': '廊坊',           # 可选；不给 = 全平台
   'start_ms': '2026-10-21', # 裸日期，= 含当天整天
   'end_ms': '2026-10-21',

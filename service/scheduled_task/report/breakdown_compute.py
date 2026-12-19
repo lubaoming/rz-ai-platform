@@ -28,15 +28,16 @@ import pandas as pd
 try:
   from service.scheduled_task.report.common import (
     CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _bar_offsets, _bar_width,
-    _build_scorecard, _counts_by_label,
+    _build_scorecard, _counts_by_label, _cur_label,
     _date_axis, _day_str, _delta_attribution, _delta_text, _draw_cum_trend,
     _draw_mix_comp, _draw_mom_contrib, _draw_month_rates, _draw_month_trend,
     _draw_rhythm, _draw_scorecard, _draw_week_metrics, _dt_series, _emit,
     _human_minutes, _int_ticks, _legend_below, _level_palette,
     _mix_composition, _mix_shift, _month_rates, _month_rhythm, _month_series,
     _mom_attribution, _mom_top, _park_duration_extras, _park_level_extras,
-    _parse_accept, _pct, _pct_text, _peak_day_extras, _quarter_series,
-    _rate_score, _repeat_concentration, _scale_score, _severity_colors,
+    _parse_accept, _pct, _pct_text, _peak_day_extras, _period_text, _prev_label,
+    _quarter_series, _rate_score, _repeat_concentration, _scale_score,
+    _severity_colors,
     _timeout_tiers, _top_card, _week_rates, _week_series, _window_trend,
     _year_repeat_block,
   )
@@ -171,6 +172,18 @@ def _scores(metrics: dict, prev_total: int) -> dict:
     '闭环质量': 0.6 * metrics['closed_rate'] + 0.4 * (100 - metrics['reject_rate']),
     '重复故障管控': 100.0 - metrics['repeat_rate'],
     '高危故障管控': 100.0 - metrics['high_open_rate'],
+  }
+
+
+def _score_raw(m: dict) -> dict:
+  """各维度的真实指标文案（与评分同源，趋势参考表并列展示）。"""
+  over_6h = m.get('over_6h_rate')
+  return {
+    '规模控制': f"{m['total']} 起",
+    '处理时效': f'超 6 小时占比 {over_6h}%' if over_6h is not None else '—',
+    '闭环质量': f"关闭率 {m['closed_rate']}% · 驳回率 {m['reject_rate']}%",
+    '重复故障管控': f"重复故障占比 {m['repeat_rate']}%",
+    '高危故障管控': f"高风险未关闭占比 {m['high_open_rate']}%",
   }
 
 
@@ -541,14 +554,16 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
   }
 
   # ---- 综合评分（雷达图）：本期与上一期同口径；级别列按各自帧重选（缺列回退 level）----
+  period = (window or {}).get('period')
   prev_lv_col = 'breakDownLevel' if 'breakDownLevel' in df_prev.columns else 'level'
   cur_m = _score_inputs(df_cur, lv_col)
   prev_m = _score_inputs(df_prev, prev_lv_col)
   cur_scores = _scores(cur_m, prev_m['total'])
   prev_scores = _scores(prev_m, cur_m['total'])
   scorecard = _build_scorecard([
-    (dim, meaning, cur_scores[dim], prev_scores[dim]) for dim, meaning in _SCORE_DIMS
-  ])
+    (dim, _period_text(period, meaning), cur_scores[dim], prev_scores[dim])
+    for dim, meaning in _SCORE_DIMS
+  ], cur_raw=_score_raw(cur_m), prev_raw=_score_raw(prev_m))
 
   # 现存风险清单（第 10 章，确定性）：未关闭 / 长时间未处理 / 重复故障
   risk = _build_risk(df_cur, minutes, lv_col, repeat)
@@ -602,12 +617,12 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
 
   # ---- KPI 卡片 ----
   kpi = {
-    'total': {'value': str(total), 'sub': f'上一期 {prev_total} 单'},
+    'total': {'value': str(total), 'sub': f'{_prev_label(period)} {prev_total} 单'},
     'daily_avg': {'value': f'{round(total / max(day_count, 1), 1)}',
                   'sub': f'覆盖 {day_count} 天'},
     'mom': {'value': (_delta_text(mom["delta"]) if prev_total else '—'),
             'sub': (_pct_text(mom['pct'], signed=True)
-                    if mom['pct'] is not None else '无上期基数')},
+                    if mom['pct'] is not None else _period_text(period, '无上期基数'))},
     'top_level': _top_card(level, '最多级别'),
     'top_specialty': _top_card(specialty, '专业集中度'),
     'dept_top': ({'value': dept['rows'][0]['name'][:8],
@@ -644,7 +659,6 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
   # 周期专属维度（周报**不写这些键**，输出逐字不变）
-  period = (window or {}).get('period')
   rate_specs = (_bd_rate_specs(df_cur, {r['name'] for r in repeat})
                 if period in ('monthly', 'yearly') else [])
   if period == 'monthly':
@@ -788,15 +802,18 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
   _MAIN, _CUR, _PREV, _ACCENT = colors[0], colors[0], colors[1], colors[3]
   _UP, _DOWN = colors[2], colors[1]          # 发散条形：增（恶化）＝橙，减（改善）＝绿
+  period = (stats.get('window') or {}).get('period')
+  cur_l, prev_l = _cur_label(period), _prev_label(period)
   # 图 0 综合评分（雷达：本期 vs 上一期；分数见第 2 章表格）
-  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save)
+  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save,
+                  cur_label=cur_l, prev_label=prev_l)
 
   # 图 1 日趋势（本期深蓝 / 上一期绿）
   fig, ax = plt.subplots()
   ax.plot(range(len(stats['trend']['cur'])), stats['trend']['cur'], marker='o',
-          label='本期', color=_CUR)
+          label=cur_l, color=_CUR)
   ax.plot(range(len(stats['trend']['prev'])), stats['trend']['prev'], marker='o',
-          linestyle='--', label='上一期', color=_PREV)
+          linestyle='--', label=prev_l, color=_PREV)
   _date_axis(ax, stats['trend']['labels'])
   ax.set_xlabel('日期'), ax.set_ylabel('故障单量')
   _int_ticks(ax)
@@ -813,7 +830,6 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     rows = list((md.get('dims') or {}).get(md.get('primary')) or [])[:8]
     _draw_mom_contrib(rows, '01c_mom_contrib', plt, rz_save, '起')
   if stats.get('mix_shift'):
-    period = (stats.get('window') or {}).get('period')
     lv_col = ('breakDownLevel' if 'breakDownLevel' in df_cur.columns
               else 'level')
     rows, cols, pct = _mix_comp(
@@ -843,9 +859,9 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   width = _bar_width(len(names), 2)
   cur_off, prev_off = _bar_offsets(len(names), 2)
   ax.bar([x + cur_off for x in xs], [p['count'] for p in stats['park']], width=width,
-         label='本期', color=_CUR)
+         label=cur_l, color=_CUR)
   ax.bar([x + prev_off for x in xs], [p['prev'] for p in stats['park']], width=width,
-         label='上一期', color=_PREV)
+         label=prev_l, color=_PREV)
   ax.set_xticks(list(xs)), ax.set_xticklabels(names, rotation=15)
   ax.set_ylabel('故障单量')
   _int_ticks(ax)
@@ -926,7 +942,7 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
             height=_bar_width(len(sel)),
             color=[_UP if r['delta'] > 0 else _DOWN for r in sel])
     ax.axvline(0, color='#8a8f98', linewidth=0.8)
-    ax.set_xlabel('环比增减（本期 − 上期，单）')
+    ax.set_xlabel(_period_text(period, '环比增减（本期 − 上期，单）'))
     _int_ticks(ax, 'x')
     _emit(fig, '06_dept_bar', plt, rz_save)
 

@@ -16,6 +16,7 @@ import json
 
 import pandas as pd
 
+from service.scheduled_task.report.common import _month_key_points
 from service.scheduled_task.report.event_compute import compute_stats
 
 _WINDOW = {'cur': ('2026-10-05', '2026-10-11'), 'prev': ('2026-09-28', '2026-10-04')}
@@ -241,12 +242,12 @@ def test_without_prev_period():
 
 
 def test_scorecard_dimensions_and_meanings():
-  """综合评分：4 个业务维度、0~100、含义非空，且与本章统计口径同源。"""
+  """综合评分：5 个业务维度、0~100、含义非空，且与本章统计口径同源。"""
   s = compute_stats(_fixture(), pd.DataFrame(), _WINDOW)
   sc = s['scorecard']
   assert [r['维度'] for r in sc['rows']] == \
-         ['规模控制', '响应时效', '处置质量', '重复管控'], sc
-  assert len(sc['cur']) == len(sc['prev']) == 4, sc
+         ['规模控制', '响应时效', '处置质量', '重复管控', '建单及时'], sc
+  assert len(sc['cur']) == len(sc['prev']) == 5, sc
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   assert all(r['含义'].strip() for r in sc['rows']), sc
   # 分数与统计值一致：响应时效 = 100 − 验收超时率；处置质量 = 100 − 驳回率；
@@ -254,9 +255,91 @@ def test_scorecard_dimensions_and_meanings():
   assert sc['cur'][1] == round(100 - s['accept']['timeout_rate'], 1), sc
   assert sc['cur'][2] == round(100 - s['quality']['reject_rate'], 1), sc
   assert sc['cur'][3] == round(100 - s['quality']['repeat_rate'], 1), sc
+  # 建单及时：样本 createTime == occurrenceTime → P90 0 小时 → 满分
+  assert sc['cur'][4] == 100, sc
   # 无上一期：规模控制不扣分；上一期没有验收数据 → 超时率拿不到记 0 分（不是满分）
   assert sc['rows'][0]['本期'] == 100 and sc['rows'][0]['上一期'] == 100, sc
   assert sc['rows'][1]['上一期'] == 0, sc
+  # 上一期无建单延迟数据 → 同样记 0 分（不是满分）
+  assert sc['rows'][4]['本期'] == 100 and sc['rows'][4]['上一期'] == 0, sc
+  # 每行并列真实指标文案（趋势参考表用，与评分同源）
+  assert all(r.get('本期数据') and r.get('上一期数据') for r in sc['rows']), sc
+  assert sc['rows'][0]['本期数据'] == f"{s['total']} 起", sc
+  assert sc['rows'][1]['本期数据'] == f"验收超时率 {s['accept']['timeout_rate']}%", sc
+  assert sc['rows'][2]['本期数据'] == f"驳回率 {s['quality']['reject_rate']}%", sc
+  assert sc['rows'][3]['本期数据'] == f"重复告警占比 {s['quality']['repeat_rate']}%", sc
+  assert sc['rows'][4]['本期数据'] == '建单延迟 P90 0 小时', sc
+
+
+def _lag_fixture() -> pd.DataFrame:
+  """在 `_fixture()` 上改 `createTime` 造建单延迟：5 档 + 负值 + 缺失 + 空部门。
+
+  T-1 0.5h / T-2 2h / T-3 30h / T-4 100h（部门置空）/ T-5 500h /
+  T-6 48h / T-7 -1h（补录脏数据）/ T-8 缺 createTime。
+  """
+  df = _fixture().copy()
+  hours = [0.5, 2, 30, 100, 500, 48, -1, None]
+  df['createTime'] = [occ + int(h * 3600000) if h is not None else float('nan')
+                      for occ, h in zip(df['occurrenceTime'], hours)]
+  df.loc[df['ticketNo'] == 'T-4', 'dc'] = ''
+  return df
+
+
+def test_entry_lag_block():
+  """建单延迟（建单时间 − 事件发生时间）：5 档、负值/缺失剔除、超 1 天与按部门。"""
+  s = compute_stats(_lag_fixture(), pd.DataFrame(), _WINDOW)
+  lag = s['entry_lag']
+  assert lag['valid'] == 6 and lag['invalid_n'] == 1 and lag['missing_n'] == 1, lag
+  assert lag['bins'] == ['≤1时', '1-24时', '1-3天', '3-7天', '>7天'], lag
+  assert lag['counts'] == [1, 1, 2, 1, 1], lag
+  assert lag['p90'] == 300.0, lag          # 0.9 分位落在 100 与 500 之间
+  assert lag['over_1d_n'] == 4, lag        # 30h + 48h + 100h + 500h
+  assert lag['over_1d_rate'] == 66.7, lag  # 4 / 6
+  by_dc = lag['over_1d_by_dc']
+  assert [r['dc'] for r in by_dc] == ['A分部', 'B分部', '未标注'], by_dc
+  assert [r['n'] for r in by_dc] == [2, 1, 1], by_dc
+  assert by_dc[0]['rate'] == 33.3, by_dc
+  # 综合评分「建单及时」：P90 300 小时 → 最长档 40 分（≤1h 100 / ≤24h 85 / ≤72h 70 / ≤168h 55）
+  row = next(r for r in s['scorecard']['rows'] if r['维度'] == '建单及时')
+  assert row['本期'] == 40, row
+  assert row['本期数据'] == '建单延迟 P90 12.5 天', row
+
+
+def test_kpi_entry_lag_p90():
+  """KPI 卡片：P90 可读串 + 超 1 天单量/占比；建单延迟全 0 时仍出卡（0 小时）。"""
+  s = compute_stats(_lag_fixture(), pd.DataFrame(), _WINDOW)
+  card = s['kpi']['entry_lag_p90']
+  assert card['value'] == '12.5 天', card   # 300 小时
+  assert card['sub'] == '超 1 天 4 单（66.7%）', card
+  zero = compute_stats(_fixture(), pd.DataFrame(), _WINDOW)['kpi']['entry_lag_p90']
+  assert zero['value'] == '0 小时', zero
+  assert zero['sub'] == '超 1 天 0 单（0.0%）', zero
+
+
+def test_month_key_points():
+  """年度趋势关键点：峰值/谷值/次高/同比回落（绘图标签与图注共用口径）。"""
+  labels = [f'{i + 1}月' for i in range(12)]
+  # 2026 真实形状：峰值 8 月、谷值 2 月、次高 11 月、回落 12 月
+  cur = [548, 453, 496, 567, 599, 700, 774, 994, 932, 891, 984, 530]
+  prev = [136, 141, 135, 153, 222, 241, 302, 391, 450, 425, 379, 561]
+  kp = _month_key_points({'labels': labels, 'cur': cur, 'prev': prev})
+  assert kp['peak'] == [7] and kp['trough'] == [1], kp
+  assert kp['second'] == 10 and kp['declines'] == [11], kp
+  assert kp['has_zero'] is False
+  # 存在零单月 → 不标谷值；峰值并列全列；次高跳过峰/谷取最早
+  kp = _month_key_points({'labels': labels, 'cur': [0, 5, 5, 0, 8, 8, 6, 1, 1, 3, 3, 4],
+                          'prev': [0] * 12})
+  assert kp['peak'] == [4, 5] and kp['trough'] == [] and kp['second'] == 6, kp
+  assert kp['declines'] == [] and kp['has_zero'] is True
+  # 多回落月
+  kp = _month_key_points({'labels': labels, 'cur': [5, 3, 2, 1], 'prev': [4, 4, 4, 4]})
+  assert kp['declines'] == [1, 2, 3], kp
+  # 全部相等 → 无峰谷次高
+  kp = _month_key_points({'labels': labels, 'cur': [5, 5, 5], 'prev': [5, 5, 5]})
+  assert kp['peak'] == [] and kp['trough'] == [] and kp['second'] is None, kp
+  # 空输入
+  kp = _month_key_points({})
+  assert kp == {'peak': [], 'trough': [], 'second': None, 'declines': [], 'has_zero': False}
 
 
 def main() -> int:

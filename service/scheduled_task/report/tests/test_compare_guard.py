@@ -186,6 +186,38 @@ def _ROWS_text() -> list[dict]:
            '上期单量': r['prev']} for r in _ROWS]
 
 
+def test_yearly_delta_keys_allow_yoy_sentences():
+  """年度载荷键名（本年−去年 / 同比）进 DELTA_KEYS，「较去年增加 N」只认真变化量。"""
+  payload = {
+    '各部门': [{'名称': '供配电', '本年占比%': 50, '去年占比%': 40,
+                '单量变化（本年−去年）': -7,
+                '占比变化（百分点，本年−去年）': 10}],
+    '同比': {'prev_total': 56, 'delta': -7, 'pct': -12.5},
+  }
+  allowed = collect_numbers(payload)
+  deltas = collect_deltas(payload)
+  ok = '供配电占比同比提升 10 个百分点，较去年减少 7 起'
+  assert not violations(ok, allowed, deltas), violations(ok, allowed, deltas)
+  bad = '供配电占比 50%，较去年增加 13%'
+  assert violations(bad, allowed, deltas), bad
+  # 本期占比 50 出现在数据里，但不是真变化量 → 仍拦
+  bad2 = '供配电占比 50%，同比增加 50%'
+  assert violations(bad2, allowed, deltas), bad2
+
+
+def test_mix_shift_share_change_is_delta():
+  """`mix_shift` 载荷用短键「占比变化」「增减」（周/月/年通用）——「占比提升 15.0 个百分点」
+  里的 15.0 是真变化量，不能被方向词闸整句误杀（2026-12-17 年度预览实测漏登记）。"""
+  payload = {'结构占比变化': {'dims': {'等级': [
+    {'项目': '3级', '本年': 1842, '去年': 451, '本年占比': 52.1, '去年占比': 37.1,
+     '占比变化': 15.0, '增减': 1391}]}}}
+  allowed, deltas = collect_numbers(payload), collect_deltas(payload)
+  text = '3 级事件单量同比增加 1391 起且占比提升 15.0 个百分点。'
+  assert violations(text, allowed, deltas) == [], violations(text, allowed, deltas)
+  # 本期占比（52.1）不是变化量，拿它说「比去年提升」仍要拦
+  assert violations('3 级占比同比提升 52.1 个百分点。', allowed, deltas) != []
+
+
 def main() -> int:
   """无框架跑法：逐个跑测试函数，打印结果并返回退出码。"""
   tests = [(n, f) for n, f in sorted(globals().items())
