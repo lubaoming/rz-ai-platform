@@ -584,7 +584,7 @@ def week_change_html(rows: list[dict], prev_rows: list[dict] | None, *, with_par
       headers = ['园区', *headers]
     parts.append(_emit_detail_table(
       headers, table_rows, anchor='sec-appendix-certs',
-      title='附录　持证信息变化', overflow=overflow))
+      title='持证信息变化表', overflow=overflow))
   return title + ''.join(parts)
 
 
@@ -769,12 +769,12 @@ def section4_no_cert_rows(rows: list[dict], *, with_park: bool) -> list[list]:
 
 # 明细超过这个行数就整表挪到附录，正好等于时留在原章。
 _APPENDIX_ROW_LIMIT = 10
-_LONG_TABLE_NOTE = '数据超过10行见附录'
+_LONG_TABLE_NOTE = '数据超过10行见第5章'
 
 
 def _appendix_block(anchor: str, title: str, headers: list[str], body: list[list]) -> str:
   inner = _table(headers, body) if body else '<p>无。</p>'
-  return f'<div class="section" id="{anchor}"><h2>{_e(title)}</h2>{inner}</div>'
+  return f'<div id="{anchor}"><h3>{_e(title)}</h3>{inner}</div>'
 
 
 def _emit_detail_table(headers: list[str], body: list[list] | None, *,
@@ -791,25 +791,36 @@ def _emit_detail_table(headers: list[str], body: list[list] | None, *,
   return f'<p>{_LONG_TABLE_NOTE}</p>'
 
 
-def _appendix_html(rows: list[dict], *, with_park: bool,
-                   leading: list[tuple] | None = None) -> str:
-  """名单放文末，不进章节编号。超长明细排在非专业证人员前面。"""
+def _chapter5_items(rows: list[dict], *, with_park: bool,
+                    leading: list[tuple] | None = None) -> list[tuple]:
+  """第 5 章名单。超长明细按出现顺序在前，非专业证和无证书每次都在。"""
   headers_non = ['专业', '姓名', '部门', '司龄', '非专业证书']
   headers_none = ['专业', '姓名', '部门', '司龄', '证书']
   if with_park:
     headers_non = ['园区', *headers_non]
     headers_none = ['园区', *headers_none]
-  blocks = [
-    _appendix_block(anchor, title, headers, body)
-    for anchor, title, headers, body in (leading or [])
-  ]
-  blocks.append(_appendix_block(
-    'sec-appendix-nonprof', '附录　非专业证人员', headers_non,
+  items = list(leading or [])
+  items.append((
+    'sec-appendix-nonprof', '非专业证人员', headers_non,
     section4_non_prof_rows(rows, with_park=with_park)))
-  blocks.append(_appendix_block(
-    'sec-appendix-nocert', '附录　无证书人员', headers_none,
+  items.append((
+    'sec-appendix-nocert', '无证书人员', headers_none,
     section4_no_cert_rows(rows, with_park=with_park)))
-  return '<div class="appendix">' + ''.join(blocks) + '</div>'
+  return items
+
+
+def _appendix_html(rows: list[dict], *, with_park: bool,
+                   leading: list[tuple] | None = None) -> tuple[str, list[tuple[str, str]]]:
+  """第 5 章。小节按实际放入的表从 5.1 起编号。"""
+  links: list[tuple[str, str]] = []
+  blocks: list[str] = []
+  for index, (anchor, title, headers, body) in enumerate(
+      _chapter5_items(rows, with_park=with_park, leading=leading), 1):
+    heading = f'5.{index} {title}'
+    links.append((anchor, heading))
+    blocks.append(_appendix_block(anchor, heading, headers, body))
+  html = '<div class="section" id="sec-5"><h2>5. 附录</h2>' + ''.join(blocks) + '</div>'
+  return html, links
 
 
 
@@ -851,17 +862,13 @@ def _roster_has_dept(prev: list[dict] | None) -> bool:
   return not prev or 'dept' in prev[0]
 
 
-def _specialty_name(row: dict) -> str:
-  name = str(row.get('profession') or '').strip()
-  return name if name in _SPECIALTIES else '其他'
-
-
-def _senior_share_text(rows: list[dict]) -> str:
-  """高级人数占人员总数。"""
+def _mid_share_text(rows: list[dict]) -> str:
+  """中级与高级人数占传入名单。名单为空时写「—」。"""
   total = len(rows)
   if not total:
     return '—'
-  return f'{level_counts(rows)["高级"] / total * 100:.1f}%'
+  counts = level_counts(rows)
+  return f'{(counts["中级"] + counts["高级"]) / total * 100:.1f}%'
 
 
 def _entry_day(row: dict) -> date | None:
@@ -874,10 +881,6 @@ def _joined_people(rows: list[dict], window: tuple[date, date] | None) -> list[d
     return []
   start, end = window
   return [row for row in rows if (day := _entry_day(row)) is not None and start <= day <= end]
-
-
-def _new_people_text(rows: list[dict], window: tuple[date, date] | None) -> str:
-  return str(len(_joined_people(rows, window)))
 
 
 def _join_range_text(start: date, end: date) -> str:
@@ -923,6 +926,33 @@ def _join_sort_key(row: dict, *, with_park: bool) -> tuple:
   return (_PARK_ORDER.get(park, 999), park, day, dept_i, dept_norm, name)
 
 
+def _place_name(row: dict, *, with_park: bool) -> str:
+  if with_park:
+    return str(row.get('park') or '').strip() or '未填园区'
+  return str(row.get('dept') or '').strip() or '未填部门'
+
+
+def _overview_place_table(rows: list[dict], rank_rows: list[dict], *, with_park: bool) -> str:
+  """总览表。人数和平均司龄含全部部门。中高级占比只看指定楼宇的三个专业，含宽限新人。"""
+  groups: dict[str, list[dict]] = {}
+  for row in rows:
+    groups.setdefault(_place_name(row, with_park=with_park), []).append(row)
+  ranked: dict[str, list[dict]] = {}
+  for row in rank_rows:
+    ranked.setdefault(_place_name(row, with_park=with_park), []).append(row)
+  if with_park:
+    names = sorted(groups, key=lambda name: (_PARK_ORDER.get(name, 999), name))
+  else:
+    slug = park_name_to_slug(str(rows[0].get('park') or '')) if rows else ''
+    names = sorted(groups, key=lambda name: dept_sort_key(slug, name))
+  header = '园区' if with_park else '部门'
+  body = [
+    [name, len(groups[name]), average_tenure(groups[name]), _mid_share_text(ranked.get(name) or [])]
+    for name in names
+  ]
+  return _table([header, '人数', '平均司龄', '中高级占比'], body)
+
+
 def _join_block(rows: list[dict], *, with_park: bool, window: tuple[date, date] | None,
                 period: str, overflow: list | None = None) -> str:
   """1.2。全国只按园区，园区报告按部门。窗口缺失时不出日期，表写无。"""
@@ -942,7 +972,7 @@ def _join_block(rows: list[dict], *, with_park: bool, window: tuple[date, date] 
     _filled(row.get('entry_on')),
   ] for row in sorted(joined, key=lambda row: _join_sort_key(row, with_park=with_park))]
   table = _emit_detail_table(
-    headers, body, anchor='sec-appendix-joined', title='附录　新增员工', overflow=overflow)
+    headers, body, anchor='sec-appendix-joined', title='新增员工表', overflow=overflow)
   return title + summary + table
 
 
@@ -1112,22 +1142,18 @@ def _move_block(title: str, headers: list[str], body: list[list] | None, *,
 def overview_html(rows: list[dict], cert_rate: str, prev_roster: list[dict] | None, *,
                   with_park: bool = False, joined_window: tuple[date, date] | None = None,
                   period: str = 'weekly', overflow: list | None = None,
-                  baseline_label: str = '', as_of: date | None = None) -> str:
-  """第一章前的总览。人员总数含其他专业；持证率与第 2 章相同。新增按入职日期。"""
+                  baseline_label: str = '', as_of: date | None = None,
+                  rank_rows: list[dict] | None = None) -> str:
+  """第一章前的总览。人员总数含其他专业；持证率与第 2 章相同。中高级占比含宽限新人。"""
+  # 未单独传入时，从总览名单里筛出指定楼宇的三个专业，宽限新人保留。
+  ranked = filter_scope_rows(rows) if rank_rows is None else list(rank_rows)
   cards = ''.join((
     _card('人员总数', str(len(rows)), '全部在册人员'),
     _card('专业持证率', cert_rate, '持专业证人数 / 在册人数'),
-    _card('高级占比', _senior_share_text(rows), '占人员总数'),
+    _card('中高级占比', _mid_share_text(ranked), '中级和高级人员占比'),
     _card('平均司龄', average_tenure(rows), '空值不计入'),
   ))
-  groups: dict[str, list[dict]] = {name: [] for name in (*_SPECIALTIES, '其他')}
-  for row in rows:
-    groups[_specialty_name(row)].append(row)
-  body = [
-    [name, len(people), average_tenure(people), _new_people_text(people, joined_window)]
-    for name, people in groups.items()
-  ]
-  table = _table(['专业', '人数', '平均司龄', '新增人员'], body)
+  table = _overview_place_table(rows, ranked, with_park=with_park)
   year_table = _table(['入职年限', '人数', '占比'], tenure_year_table_rows(rows))
   moves = staff_move_tables(rows, prev_roster, with_park=with_park, as_of=as_of)
   person_headers = ['专业', '部门', '姓名', '年龄']
@@ -1148,10 +1174,10 @@ def overview_html(rows: list[dict], cert_rate: str, prev_roster: list[dict] | No
     f'<h3>1.1 员工入职年份</h3>{year_table}'
     + _join_block(rows, with_park=with_park, window=joined_window, period=period, overflow=overflow)
     + _move_block('1.3 员工变动统计', move_headers, moves['moved'],
-                  anchor='sec-appendix-moved', appendix_title='附录　员工变动', overflow=overflow,
+                  anchor='sec-appendix-moved', appendix_title='员工变动表', overflow=overflow,
                   summary=moved_summary)
     + _move_block('1.4 离退员工统计', person_headers, moves['left'],
-                  anchor='sec-appendix-left', appendix_title='附录　离退员工', overflow=overflow,
+                  anchor='sec-appendix-left', appendix_title='离退员工表', overflow=overflow,
                   summary=left_summary)
   )
 
@@ -1281,6 +1307,8 @@ def build_html(rows: list[dict], changes: list[dict], *, has_prev: bool,
   del changes, has_prev, hukou_map, politics_chart  # 户籍章和政治面貌已撤；2.1 用上一份快照重算
   # 户籍用全部在册人员。没单独传入时，退回本章过滤前的名单。
   hukou_source = list(rows if hukou_rows is None else hukou_rows)
+  # 中高级占比用指定楼宇三个专业，并保留入职未满 8 个月且无有效证的人。
+  rank_rows = list(rows)
   rows = rows_in_report(rows)
   total = len(rows)
   certified = sum(1 for row in rows if _holds_professional_cert(row))
@@ -1315,13 +1343,14 @@ def build_html(rows: list[dict], changes: list[dict], *, has_prev: bool,
   scope_html = _table(scope_headers, scope_rows) if scope_rows else scope_empty
   scope_title = '2.2 园区持证信息' if with_park else '2.2 部门持证信息'
   type_table = specialty_cert_type_table_rows(rows)
-  fail_note = f'有 {failed_profiles} 人的档案没有取到，这些人的证书按空计。' if failed_profiles else ''
+  del failed_profiles  # 档案没取到的人不在报告里另作说明
   overflow: list[tuple] = []
   sections = [
     ('总览', overview_html(
       hukou_source, rate, prev_roster, with_park=with_park,
       joined_window=joined_window, period=period, overflow=overflow,
-      baseline_label=baseline_label, as_of=_parse_date(generated_at))),
+      baseline_label=baseline_label, as_of=_parse_date(generated_at),
+      rank_rows=rank_rows)),
     ('专业持证统计', week_change_html(
       rows, prev_rows, with_park=with_park, baseline_label=baseline_label, overflow=overflow)
      + f'<h3>{scope_title}</h3><div class="kpi-grid">{cards}</div>{scope_html}'
@@ -1330,12 +1359,7 @@ def build_html(rows: list[dict], changes: list[dict], *, has_prev: bool,
      + _cert_type_table_html(type_table)),
     ('学历统计', profile_section_html(education_file=education_chart)),
   ]
-  appendix_links = tuple(
-    (anchor, title) for anchor, title, _headers, _body in overflow
-  ) + (
-    ('sec-appendix-nonprof', '附录　非专业证人员'),
-    ('sec-appendix-nocert', '附录　无证书人员'),
-  )
+  appendix_html, appendix_links = _appendix_html(rows, with_park=with_park, leading=overflow)
   body = ['<div class="cover">',
           '<h1>人员信息报告</h1>',
           f'<p class="subtitle">{_e(" · ".join(x for x in (scope_label, period_label) if x))}</p>',
@@ -1344,58 +1368,13 @@ def build_html(rows: list[dict], changes: list[dict], *, has_prev: bool,
           '<nav class="toc"><p class="toc-title">目录</p><ul>',
           ''.join(f'<li><a href="#sec-{i}">{i}. {_e(title)}</a></li>'
                   for i, (title, _) in enumerate(sections, 1)),
+          '<li><a href="#sec-5">5. 附录</a></li>',
           ''.join(f'<li><a href="#{anchor}">{_e(title)}</a></li>'
                   for anchor, title in appendix_links),
           '</ul></nav>']
   for i, (title, html) in enumerate(sections, 1):
     body.append(f'<div class="section" id="sec-{i}"><h2>{i}. {_e(title)}</h2>{html}</div>')
-  notes = (
-    '第 2、3 章和附录的统计范围：指定楼宇部门 + 供配电/制冷/智能化专业。'
-    '第 1 章人员总数含其他专业和职能部门。专业持证率与第 2 章相同。'
-    '平均司龄是全部在册人员的平均，没填的不计入。'
-    '1.1 员工入职年份按司龄分 1 年以下、1-3 年、3-5 年、5 年以上，含职能部门和其他专业。'
-    '没填司龄的不进这张表。占比以表内人数为分母。'
-    '1.2 按入职日期统计上一完整自然周（周报）或上一自然月（月报）入职、且本次仍在册的人，'
-    '含全部部门和全部专业。周报和月报按各自生成当天算窗口，互不影响。'
-    '入职日期取档案 inCompanyTime，没有再看 entryTime。没填的不算新增，也不用司龄推测。'
-    '本周期入职的人出现在下一份报告。年龄按出生日期算到生成当天的周岁，没有出生日期留空。'
-    '园区报告先按部门汇总再列明细，明细按入职日期、同一天按部门。'
-    '全国报告只按园区汇总，明细不列部门，按廊坊、平湖、惠州、佛山、重庆，园区内再按入职日期、同一天按部门。'
-    '1.2、1.3、1.4、2.1 的明细超过 10 行时整表改放附录，排在非专业证人员之前，原处写「数据超过10行见附录」。'
-    '总览的新增人员与 1.2 是同一批人，按专业计数。'
-    '1.4 是上一期正式全员底稿有、这一份没有的人。年龄用底稿里的出生日期算到生成当天，没有就留空。'
-    '1.3 是专业、部门或园区变了的人，按现在的部门汇总，全国报告按现在的园区汇总。'
-    '没有正式底稿时 1.3 和 1.4 写「—」。有底稿时先写一句相较上一期的人数，再列表。'
-    '全国报告这两张表多一列园区。'
-    '正式快照：周报取周一 00:30 起 3 小时内最后一次成功生成，'
-    '月报取 1 日 00:30 起 3 小时内；1 日为周一时改为当天 07:30 起 3 小时内。'
-    '这段时间之外的生成只留作最近一次，不作为对照。周报和月报各留各的。',
-    '高级占比是高级人数占人员总数。',
-    '2.3 与 2.2 是同一批人。等级取档案职级，空和「无」都计入无。'
-    '园区报告按部门列出，全国报告按园区列出。',
-    '第 4 章统计取到的全部在册人员，含技术保障部等职能部门，不限专业。'
-    '最高学历按博士、硕士、本科、大专、高中/中专、初中及以下归一。'
-    '没填的计为未填。全国报告与园区报告一样，各出一张合计图。',
-    '第 2 章卡片和部门表（全国为园区表）的持专业证，都是至少一张本专业允许大类的证。'
-    '制冷证名含制冷、冷冻或空调，智能化证名含消防，也算本专业证；消防退伍证不算。',
-    '第 3 章下表：专业证书=至少一张证属本专业允许大类；非专业证书=有证但无专业证；'
-    '无证书=档案完全无有效证，且 workingYears 已满 8/12 年；'
-    '不满 8 个月又无有效证的人不进在册人数、无证书人数和附录。workingYears 为空的仍统计。'
-    '第三列是归一后的大类，不是小类。',
-    '附录分非专业证人员、无证书人员；兼有专业证者不列出。'
-    '排序：专业（供配电/制冷/智能化）→ 全国报告再按园区 → 部门（同第 2 章部门表）→ 司龄降序。',
-    '司龄直接用档案 workingYears（单位：年）。1.5 显示为 1 年 6 个月。空值留空，不写成 0 年。',
-    '同一人出现在多个部门时按 uid 只保留一条。',
-    '第 2 章卡片和第 3 章的新登记比较上一期正式快照里证书名称的增减，按人计。'
-    '2.1 只统计供配电、制冷、智能化新取得的本专业证书：供配电为电工类，制冷含制冷、冷冻、空调，智能化含消防。'
-    '非专业证书和从档案去掉的证书不列入。人数按人计，明细一行一张新证。'
-    '换证、续期如果名称没变，不会出现。',
-  )
-  if fail_note:
-    notes = (fail_note, *notes)
-  body.append('<div class="section" id="sec-notes"><h2>口径</h2><ul>'
-              + ''.join(f'<li>{_e(n)}</li>' for n in notes) + '</ul></div>')
-  body.append(_appendix_html(rows, with_park=with_park, leading=overflow))
+  body.append(appendix_html)
   return ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
           '<title>人员信息报告</title></head><body>' + ''.join(body) + '</body></html>')
 
