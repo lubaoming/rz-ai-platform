@@ -10,22 +10,27 @@
 4. **每次发生各查一次**（同类 3 次发生 → 3 次点查；代表单先搜），且按**触发态时间**
    查 `find_alarms_by_trigger_time`，**起止都等于发生时间**（精确同秒，不设容差窗口）；
 5. 代表单取 `ticketNo`，缺票号退回同类最早发生时间；
-6. 单候选直接接受、不调 picker；多候选走 picker；
+6. 同秒候选先过内容矛盾校验（方向相反 / 模组号不一致 → `mismatch`，单候选也拦、
+   picker 不调；兼容的候选才进入后续判定），兼容单候选直接接受、不调 picker；
+   多候选走 picker；
 7. picker 返回 null / 抛异常 → 未匹配（留空不配错）；
 8. 位置收敛：机房码命中时只把该空间候选交仲裁；抽不到码退回全集；
 9. **全部重复类目都处理**（不设类目数上限），每个歧义类目各自一次仲裁；
 10. 排序：等级降序、同级时间升序；
-11. 非廊坊类目不查询、返回未匹配；
+11. 五园区全量覆盖：各园区级只查本园区当次已起始的集群、跨园区同秒不串台，
+    未登记园区 → `available=False`；各园区起始日不同（早于该园区起始日 → 不覆盖）；
 12. 窗口早于覆盖起始日 → `available=False`；
 13. 关联上的告警**全部展示**（无行数上限），并由渲染层给出发生次数说明；
 14. 空/异常输入不抛异常；
 15. 查询传**带园区前缀**的集群代号（`廊坊A` / `廊坊B1M1` / `廊坊B1M2`）；
-16. 全国口径法人主体经 `gardenName` 判园区（廊坊 → 查，佛山 → 不查）；
+16. 全国口径法人主体经 `gardenName` 判园区（佛山 2026-11-13 起 → 查本园区集群）；
+    旧指纹 / `RULE_VERSION` 不一致的判定不复用、重判写回；
 17. 无公司档案时按集群代号兜底，歧义码（`A18`）不猜、字段全缺判「无法确定」；
 18. 显式 `park` 优先于 `companyName`；
 19. 判定表：命中不查库/不调模型、未命中批量写回、读/写失败 fail-open、
     `force_refresh` 绕过读取并覆盖写、临时性失败（园区判不出 / 仲裁异常）不落表；
-    代表单存下的点位签名供其余发生复用（不再查库/调模型）；
+    代表单存下的点位签名供其余发生复用（不再查库/调模型）；`mismatch` 落表并
+    永久复用，旧 `rule_version` 的 `matched` 错配不复用、重判为 `mismatch`；
 20. 阈值查询键是 `device_guid + '.' + point_guid`（`dcim_points.guid` 口径）；
 21. 事件报告第 7 章：正文只留跳转句，全量清单与告警子表整体进附录。
 """
@@ -72,7 +77,7 @@ def _rec(no, name, when, *, park='廊坊园区A1数据中心', dc='A1分部') ->
 
 def _alarm(guid, when, *, level=4, device='UPS-01', point='输出电流',
            content='市电中断', space='廊坊园区A1数据中心A1模组1F-PDU房',
-           value=12.5, point_guid='P1', cluster='A') -> dict:
+           value=12.5, point_guid='P1', cluster='廊坊A') -> dict:
   return {'cluster': cluster, 'event_log_id': guid, 'space_guid': 's1',
           'space_name': space, 'status': '1', 'alarm_type': 'x',
           'device_guid': 'd1', 'device_name': device, 'point_guid': point_guid,
@@ -102,7 +107,10 @@ class _Repo:
     if self.exc:
       raise self.exc
     out = []
+    allowed = set(clusters or [])
     for a in self.alarms:
+      if str(a.get('cluster')) not in allowed:
+        continue
       if start_s <= a['alarm_time'] <= end_s:
         row = dict(a)
         row['trigger_ts'] = row['alarm_time']
@@ -224,7 +232,7 @@ def test_thresholds_and_breach_order():
 def test_thresholds_resolved_via_composed_point_key():
   recs = [_rec('T1', '市电中断', '2026-11-02 14:03:00')]
   stats = _stats([{'name': '市电中断', 'count': 1, 'ticketNo': 'T1'}])
-  points = {('A', 'd1.P1'): {
+  points = {('廊坊A', 'd1.P1'): {
     'unit': 'A',
     'hint_alarm': {'maxUse': 1, 'maxAlarm': 10, 'minUse': 0, 'minAlarm': 0},
     'general_alarm': {'maxUse': 1, 'maxAlarm': 10, 'minUse': 0, 'minAlarm': 0},
@@ -232,15 +240,15 @@ def test_thresholds_resolved_via_composed_point_key():
     'urgent_alarm': {'maxUse': 0, 'maxAlarm': 0, 'minUse': 0, 'minAlarm': 0},
   }}
   repo = _Repo([_alarm('G1', '2026-11-02 14:03:00')],
-               trigger={('A', 'G1'): 11.0}, points=points)
+               trigger={('廊坊A', 'G1'): 11.0}, points=points)
   out = _run(stats, recs, repo=repo)
   alarm = out['clusters'][0]['alarms'][0]
   assert alarm['unit'] == 'A', alarm
   assert alarm['thresholds']['重要'] == [None, 30], alarm
   assert alarm['breached'] == ['一般', '提示'], alarm
   assert alarm['value'] == 11.0 and alarm['value_from'] == 'trigger', alarm
-  assert ('A', 'd1.P1') in repo.point_pairs, repo.point_pairs
-  assert ('A', 'G1') in repo.trigger_pairs, repo.trigger_pairs
+  assert ('廊坊A', 'd1.P1') in repo.point_pairs, repo.point_pairs
+  assert ('廊坊A', 'G1') in repo.trigger_pairs, repo.trigger_pairs
 
 
 # ── 4. 每次发生各查一次（同类 3 次发生 → 3 次点查） ──
@@ -389,16 +397,69 @@ def test_sort_alarms():
     ('紧急', 0), ('紧急', 1), ('一般', 5), ('提示', 2)], out
 
 
-# ── 11. 非廊坊不查询 ──
-def test_non_langfang_not_queried():
+# ── 11. 五园区各查本园区集群（跨园区同秒不串台） ──
+def test_other_parks_queried_with_own_clusters():
+  win = (date(2026, 11, 16), date(2026, 11, 22))
   stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
-  recs = [_rec('T1', '市电中断', '2026-11-02 14:03:00', park='平湖园区B1数据中心')]
+  recs = [_rec('T1', '市电中断', '2026-11-18 14:03:00', park='平湖园区A1数据中心')]
+  repo = _Repo([_alarm('G1', '2026-11-18 14:03:00', cluster='平湖A'),
+                _alarm('GX', '2026-11-18 14:03:00', cluster='廊坊A', device='UPS-X')])
+  out = _run(stats, recs, window=win, park='平湖', repo=repo)
+  assert repo.clusters == [['平湖A', '平湖B', '平湖BM3M4']], repo.clusters
+  assert out['linked_n'] == 1, out
+  assert out['clusters'][0]['alarms'][0]['device'] == 'UPS-01', out
+
+
+def test_unknown_park_window_not_covered():
+  stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', '市电中断', '2026-11-02 14:03:00', park='成都园区')]
   repo = _Repo([_alarm('G1', '2026-11-02 14:03:00')])
-  out = _run(stats, recs, repo=repo)
+  out = _run(stats, recs, park='成都', repo=repo)
+  assert out['available'] is False, out
+  assert '成都未纳入 DCIM 告警覆盖' in out['reason'], out
   assert repo.calls == 0, repo.calls
-  cluster = out['clusters'][0]
-  assert cluster['alarms'] == [] and '非廊坊' in cluster['occurrence']['reason'], cluster
-  assert out['available'] is True, out
+
+
+def test_huizhou_per_cluster_start_date():
+  """惠州各集群起始日不同：发生日只查已起始的集群（惠州A2M2 11-17 才迁入）。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
+  stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', '市电中断', '2026-11-14 14:03:00', park='惠州园区A3数据中心')]
+  repo = _Repo([_alarm('G1', '2026-11-14 14:03:00', cluster='惠州A3M1'),
+                _alarm('GX', '2026-11-14 14:03:00', cluster='惠州A2M2',
+                       device='UPS-X')])
+  out = _run(stats, recs, window=win, park='惠州', repo=repo)
+  assert repo.clusters == [['惠州A3M1', '惠州A2M1', '惠州A3M2']], repo.clusters
+  assert out['linked_n'] == 1, out
+  assert out['clusters'][0]['alarms'][0]['device'] == 'UPS-01', out
+
+
+def test_huizhou_before_start_date_not_covered():
+  """起始日前的零星残留行不算覆盖：发生日早于园区起始日 → 不查库、判 not_covered。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
+  stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', '市电中断', '2026-11-10 14:03:00', park='惠州园区A3数据中心')]
+  repo = _Repo([_alarm('G1', '2026-11-10 14:03:00', cluster='惠州A3M1')])
+  store = _Store()
+  out = _run(stats, recs, window=win, park='惠州', repo=repo, store=store)
+  assert repo.calls == 0, repo.calls
+  occ = out['clusters'][0]['occurrence']
+  assert occ['status'] == 'not_covered', occ
+  assert '发生时间早于 惠州 DCIM 告警数据起始日（2026-11-13）' in occ['reason'], occ
+  assert store.saved and store.saved[0]['status'] == 'not_covered', store.saved
+
+
+def test_no_time_checked_before_start_date():
+  """缺发生时间 → no_time，不落「早于起始日」的 not_covered。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
+  stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
+  rec = {'ticketNo': 'T1', 'projectName': '市电中断',
+         'companyName': '惠州园区A3数据中心', 'dc': 'A3分部'}
+  repo = _Repo()
+  out = _run(stats, [rec], window=win, park='惠州', repo=repo)
+  occ = out['clusters'][0]['occurrence']
+  assert occ['status'] == 'no_time' and '缺少发生时间' in occ['reason'], occ
+  assert repo.calls == 0, repo.calls
 
 
 # ── 15. 查询用带园区前缀的集群代号 ──
@@ -432,6 +493,151 @@ def test_one_second_offset_is_not_matched():
   assert out['linked_n'] == 0, out
 
 
+# ── 15c. 同秒候选内容矛盾校验（方向 / 模组号）──
+_LOW_EVENT = 'M3-302-A侧6-10A机柜电流过低报警'
+
+
+def test_direction_conflict_is_mismatch():
+  """用户实测例子：事件「电流过低」，同秒唯一候选是「电流过高」→ 不关联。"""
+  stats = _stats([{'name': _LOW_EVENT, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', _LOW_EVENT, '2026-11-02 14:03:00')]
+  alarm = _alarm('G1', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                 point='A侧6-10A电流', content='电流过高报警')
+  picker = _Picker((1, 'ok'))
+  out = _run(stats, recs, repo=_Repo([alarm]), picker=picker)
+  cluster = out['clusters'][0]
+  occ = cluster['occurrence']
+  assert occ['status'] == 'mismatch', occ
+  assert occ['match'] == '', occ
+  assert '方向相反' in occ['reason'] and '事件过低' in occ['reason'], occ
+  assert cluster['alarms'] == [], cluster
+  assert picker.calls == [], picker.calls
+  assert out['linked_n'] == 0, out
+
+
+def test_direction_conflict_reverse_is_mismatch():
+  event = 'A侧6-10A机柜电流过高报警'
+  stats = _stats([{'name': event, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', event, '2026-11-02 14:03:00')]
+  alarm = _alarm('G1', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                 point='A侧6-10A电流', content='电流过低报警')
+  picker = _Picker((1, 'ok'))
+  out = _run(stats, recs, repo=_Repo([alarm]), picker=picker)
+  occ = out['clusters'][0]['occurrence']
+  assert occ['status'] == 'mismatch', occ
+  assert '事件过高 / 告警过低' in occ['reason'], occ
+  assert out['clusters'][0]['alarms'] == [], out['clusters'][0]
+  assert picker.calls == [], picker.calls
+
+
+def test_module_conflict_is_mismatch():
+  """用户实测例子：事件在 M3、告警在 M2 → 模组号不一致，不关联。"""
+  stats = _stats([{'name': _LOW_EVENT, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', _LOW_EVENT, '2026-11-02 14:03:00')]
+  alarm = _alarm('G1', '2026-11-02 14:03:00', device='M2-102-1-10机柜',
+                 point='机柜总电流', content='电流过低报警')
+  picker = _Picker((1, 'ok'))
+  out = _run(stats, recs, repo=_Repo([alarm]), picker=picker)
+  occ = out['clusters'][0]['occurrence']
+  assert occ['status'] == 'mismatch', occ
+  assert '模组不一致' in occ['reason'], occ
+  assert 'M3' in occ['reason'] and 'M2' in occ['reason'], occ
+  assert out['clusters'][0]['alarms'] == [], out['clusters'][0]
+  assert picker.calls == [], picker.calls
+
+
+def test_neutral_or_consistent_content_not_conflict():
+  """不误伤：一侧无方向词 / 同向 / 模组号相同或一侧无模组号一律放行。"""
+  cases = [
+    ('市电中断', dict(content='UPS 输出停电', point='输出状态')),
+    (_LOW_EVENT, dict(device='3F-302-5#列头柜', point='A侧6-10A电流',
+                      content='电流过低报警')),
+    ('A侧6-10A机柜电流过高报警', dict(content='市电中断', point='输出电流')),
+    (_LOW_EVENT, dict(device='M3-302-5#列头柜', point='A侧6-10A电流',
+                      content='电流过低报警')),
+  ]
+  for event, alarm_kw in cases:
+    stats = _stats([{'name': event, 'count': 2, 'ticketNo': 'T1'}])
+    recs = [_rec('T1', event, '2026-11-02 14:03:00')]
+    picker = _Picker((1, 'ok'))
+    out = _run(stats, recs,
+               repo=_Repo([_alarm('G1', '2026-11-02 14:03:00', **alarm_kw)]),
+               picker=picker)
+    occ = out['clusters'][0]['occurrence']
+    assert occ['status'] == 'matched' and occ['match'] == 'time', (event, occ)
+    assert picker.calls == [], (event, picker.calls)
+    assert out['linked_n'] == 1, (event, out)
+
+
+def test_multi_candidate_conflict_filtered():
+  stats = _stats([{'name': _LOW_EVENT, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', _LOW_EVENT, '2026-11-02 14:03:00')]
+  bad = _alarm('G1', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+               point='A侧6-10A电流', content='电流过高报警', point_guid='P1')
+  good = _alarm('G2', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                point='A侧6-10A电流', content='电流过低报警', point_guid='P2')
+  picker = _Picker((1, 'ok'))
+  out = _run(stats, recs, repo=_Repo([bad, good]), picker=picker)
+  cluster = out['clusters'][0]
+  occ = cluster['occurrence']
+  assert occ['status'] == 'matched' and occ['match'] == 'time', occ
+  assert picker.calls == [], picker.calls
+  assert cluster['alarms'][0]['event_log_id'] == 'G2', cluster['alarms']
+
+  bad2 = _alarm('G3', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                point='A侧6-10A电流', content='电流过高报警', point_guid='P3')
+  picker2 = _Picker((1, 'ok'))
+  out2 = _run(stats, recs, repo=_Repo([bad, bad2]), picker=picker2)
+  assert out2['clusters'][0]['occurrence']['status'] == 'mismatch', out2['clusters'][0]
+  assert out2['clusters'][0]['alarms'] == [], out2['clusters'][0]
+  assert picker2.calls == [], picker2.calls
+  assert out2['linked_n'] == 0, out2
+
+
+def test_mismatch_decision_stored_and_reused():
+  stats = _stats([{'name': _LOW_EVENT, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', _LOW_EVENT, '2026-11-02 14:03:00')]
+  alarm = _alarm('G1', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                 point='A侧6-10A电流', content='电流过高报警')
+  store = _Store()
+  first = _run(stats, recs, repo=_Repo([alarm]), store=store)
+  assert first['linked_n'] == 0, first
+  doc = store.saved[0]
+  assert doc['_id'] == _did(), doc
+  assert doc['status'] == 'mismatch' and doc['match'] == '', doc
+  assert doc['alarm'] is None and doc['point_sig'] is None, doc
+  assert doc['rule_version'] == alarm_decision.RULE_VERSION, doc
+  # 第二轮：判定表命中 → 不查候选、不调仲裁、依旧无告警
+  repo = _Repo(exc=RuntimeError('命中判定表不应查库'))
+  picker = _Picker(RuntimeError('命中判定表不应仲裁'))
+  out = _run(stats, recs, repo=repo, picker=picker, store=store)
+  assert out['cache_hits'] == 1 and out['linked_n'] == 0, out
+  assert repo.calls == 0 and repo.trigger_queries == [], repo.trigger_queries
+  assert picker.calls == [], picker.calls
+  assert out['clusters'][0]['alarms'] == [], out['clusters'][0]
+
+
+def test_stale_matched_decision_not_reused_as_mismatch():
+  """旧 RULE_VERSION 的 matched 错配不复用：重判为 mismatch 并按同一 `_id` 覆盖写回。"""
+  stats = _stats([{'name': _LOW_EVENT, 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', _LOW_EVENT, '2026-11-02 14:03:00')]
+  stale = alarm_decision.build_decision(
+    ticket_no='T1', occurrence_ts=_ts('2026-11-02 14:03:00'), scope='nationwide',
+    status='matched', name=_LOW_EVENT, match='time',
+    alarm={'cluster': '廊坊A', 'event_log_id': 'G-OLD'})
+  stale['rule_version'] = 3
+  store = _Store({stale['_id']: stale})
+  alarm = _alarm('G1', '2026-11-02 14:03:00', device='3F-302-5#列头柜',
+                 point='A侧6-10A电流', content='电流过高报警')
+  repo = _Repo([alarm])
+  out = _run(stats, recs, repo=repo, store=store)
+  assert out['cache_hits'] == 0 and repo.calls == 1, (out, repo.calls)
+  assert out['linked_n'] == 0, out
+  doc = store.saved[0]
+  assert doc['_id'] == stale['_id'] and doc['status'] == 'mismatch', doc
+  assert doc['rule_version'] == alarm_decision.RULE_VERSION, doc
+
+
 # ── 16. 全国口径：法人主体 → gardenName 判园区 ──
 def _nationwide_rec(company, when='2026-11-02 14:03:00', dc='A1分部'):
   rec = _rec('T1', '市电中断', when, park=None, dc=dc)
@@ -448,14 +654,26 @@ def test_nationwide_langfang_entity_is_queried():
   assert repo.calls == 1 and out['linked_n'] == 1, (repo.calls, out)
 
 
-def test_nationwide_other_entity_not_queried():
+def test_nationwide_other_entity_is_queried_from_its_start():
+  """佛山法人主体：起始日（11-13）后查本园区集群；之前判 not_covered、不查库。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
   stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
-  recs = [_nationwide_rec('广东润惠科技发展有限公司')]
-  repo = _Repo([_alarm('G1', '2026-11-02 14:03:00')])
-  out = _run(stats, recs, repo=repo,
+  recs = [_nationwide_rec('广东润惠科技发展有限公司', when='2026-11-14 14:03:00')]
+  repo = _Repo([_alarm('G1', '2026-11-14 14:03:00', cluster='佛山',
+                       space='佛山园区A1数据中心')])
+  out = _run(stats, recs, window=win, repo=repo,
              company_parks={'广东润惠科技发展有限公司': '佛山园区'})
-  assert repo.calls == 0, repo.calls
-  assert '非廊坊' in out['clusters'][0]['occurrence']['reason'], out
+  assert repo.clusters == [['佛山']], repo.clusters
+  assert out['linked_n'] == 1, out
+
+  # 起始日前：不查库、判 not_covered（起始日型原因）
+  recs2 = [_nationwide_rec('广东润惠科技发展有限公司', when='2026-11-02 14:03:00')]
+  repo2 = _Repo([_alarm('G1', '2026-11-02 14:03:00', cluster='佛山')])
+  out2 = _run(stats, recs2, window=win, repo=repo2,
+              company_parks={'广东润惠科技发展有限公司': '佛山园区'})
+  assert repo2.calls == 0, repo2.calls
+  occ = out2['clusters'][0]['occurrence']
+  assert occ['status'] == 'not_covered' and '2026-11-13' in occ['reason'], occ
 
 
 # ── 17. 无档案兜底 + 歧义码 + 字段全缺 ──
@@ -468,6 +686,10 @@ def test_company_map_needed_only_for_nationwide():
   # 代号已能判定（B1M2）时不必查档案
   recs2 = [_nationwide_rec('润泽科技发展有限公司', dc='B1M2分部')]
   assert alarm_link._needs_company_map(stats['repeat'], recs2, None) is False
+  # companyName 已含园区关键词时同样不必查档案
+  for name in ('廊坊园区A1数据中心', '平湖园区数据中心'):
+    recs3 = [_nationwide_rec(name)]
+    assert alarm_link._needs_company_map(stats['repeat'], recs3, None) is False
 
 
 def test_nationwide_room_code_fallback_and_ambiguous():
@@ -482,7 +704,9 @@ def test_nationwide_room_code_fallback_and_ambiguous():
   recs2 = [_nationwide_rec('广东润惠科技发展有限公司', dc='A18分部')]
   out2 = _run(stats, recs2, repo=_Repo([_alarm('G1', '2026-11-02 14:03:00')]),
               company_parks={})
-  assert out2['linked_n'] == 0 and '非廊坊' in out2['clusters'][0]['occurrence']['reason']
+  assert out2['linked_n'] == 0
+  assert ('未纳入 DCIM 告警覆盖'
+          in out2['clusters'][0]['occurrence']['reason']), out2
 
   # 既无法人主体、部门也没有集群代号 → 无法判断
   rec3 = _rec('T1', '市电中断', '2026-11-02 14:03:00', park=None, dc='弱电部')
@@ -508,6 +732,17 @@ def test_window_before_coverage():
              repo=_Repo())
   assert out['available'] is False, out
   assert '2026-10-29' in out['reason'], out['reason']
+
+  # 园区级按该园区自己的起始日门控
+  out2 = _run(stats, recs, window=(date(2026, 11, 9), date(2026, 11, 15)),
+              park='平湖', repo=_Repo())
+  assert out2['available'] is False, out2
+  assert out2['reason'] == (
+    '平湖 DCIM 告警自 2026-11-17 起才有数据，本期不在覆盖范围'), out2['reason']
+
+  # 未登记园区
+  out3 = _run(stats, recs, park='成都', repo=_Repo())
+  assert out3['available'] is False and '成都未纳入 DCIM 告警覆盖' in out3['reason'], out3
 
 
 # ── 13. 全部类目都查询（不设类目数上限） ──
@@ -599,8 +834,8 @@ def test_decision_miss_writes_back():
   assert doc['_id'] == _did(), doc
   assert doc['ticket_no'] == 'T1' and doc['scope'] == 'nationwide', doc
   assert doc['status'] == 'matched' and doc['match'] == 'time', doc
-  assert doc['alarm'] == {'cluster': 'A', 'event_log_id': 'G1'}, doc
-  assert doc['point_sig'] == ['A', 'd1', 'P1'], doc
+  assert doc['alarm'] == {'cluster': '廊坊A', 'event_log_id': 'G1'}, doc
+  assert doc['point_sig'] == ['廊坊A', 'd1', 'P1'], doc
   assert doc['alarm_ts'] == _ts('2026-11-02 14:03:00'), doc
   assert doc['alarm_snapshot']['device'] == 'UPS-01', doc
   assert doc['rule_version'] == alarm_decision.RULE_VERSION, doc
@@ -618,7 +853,7 @@ def test_decision_scope_is_part_of_key():
        company_parks={'广东润惠科技发展有限公司': '佛山园区'})
   assert store.saved[0]['scope'] == 'nationwide', store.saved
   assert store.saved[0]['status'] == 'not_covered', store.saved
-  # 换园区口径 → 新键、不命中全国口径的「非廊坊」结论
+  # 换园区口径 → 新键、不命中全国口径的「佛山起始日前」结论
   local = _Store()
   out = _run(stats, recs, repo=_Repo([_alarm('G1', '2026-11-02 14:03:00')]),
              park='廊坊', store=local)
@@ -650,7 +885,7 @@ def test_decision_force_refresh_overrides():
   stale = alarm_decision.build_decision(
     ticket_no='T1', occurrence_ts=_ts('2026-11-02 14:03:00'), scope='nationwide',
     status='matched', name='市电中断', match='llm',
-    alarm={'cluster': 'A', 'event_log_id': 'G-OLD'})
+    alarm={'cluster': '廊坊A', 'event_log_id': 'G-OLD'})
   store = _Store({stale['_id']: stale})
   repo = _Repo([_alarm('G1', '2026-11-02 14:03:00')])
   out = _run(stats, recs, repo=repo, store=store, force_refresh=True)
@@ -659,6 +894,58 @@ def test_decision_force_refresh_overrides():
   assert out['clusters'][0]['alarms'][0]['device'] == 'UPS-01', out['clusters'][0]
   assert store.saved and store.saved[0]['_id'] == stale['_id'], store.saved
   assert store.saved[0]['alarm']['event_log_id'] == 'G1', store.saved
+
+
+def test_stale_fingerprint_not_reused_and_redecided():
+  """旧指纹 / 旧 RULE_VERSION 的判定不复用：重判覆盖写回，之后按新指纹复用。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
+  stats = _stats([{'name': '市电中断', 'count': 2, 'ticketNo': 'T1'}])
+  recs = [_rec('T1', '市电中断', '2026-11-14 14:03:00')]
+  stale = alarm_decision.build_decision(
+    ticket_no='T1', occurrence_ts=_ts('2026-11-14 14:03:00'), scope='廊坊',
+    status='not_covered', reason='非廊坊园区，DCIM 告警未覆盖')
+  stale['rule_version'] = 2
+  stale['coverage_fingerprint'] = '廊坊A|廊坊B1M1|廊坊B1M2@2026-10-29'
+  store = _Store({stale['_id']: stale})
+  repo = _Repo([_alarm('G1', '2026-11-14 14:03:00')])
+  out = _run(stats, recs, window=win, park='廊坊', repo=repo, store=store)
+  assert out['cache_hits'] == 0 and repo.calls == 1, (out, repo.calls)
+  assert out['linked_n'] == 1, out
+  doc = store.saved[0]
+  assert doc['_id'] == stale['_id'] and doc['status'] == 'matched', doc
+  assert doc['rule_version'] == alarm_decision.RULE_VERSION, doc
+  assert doc['coverage_fingerprint'] == alarm_decision.COVERAGE_FINGERPRINT, doc
+  # 写回后按新指纹复用 → 不再查库
+  repo2 = _Repo(exc=RuntimeError('命中判定表不应查库'))
+  out2 = _run(stats, recs, window=win, park='廊坊', repo=repo2, store=store)
+  assert out2['cache_hits'] == 1 and out2['linked_n'] == 1, out2
+
+
+def test_same_second_two_parks_no_cross_talk():
+  """全国口径同秒两园区各一条告警：各自只查/命中本园区的集群。"""
+  win = (date(2026, 11, 9), date(2026, 11, 15))
+  stats = _stats([
+    {'name': '市电中断', 'count': 2, 'ticketNo': 'T1'},
+    {'name': '空调停机', 'count': 2, 'ticketNo': 'T2'},
+  ])
+  rec1 = _nationwide_rec('润泽科技发展有限公司', when='2026-11-14 14:03:00')
+  rec2 = _nationwide_rec('广东润惠科技发展有限公司', when='2026-11-14 14:03:00')
+  rec2['ticketNo'] = 'T2'
+  rec2['projectName'] = '空调停机'
+  repo = _Repo([
+    _alarm('G1', '2026-11-14 14:03:00', cluster='廊坊A', device='UPS-01',
+           content='市电中断'),
+    _alarm('G2', '2026-11-14 14:03:00', cluster='佛山', device='UPS-FS',
+           content='空调停机', space='佛山园区A1数据中心'),
+  ])
+  out = _run(stats, [rec1, rec2], window=win, repo=repo,
+             company_parks={'润泽科技发展有限公司': '廊坊园区',
+                            '广东润惠科技发展有限公司': '佛山园区'})
+  assert repo.clusters == [['廊坊A', '廊坊B1M1', '廊坊B1M2'], ['佛山']], repo.clusters
+  by_name = {c['name']: c for c in out['clusters']}
+  assert by_name['市电中断']['alarms'][0]['device'] == 'UPS-01', by_name
+  assert by_name['空调停机']['alarms'][0]['device'] == 'UPS-FS', by_name
+  assert out['linked_n'] == 2, out
 
 
 def test_transient_failure_not_stored():
@@ -708,8 +995,8 @@ def test_stored_point_signature_reused_by_other_occurrences():
   first = alarm_decision.build_decision(
     ticket_no='T1', occurrence_ts=_ts('2026-11-02 14:03:00'),
     scope='nationwide', status='matched', name='市电中断', match='point',
-    alarm={'cluster': 'A', 'event_log_id': 'G1'},
-    point_sig=('A', 'd1', 'P1'), alarm_ts=_ts('2026-11-02 14:03:00'))
+    alarm={'cluster': '廊坊A', 'event_log_id': 'G1'},
+    point_sig=('廊坊A', 'd1', 'P1'), alarm_ts=_ts('2026-11-02 14:03:00'))
   store = _Store({first['_id']: first})
   alarms = [_alarm('G1', '2026-11-02 14:03:00', point_guid='P1', device='UPS-P1'),
             _alarm('G3', '2026-11-02 14:10:00', point_guid='P1', device='UPS-P1'),
@@ -778,8 +1065,26 @@ def test_repeat_section_nationwide_le_10_inline():
     assert ctx.appendix == [], (n, ctx.appendix)
 
 
-def test_repeat_section_yearly_nationwide_no_appendix():
-  """年度全国报告不带附录：正文只出 top10 + 一句提示，不建附录、不出链接。"""
+def _repeat_ctx_counts(counts: list[int]):
+  """年度全国夹具：按给定次数构造重复类目，每个类目都挂一条关联告警。"""
+  rep = [{'name': f'类目{i:02d}', 'count': c, 'parks': ['廊坊园区'],
+          'dcs': ['A1分部']} for i, c in enumerate(counts)]
+  clusters = [{'name': r['name'], 'count': r['count'], 'occurrence': {},
+               'alarms': [{'time': '2026-11-02 14:03', 'level': '紧急',
+                           'device': 'UPS-01', 'point': '输出电流',
+                           'content': r['name'], 'value': 12.5, 'unit': 'A',
+                           'thresholds': None, 'breached': [],
+                           'value_from': 'trigger'}]}
+              for r in rep]
+  link = {'available': True, 'note': _NOTE, 'linked_n': len(rep),
+          'clusters': clusters}
+  stats = {'repeat': rep, 'window': {'scope': '全国各园区', 'period': 'yearly'}}
+  return render._Ctx(stats, {'alarm_links': link}, {},
+                     spec.EVENT_YEARLY_SPEC, set(), {})
+
+
+def test_repeat_section_yearly_nationwide_appendix():
+  """年度全国报告：全部类目发生都 >5 次时附录展示全部类目与关联告警。"""
   ctx = _repeat_ctx(spec.EVENT_YEARLY_SPEC, scope='全国各园区', n=11,
                     period='yearly')
   html = render._r_repeat(ctx, 7)
@@ -787,9 +1092,95 @@ def test_repeat_section_yearly_nationwide_no_appendix():
     assert f'类目{i:02d}' in html, (i, html)
   assert '类目10' not in html, html
   assert '共 11 类重复问题' in html, html
+  assert 'href="#sec-repeat-appendix"' in html, html
+  assert 'class="appendix-link"' in html, html
+  assert '附录展示全部 11 类与关联告警' in html, html
+  assert len(ctx.appendix) == 1, ctx.appendix
+  anchor, title, block = ctx.appendix[0]
+  assert anchor == 'sec-repeat-appendix', anchor
+  assert '重复问题与关联告警' in title, title
+  for i in range(11):
+    assert f'类目{i:02d}' in block, (i, block)
+  assert 'UPS-01' in block and '输出电流' in block, block
+  assert '附录展示全部 11 类（共 11 类）' in block, block
+  assert '省略' not in block, block
+
+
+def test_repeat_section_yearly_appendix_min_count():
+  """年度附录只收发生 >5 次的类目与关联告警，其余写省略说明。"""
+  counts = [30, 25, 20, 18, 15, 12, 10, 8, 6, 5, 4, 3, 2]
+  ctx = _repeat_ctx_counts(counts)
+  html = render._r_repeat(ctx, 7)
+  assert '共 13 类重复问题，正文展示次数最多的前 10 类' in html, html
+  assert '附录展示发生超过 5 次的 9 类与关联告警' in html, html
+  assert '其余 4 类发生均不超过 5 次、已省略' in html, html
+  assert 'href="#sec-repeat-appendix"' in html, html
+  assert len(ctx.appendix) == 1, ctx.appendix
+  block = ctx.appendix[0][2]
+  assert '类目08' in block, block
+  for i in range(9, 13):
+    assert f'类目{i:02d}' not in block, (i, block)
+  assert ('共 13 类重复问题，附录展示发生超过 5 次的 9 类；'
+          '其余 4 类发生次数均不超过 5 次，省略。') in block, block
+  # 关联告警 only 集合也收窄到 >5 次的类目（≤5 次的类目告警不进附录）
+  assert '<h3>类目00' in block, block
+  assert '<h3>类目09' not in block, block
+
+
+def test_repeat_section_yearly_all_le_min_count():
+  """年度全部类目发生都 ≤5 次：不建附录、不写 appendix 链接，只说省略。"""
+  counts = [5, 5, 4, 3, 2, 2, 1, 1, 1, 1, 1]
+  ctx = _repeat_ctx_counts(counts)
+  html = render._r_repeat(ctx, 7)
+  assert '共 11 类重复问题，正文展示次数最多的前 10 类' in html, html
+  assert '其余 11 类发生均不超过 5 次，已省略。' in html, html
   assert 'sec-repeat-appendix' not in html, html
   assert 'appendix-link' not in html, html
   assert ctx.appendix == [], ctx.appendix
+
+
+def _repeat_ctx_unavailable(counts: list[int]):
+  """年度全国夹具：关联告警不可用（本地 DCIM 空库 / 未启用）。"""
+  rep = [{'name': f'类目{i:02d}', 'count': c, 'parks': ['廊坊园区'],
+          'dcs': ['A1分部']} for i, c in enumerate(counts)]
+  link = {'available': False, 'reason': 'DCIM 数据接入未启用'}
+  stats = {'repeat': rep, 'window': {'scope': '全国各园区', 'period': 'yearly'}}
+  return render._Ctx(stats, {'alarm_links': link}, {},
+                     spec.EVENT_YEARLY_SPEC, set(), {}), rep
+
+
+def test_repeat_section_yearly_alarm_unavailable_appendix_and_note():
+  """年度不可用：附录有「关联告警及阈值」小标题 + 覆盖范围说明，不出告警表行；
+  正文 callout 不再承诺「与关联告警」。"""
+  counts = [30, 25, 20, 18, 15, 12, 10, 8, 6, 5, 4, 3, 2]
+  ctx, _ = _repeat_ctx_unavailable(counts)
+  html = render._r_repeat(ctx, 8)
+  assert '共 13 类重复问题，正文展示次数最多的前 10 类' in html, html
+  assert ('附录展示发生超过 5 次的 9 类（关联告警未生成，原因见附录）'
+          in html), html
+  assert '9 类与关联告警' not in html, html
+  assert len(ctx.appendix) == 1, ctx.appendix
+  anchor, title, block = ctx.appendix[0]
+  assert anchor == 'sec-repeat-appendix', anchor
+  assert '重复问题与关联告警' in title, title
+  assert '<h3>关联告警及阈值</h3>' in block, block
+  assert '未关联到 DCIM 告警（DCIM 数据接入未启用）' in block, block
+  assert ('廊坊园区、平湖园区、惠州园区、佛山园区、重庆园区' in block), block
+  assert alarm_link.park_starts_text() in block, block
+  assert '未关联到不等于没有告警' in block, block
+  assert '<h3>类目00' not in block, block       # 未生成告警子表
+  assert '越限档' not in block, block
+
+
+def test_alarm_link_block_unavailable_non_yearly_unchanged():
+  """非年度不可用文案保持原样（不加覆盖范围说明）。"""
+  link = {'available': False, 'reason': 'DCIM 数据接入未启用'}
+  said = render._alarm_link_block(link, yearly=False)
+  assert said == ('<p class="note">未关联到 DCIM 告警'
+                  '（DCIM 数据接入未启用）。</p>'), said
+  yearly = render._alarm_link_block(link, yearly=True)
+  assert ('廊坊园区、平湖园区、惠州园区、佛山园区、重庆园区' in yearly), yearly
+  assert alarm_link.park_starts_text() in yearly, yearly
 
 
 # ── 14. 空 / 异常输入 ──

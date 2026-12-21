@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 _ARTIFACT_PREFIX = '/api/v1/chat/agent/artifacts/'
 _DETAIL_TOP_N = 5        # 对重复次数最高的问题取详情（详情的原因/处理结果原文，是
                          # 「备件等待」这类有据可依的建议的唯一来源，3 条不够）
+_EVENT_DETAIL_N = 20     # 事件月报/年度代表单上限（统计层已按园区×专业分桶轮询挑好）
 _SCOPE_NATIONWIDE = 'nationwide'
 # 取数的有限重试：只吃上游短暂抖动（实测单发也会偶发失败），3 小时级故障重试无用
 _RETRY_DELAYS = (5, 15)
@@ -248,10 +249,14 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
       except Exception as exc:  # noqa: BLE001 —— 注入失败不能拖垮报告
         logger.warning('报告统计注入 hook 失败（合规章节将降级为占位）：%s', exc)
 
-    # 详情：月报取代表单（5 条）；周报取**本期全部工单**（逐单看根因/处置，与月报形成区分）。
+    # 详情：月报取代表单（5 条；事件月报/年度 20 条跨园区×专业抽样）；周报取**本期全部工单**
+    # （逐单看根因/处置，与月报形成区分）。
     # 代表单由统计层给出（`stats['detail_targets']`）：事件单＝按名称聚类的重复问题；
     # 故障单＝重复故障 + 设备类型 Top 补足（重复可能为 0）。周报优先放代表单，再补全量。
-    targets = [str(n) for n in (stats.get('detail_targets') or [])[:_DETAIL_TOP_N] if n]
+    cap_n = (_EVENT_DETAIL_N
+             if spec.ticket == 'event' and period in ('monthly', 'yearly')
+             else _DETAIL_TOP_N)
+    targets = [str(n) for n in (stats.get('detail_targets') or [])[:cap_n] if n]
     # 超时单（故障单专属，>6 小时）：第 8 章的接单人统计与 Top5 进展归纳都要详情里的
     # 「受理人 / 处置过程」，故并入详情取数清单、并**优先**排在最前（周报内上限通常是
     # 全量、月报只取 5 条，排前面才拿得到）。无超时单时为空列表，其余类型照旧。
@@ -268,14 +273,14 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
         nos = nos[:cap]
       detail_max = len(nos)
     else:
-      base = [r['ticketNo'] for r in (stats.get('repeat') or [])[:_DETAIL_TOP_N]
+      base = [r['ticketNo'] for r in (stats.get('repeat') or [])[:cap_n]
               if r.get('ticketNo')]
-      nos = list(dict.fromkeys(overdue_nos[:_DETAIL_TOP_N] + (targets or base)))
-      if len(nos) > _DETAIL_TOP_N:
+      nos = list(dict.fromkeys(overdue_nos[:cap_n] + (targets or base)))
+      if len(nos) > cap_n:
         logger.warning('月报详情 %d 个编号超过上限 %d，只取前 %d 个（超时单优先）',
-                       len(nos), _DETAIL_TOP_N, _DETAIL_TOP_N)
-        nos = nos[:_DETAIL_TOP_N]
-      detail_max = _DETAIL_TOP_N
+                       len(nos), cap_n, cap_n)
+        nos = nos[:cap_n]
+      detail_max = cap_n
     if nos:
       t_fetch = time.time()
       details = await _with_retry(
@@ -297,6 +302,30 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
       _cache_details(thread_id, dataset_id, details if rows else {}, period, cur_win)
     else:
       details = {}
+
+    # 事件月报/年度重点单（0–1 级）详情：工作流按统计层给出的 `high_level_targets` 单独取数
+    # （代表单最多 20 条，覆盖不到全部重点单）。整段 fail-open：失败只记日志，不拖垮报告。
+    if period in ('monthly', 'yearly') and spec.ticket == 'event':
+      hv_nos = list(dict.fromkeys(
+        str(n).strip() for n in (stats.get('high_level_targets') or [])
+        if str(n).strip()))
+      if hv_nos:
+        try:
+          hv_details = await _with_retry(
+            '重点单详情取数', lambda: fetch_row_details(
+              thread_id, dataset_id, hv_nos, user_id=user_id, max_rows=len(hv_nos)))
+          hv_rows = (hv_details or {}).get('rows') or []
+          hv_parks = {str(r.get('ticketNo') or '').strip():
+                      str(r.get('companyName') or '').strip()
+                      for r in cur_recs if str(r.get('ticketNo') or '').strip()}
+          if any(hv_parks.values()):
+            for row in hv_rows:
+              p = hv_parks.get(str(row.get('ticketNo') or '').strip(), '')
+              if p:
+                row['park'] = p
+          details['high_level'] = impact.analyze_high_level(hv_rows, spec)
+        except Exception:  # noqa: BLE001 —— 重点单取数失败不能拖垮整份报告
+          logger.warning('重点单详情取数失败，跳过重点单处置过程', exc_info=True)
 
     # 长文本归纳（第 10 章逐单表）：只对 spec 声明了 `detail_condense_fields` 的报告调用
     # （目前仅阈值单）—— 其余类型这一句直接返回 {}，不产生网络调用。

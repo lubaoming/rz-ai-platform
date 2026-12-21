@@ -25,7 +25,7 @@ import {
   complianceSheetUrl, fetchComplianceArtifactBlob, getComplianceRunSheets, getComplianceSpec,
   listComplianceRuns,
   type ComplianceCheck, type ComplianceRun, type ComplianceRunSheets,
-  type ComplianceSpec, type ComplianceSummaryItem,
+  type ComplianceSpec,
 } from '@/api/scheduledTasks';
 
 const RUN_LABEL: Record<string, string> = {
@@ -179,86 +179,6 @@ function CompliancePanel({
   );
 }
 
-/** 本期构成：四项占比堆叠条 + 图例。全 0 时换成绿色结论。 */
-function Composition({ summary }: { summary: ComplianceSummaryItem[] }) {
-  const total = summary.reduce((n, s) => n + s.rows, 0);
-  if (!total) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-1 py-6">
-        <CheckCircle2 className="size-7 text-success/70" />
-        <p className="text-sm text-muted-foreground">本班次未发现不合规项</p>
-      </div>
-    );
-  }
-  return (
-    <div className="space-y-3">
-      <div className="flex h-2.5 overflow-hidden rounded-full bg-muted">
-        {summary.filter((s) => s.rows > 0).map((s) => (
-          <span
-            key={s.key}
-            className={visualOf(s.key).bar}
-            style={{ width: `${(s.rows / total) * 100}%` }}
-            title={`${s.name} ${s.rows} 条`}
-          />
-        ))}
-      </div>
-      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
-        {summary.map((s) => (
-          <div key={s.key} className="flex items-center gap-1.5 text-[11px]">
-            <span className={cn('size-2 shrink-0 rounded-full', visualOf(s.key).bar)} />
-            <span className="truncate text-muted-foreground">{s.name}</span>
-            <span className="ml-auto tabular-nums">{s.rows}</span>
-            <span className="w-9 shrink-0 text-right tabular-nums text-muted-foreground/70">
-              {Math.round((s.rows / total) * 100)}%
-            </span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** 近 N 期总命中数（数据来自已加载的列表，不足 2 期不画）。 */
-function TrendBars({ history, runId }: { history: ComplianceRun[]; runId: string }) {
-  const pts = [...history]
-    .reverse()
-    .filter((r) => r.check_counts)
-    .slice(-10)
-    .map((r) => ({ run: r, value: totalOf(r) ?? 0 }));
-  if (pts.length < 2) {
-    return <p className="py-6 text-center text-xs text-muted-foreground">期数不足，暂无法对比</p>;
-  }
-  const max = Math.max(1, ...pts.map((p) => p.value));
-  return (
-    <div className="flex h-28 items-end gap-1.5 pt-2">
-      {pts.map(({ run, value }) => {
-        const cur = run.run_id === runId;
-        return (
-          <div key={run.run_id}
-            className="group flex min-w-0 flex-1 flex-col items-center justify-end gap-1"
-            title={`${run.period_label || run.period_key}｜${value} 条`}>
-            <span className={cn(
-              'text-[10px] tabular-nums',
-              cur ? 'font-semibold text-foreground' : 'text-muted-foreground/60',
-            )}>{value}</span>
-            <span
-              className={cn(
-                'w-full rounded-t transition-colors',
-                cur ? 'bg-primary' : 'bg-primary/25 group-hover:bg-primary/45',
-              )}
-              style={{ height: `${Math.max(3, (value / max) * 64)}px` }}
-            />
-            <span className={cn(
-              'truncate text-[9px] tabular-nums',
-              cur ? 'text-foreground' : 'text-muted-foreground/60',
-            )}>{run.period_key.slice(5, 10)}</span>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 /** 较上一同类班次的增减（列表是最新在前，取早于本期的第一条）。 */
 function prevCount(history: ComplianceRun[], run: ComplianceRun, key: string): number | undefined {
   const suffix = run.period_key.slice(-1);
@@ -267,7 +187,7 @@ function prevCount(history: ComplianceRun[], run: ComplianceRun, key: string): n
   return prev?.check_counts?.[key];
 }
 
-/** 单期明细：四张指标卡 + 构成 + 趋势 + 检查项切换 + 表格。 */
+/** 单期明细：四张指标卡（点击切换检查项）+ 明细表格。 */
 function RunDetail({
   run, data, history, loading, error, activeKey, onActive,
 }: {
@@ -353,46 +273,8 @@ function RunDetail({
           })}
         </div>
 
-        <div className="grid gap-3 lg:grid-cols-2">
-          <Card>
-            <CardContent className="p-4">
-              <p className="mb-3 text-xs font-medium text-muted-foreground">本期构成</p>
-              <Composition summary={data.summary} />
-            </CardContent>
-          </Card>
-          <Card>
-            <CardContent className="p-4">
-              <p className="mb-1 text-xs font-medium text-muted-foreground">近 10 期总命中数</p>
-              <TrendBars history={history} runId={run.run_id} />
-            </CardContent>
-          </Card>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1 pt-1">
-          {data.summary.map((s) => {
-            const { Icon } = visualOf(s.key);
-            return (
-              <button
-                key={s.key}
-                type="button"
-                onClick={() => onActive(s.key)}
-                className={cn(
-                  'flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm transition-colors',
-                  s.key === activeKey
-                    ? 'border-primary/40 bg-primary/5 text-foreground'
-                    : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground',
-                )}
-              >
-                <Icon className="size-3.5" />
-                {s.name}
-                <span className="tabular-nums opacity-70">{s.rows}</span>
-              </button>
-            );
-          })}
-        </div>
-
         <Card className="overflow-hidden">
-          <div className="h-[52vh] min-h-[320px]">
+          <div className="h-[64vh] min-h-[360px]">
             {active && active.rows === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-1.5">
                 <CheckCircle2 className="size-7 text-success/70" />
@@ -527,7 +409,7 @@ function PeriodRow({
 
 /**
  * 告警不合规检查看板：**按期浏览**。默认是期次列表（日期区间 + 班次筛选 + 分页），
- * 点某期进入该期明细（指标卡 / 构成 / 趋势 / 四项明细表），面包屑可回列表。
+ * 点某期进入该期明细（指标卡 / 四项明细表），面包屑可回列表。
  * 列表与明细共用一个 overlay 与顶栏 —— `BoardHeader` portal 的是同一个插槽，
  * 两个 overlay 叠起来会渲染出两套面包屑。
  */

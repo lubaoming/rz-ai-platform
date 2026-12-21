@@ -331,6 +331,30 @@ def test_empty_window_degrades():
   assert C._mix_shift([('级别', None, None)]) == {'dims': {'级别': []}, 'movers': []}
 
 
+def test_event_yearly_high_level_targets():
+  """年度/月度事件都写上 0–1 级重点单目标（去重保序）；周报不写该键。"""
+  rows = [
+    _event_row('T1', 2026, 1, 5, 'X', level=1),
+    _event_row('T2', 2026, 1, 6, 'Y', level=2),
+    _event_row('T0', 2026, 2, 1, 'Z', level=0),
+    _event_row('T1', 2026, 3, 1, 'X', level=1),     # 重复编号只留一次
+    _event_row('T3', 2026, 4, 2, 'W', level=4),
+  ]
+  df = pd.DataFrame(rows)
+  s = compute_stats(df, pd.DataFrame(), dict(_WIN_YEAR, scope='廊坊园区'))
+  assert s['high_level_targets'] == ['T1', 'T0'], s['high_level_targets']
+  assert s['high_level_n'] == 2, s['high_level_n']
+  wk = compute_stats(df, pd.DataFrame(), {
+    'period': 'weekly', 'scope': '廊坊园区',
+    'cur': ('2026-01-01', '2026-01-07'), 'prev': ('2025-12-25', '2025-12-31')})
+  assert 'high_level_targets' not in wk and 'high_level_n' not in wk, list(wk)
+  mo = compute_stats(df, pd.DataFrame(), {
+    'period': 'monthly', 'scope': '廊坊园区',
+    'cur': ('2026-01-01', '2026-01-31'), 'prev': ('2025-12-01', '2025-12-31')})
+  assert mo['high_level_targets'] == ['T1', 'T0'], mo['high_level_targets']
+  assert mo['high_level_n'] == 2, mo['high_level_n']
+
+
 def main() -> int:
   """无框架跑法：逐个跑测试函数，打印结果并返回退出码。"""
   tests = [(n, f) for n, f in sorted(globals().items())

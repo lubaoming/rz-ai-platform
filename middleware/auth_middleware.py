@@ -1,5 +1,6 @@
 """JWT 认证中间件"""
 
+import hmac
 import logging
 
 from fastapi import Request
@@ -44,6 +45,27 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 or path.startswith('/api/v1/feishu/artifacts')
                 or path.startswith('/api/v1/wechat/artifacts')
                 or is_signed_video):
+            return await call_next(request)
+
+        # 对外集成接口：静态 API Key（不走 JWT / 用户态）
+        if path == '/api/v1/integrations' or path.startswith('/api/v1/integrations/'):
+            if not settings.INTEGRATION_API_ENABLED:
+                return JSONResponse(
+                    {'ok': False, 'error': {'code': 'disabled', 'message': '接口未开启'}},
+                    status_code=404,
+                )
+            key = request.headers.get('X-API-Key', '')
+            keys = [k.strip() for k in settings.INTEGRATION_API_KEYS.split(',') if k.strip()]
+            if not key or not any(hmac.compare_digest(key, k) for k in keys):
+                logger.warning('Integration API 拒绝: API Key 缺失或无效, path=%s, ip=%s',
+                               path, request.client.host if request.client else 'unknown')
+                return JSONResponse(
+                    {'ok': False, 'error': {'code': 'unauthorized', 'message': 'API Key 缺失或无效'}},
+                    status_code=401,
+                )
+            logger.info('Integration API: path=%s, ip=%s, caller=%s',
+                        path, request.client.host if request.client else 'unknown',
+                        request.headers.get('X-Caller', ''))
             return await call_next(request)
 
         # 提取 token（支持 Authorization header 和视频下载的 ?token= query param）

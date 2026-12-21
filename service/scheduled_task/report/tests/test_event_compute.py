@@ -17,7 +17,8 @@ import json
 import pandas as pd
 
 from service.scheduled_task.report.common import _month_key_points
-from service.scheduled_task.report.event_compute import compute_stats
+from service.scheduled_task.report.event_compute import (
+  _diverse_detail_targets, compute_stats)
 
 _WINDOW = {'cur': ('2026-10-05', '2026-10-11'), 'prev': ('2026-09-28', '2026-10-04')}
 
@@ -250,9 +251,9 @@ def test_scorecard_dimensions_and_meanings():
   assert len(sc['cur']) == len(sc['prev']) == 5, sc
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   assert all(r['含义'].strip() for r in sc['rows']), sc
-  # 分数与统计值一致：响应时效 = 100 − 验收超时率；处置质量 = 100 − 驳回率；
+  # 分数与统计值一致：响应时效 = 100 − 0.6×验收超时率（下限 40）；处置质量 = 100 − 驳回率；
   # 重复管控 = 100 − 重复占比（round 到一位，整数不带小数）
-  assert sc['cur'][1] == round(100 - s['accept']['timeout_rate'], 1), sc
+  assert sc['cur'][1] == round(max(40.0, 100 - 0.6 * s['accept']['timeout_rate']), 1), sc
   assert sc['cur'][2] == round(100 - s['quality']['reject_rate'], 1), sc
   assert sc['cur'][3] == round(100 - s['quality']['repeat_rate'], 1), sc
   # 建单及时：样本 createTime == occurrenceTime → P90 0 小时 → 满分
@@ -340,6 +341,76 @@ def test_month_key_points():
   # 空输入
   kp = _month_key_points({})
   assert kp == {'peak': [], 'trough': [], 'second': None, 'declines': [], 'has_zero': False}
+
+
+def test_diverse_detail_targets():
+  """代表单跨（园区×专业）分桶轮询：每轮每桶最多 1 条、上限 cap、确定性。"""
+  df = pd.DataFrame([
+    ['T-1', 'A园区', 1],
+    ['T-2', 'A园区', 1],
+    ['T-3', 'A园区', 2],
+    ['T-4', 'B园区', 2],
+    ['T-6', 'B园区', 4],
+  ], columns=['ticketNo', 'companyName', 'specialty'])
+  repeat = [
+    {'ticketNo': 'T-1', 'count': 50},
+    {'ticketNo': 'T-4', 'count': 40},
+    {'ticketNo': 'T-2', 'count': 30},   # 与 T-1 同桶（A园区, 供配电）
+    {'ticketNo': 'T-3', 'count': 20},
+    {'ticketNo': 'T-6', 'count': 10},
+  ]
+  picked = _diverse_detail_targets(df, repeat, cap=20)
+  # 桶总次数：A/供配电 80 > B/制冷 40 > A/制冷 20 > B/智能化 10
+  # 首轮每桶各取 1 条，次轮再回到 A/供配电 取 T-2
+  assert picked == ['T-1', 'T-4', 'T-3', 'T-6', 'T-2'], picked
+  assert _diverse_detail_targets(df, repeat, cap=2) == ['T-1', 'T-4']
+  assert _diverse_detail_targets(df, []) == []
+  # 单园区取数没有 companyName → 回退 park_label 作园区名
+  no_park = df[['ticketNo', 'specialty']]
+  assert _diverse_detail_targets(no_park, repeat[:2], park_label='廊坊园区') == ['T-1', 'T-4']
+  # 上限 20：孤桶超过 20 个时只取前 20
+  big = pd.DataFrame([[f'N{i}', f'P{i}', 2] for i in range(25)],
+                     columns=['ticketNo', 'companyName', 'specialty'])
+  rep = [{'ticketNo': f'N{i}', 'count': 30 - i} for i in range(25)]
+  out = _diverse_detail_targets(big, rep, cap=20)
+  assert len(out) == 20 and out[0] == 'N0' and out[-1] == 'N19', out
+
+
+def test_detail_targets_monthly_yearly_sample_weekly_keeps_order():
+  """月报/年度 detail_targets 按（园区×专业）分桶轮询；周报保持代表单原顺序。"""
+  rows = []
+
+  def add(no, name, park, spec):
+    rows.append({
+      'ticketNo': no, 'occurrenceTime': _ms('05', 8), 'projectName': name,
+      'dc': 'A分部', 'specialty': spec, 'level': 2, 'status': 1,
+      'checkEndApprove': '', 'companyName': park, 'deleteTime': 0,
+      'createTime': _ms('05', 8),
+    })
+
+  for no in ('T1', 'T2'):
+    add(no, 'A', 'P园区', 1)
+  for no in ('T3', 'T3b', 'T4', 'T4b'):
+    add(no, 'B', 'P园区', 2)          # B 跨园区，代表单取最小 ticketNo 'T3'（P园区, 制冷）
+  add('T4c', 'B', 'Q园区', 2)
+  rows[-1]['companyName'] = 'Q园区'
+  for no in ('T6', 'T6b', 'T6c'):
+    add(no, 'D', 'P园区', 2)
+  for no in ('T5', 'T5b'):
+    add(no, 'C', 'Q园区', 4)
+  df = pd.DataFrame(rows)
+
+  weekly = compute_stats(df, pd.DataFrame(), dict(
+    _WINDOW, period='weekly', scope='全国各园区'))
+  assert weekly['detail_targets'] == ['T3', 'T6', 'T1', 'T5'], weekly['detail_targets']
+  monthly = compute_stats(df, pd.DataFrame(), {
+    'period': 'monthly', 'scope': '全国各园区',
+    'cur': ('2026-10-05', '2026-10-11'), 'prev': ('2026-09-28', '2026-10-04')})
+  assert monthly['detail_targets'] == ['T3', 'T1', 'T5', 'T6'], monthly['detail_targets']
+  yearly = compute_stats(df, pd.DataFrame(), {
+    'period': 'yearly', 'scope': '全国各园区',
+    'cur': ('2026-01-01', '2026-12-31'), 'prev': ('2025-01-01', '2025-12-31')})
+  assert yearly['detail_targets'] == ['T3', 'T1', 'T5', 'T6'], yearly['detail_targets']
 
 
 def main() -> int:

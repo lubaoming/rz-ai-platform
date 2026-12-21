@@ -17,6 +17,10 @@
 6. **`sentences` 是确定性结论段**：句序固定、上限 5 句、每句至少含一个数字（数据锚点），
    `summary` 就是逐句加句号的拼接。
 7. **效率句的口径优先级**：有影响时长就用它（业务影响），否则退回「响应时效 / 处理时效」评分。
+8. **年度事件信号驱动**：`_year_signals` 按真实改善信号出句（高等级占比同比、园区分布均衡、
+   验收超时率回落、业务影响、驳回率、建单及时），带诚实限定（仍处高位需巩固）；
+   「全年 12 个月均有上报」不构成优势（事件单全年有量是常态），不再出句；
+   其它周期/工单不受影响。
 """
 
 from service.scheduled_task.report import highlights as H
@@ -346,29 +350,27 @@ def _yearly_stats(**extra) -> dict:
   return base
 
 
-def test_yearly_months_sentence():
+def test_yearly_months_not_highlight():
+  """全年 12 个月都有上报是事件单常态，不算优势（用户 2026-12-19 指出是废话）。"""
   ms = {'labels': [f'{m}月' for m in range(1, 13)],
         'cur': [5, 3, 8, 9, 10, 12, 11, 20, 9, 6, 4, 3],
-        'peaks': [{'label': '8月', 'count': 20}],
-        'troughs': [{'label': '2月', 'count': 3}],
-        'zero_months': ['12月']}
+        'zero_months': []}
   got = _sent(_yearly_stats(month_series=ms), None, EVENT_YEARLY_SPEC)
-  month_line = [s for s in got if s.startswith('全年月度分布')]
-  assert month_line == [
-    '全年月度分布有明显起伏，峰值 8月 20 起，谷值 2月 3 起，另有 1 个月零单（12月）'], got
-  # 没有峰谷（全平/单月）但有零单 → 只说零单
-  flat = {'labels': ['1月', '2月'], 'cur': [0, 3], 'zero_months': ['1月']}
-  got = _sent(_yearly_stats(month_series=flat), None, EVENT_YEARLY_SPEC)
-  assert any(s.startswith('全年有 1 个月零单') for s in got), got
-  # 完全没有月度数据 → 不出句
+  assert not any('零单' in s or '均有事件上报' in s for s in got), got
+  gap = {'labels': [f'{m}月' for m in range(1, 13)],
+         'cur': [5, 3, 8, 9, 10, 12, 11, 20, 9, 6, 4, 0],
+         'zero_months': ['12月']}
+  got = _sent(_yearly_stats(month_series=gap), None, EVENT_YEARLY_SPEC)
+  assert not any('零单' in s or '月份' in s for s in got), got
   got = _sent(_yearly_stats(), None, EVENT_YEARLY_SPEC)
-  assert not any('月度' in s or '零单' in s for s in got), got
+  assert not any('月度' in s or '零单' in s or '月份' in s for s in got), got
 
 
 def test_yearly_quarters_sentence():
+  # 有起落 → 不出句
   qs = {'labels': ['Q1', 'Q2', 'Q3', 'Q4'], 'cur': [20, 30, 25, 15]}
   got = _sent(_yearly_stats(quarter_series=qs), None, EVENT_YEARLY_SPEC)
-  assert any(s == '季度走势上 Q2 最高（30 起），Q4 最低（15 起）' for s in got), got
+  assert not any('季度' in s for s in got), got
   even = {'labels': ['Q1', 'Q2', 'Q3', 'Q4'], 'cur': [25, 25, 25, 25]}
   got = _sent(_yearly_stats(quarter_series=even), None, EVENT_YEARLY_SPEC)
   assert any(s == '4 个季度单量均衡，各季度均为 25 起' for s in got), got
@@ -376,6 +378,7 @@ def test_yearly_quarters_sentence():
 
 
 def test_yearly_mix_sentence():
+  # 各维度主导项占比变化 ≤10 个百分点 → 结构稳定句
   mix = {'movers': [
     {'维度': '专业', '项目': '供配电', '本期': 50, '上期': 40,
      '本期占比': 50, '上期占比': 40, '占比变化': 10.0, '增减': 10},
@@ -383,32 +386,43 @@ def test_yearly_mix_sentence():
      '本期占比': 10, '上期占比': 20, '占比变化': -10.0, '增减': -10},
   ]}
   got = _sent(_yearly_stats(mix_shift=mix), None, EVENT_YEARLY_SPEC)
-  line = [s for s in got if s.startswith('结构上')]
-  assert line == [
-    '结构上，专业「供配电」占比提升最多（+10 个百分点，本年 50%／去年 40%）；'
-    '专业「制冷」占比下降最多（-10 个百分点，本年 10%／去年 20%）'], got
-  # 全是正向变化 → 只说提升那项，不硬凑「下降」
-  only_up = {'movers': [mix['movers'][0]]}
-  got = _sent(_yearly_stats(mix_shift=only_up), None, EVENT_YEARLY_SPEC)
-  assert len([s for s in got if s.startswith('结构上')]) == 1, got
+  assert any(s == '结构保持稳定，各维度主导项占比同比变化均在 10 个百分点以内'
+             for s in got), got
+  assert not any('提升最多' in s or '下降最多' in s for s in got), got
+  # 任一维度超过 10 个百分点 → 不出句（不点名变化项）
+  shifted = {'movers': mix['movers'] + [
+    {'维度': '专业', '项目': '弱电', '本期占比': 25, '上期占比': 12,
+     '占比变化': 13.0, '增减': 13}]}
+  got = _sent(_yearly_stats(mix_shift=shifted), None, EVENT_YEARLY_SPEC)
+  assert not any('结构' in s for s in got), got
   # 无去年（占比变化 None）→ 不出句
   no_prev = {'movers': [{'维度': '专业', '项目': '供配电', '占比变化': None}]}
-  assert not any('结构上' in s for s in _sent(
+  assert not any('结构' in s for s in _sent(
     _yearly_stats(mix_shift=no_prev), None, EVENT_YEARLY_SPEC))
 
 
 def test_yearly_repeat_sentence():
+  # 有长期反复类目 → 不出句（不把顽疾写成优势）
   yr = {'long_term': [{'name': '压缩机高温', 'count': 7, 'months': 4}],
         'long_term_n': 1, 'class_n': 12, 'top10_share': 33.3}
   got = _sent(_yearly_stats(year_repeat=yr), None, EVENT_YEARLY_SPEC)
-  line = [s for s in got if s.startswith('全年跨月反复')]
-  assert line == [
-    '全年跨月反复（≥3 个月）的重复类目 1 类，最突出的是「压缩机高温」（7 起，跨 4 个月），'
-    '重复类目 Top10 合计占全年单量 33.3%'], got
+  assert not any('跨月' in s for s in got), got
   zero = {'long_term': [], 'long_term_n': 0, 'class_n': 3, 'top10_share': None}
   got = _sent(_yearly_stats(year_repeat=zero), None, EVENT_YEARLY_SPEC)
   assert any(s.startswith('全年未出现跨月长期反复') for s in got), got
   assert not any('长期反复' in s for s in _sent(_yearly_stats(), None, EVENT_YEARLY_SPEC))
+
+
+def test_yearly_high_level_and_norm_wording():
+  """年度高等级句给正面判断（可控 / 结构良好）；规范句带「关注线」后缀。"""
+  lv = _level((1, 4), (2, 12), (3, 50), (4, 34))            # 16 / 100 = 16%
+  got = _sent(_yearly_stats(**lv), None, EVENT_YEARLY_SPEC)
+  assert '1–2 级事件 16 起（16%），低于 20% 关注线，高等级事件占比可控' in got, got
+  zero = _level((3, 70), (4, 30))
+  got = _sent(_yearly_stats(**zero), None, EVENT_YEARLY_SPEC)
+  assert '全年未出现 1–2 级高等级事件（100 起均在 3–4 级），等级结构良好' in got, got
+  norm = _sent(_yearly_stats(quality={'reject_rate': 4}), None, EVENT_YEARLY_SPEC)
+  assert any(s.startswith('驳回率 4%（低于 10% 关注线）') for s in norm), norm
 
 
 def test_yearly_sentence_cap_is_eight_and_yearly_only():
@@ -419,21 +433,18 @@ def test_yearly_sentence_cap_is_eight_and_yearly_only():
     quality={'repeat_n': 2, 'repeat_rate': 2},
     level=[{'label': '1级', 'count': 2}, {'label': '2级', 'count': 4},
            {'label': '3级', 'count': 60}, {'label': '4级', 'count': 34}],
-    month_series={'labels': ['1月', '2月'], 'cur': [50, 50],
-                  'peaks': [{'label': '1月', 'count': 50}],
-                  'troughs': [{'label': '2月', 'count': 50}], 'zero_months': []},
-    quarter_series={'labels': ['Q1', 'Q2'], 'cur': [60, 40]},
+    month_series={'labels': [f'{m}月' for m in range(1, 13)],
+                  'cur': [8, 9, 7, 9, 8, 8, 9, 7, 8, 9, 9, 9], 'zero_months': []},
+    quarter_series={'labels': ['Q1', 'Q2', 'Q3', 'Q4'], 'cur': [25, 25, 25, 25]},
     mix_shift={'movers': [{'维度': '专业', '项目': '供配电', '本期': 50, '上期': 40,
                            '本期占比': 50, '上期占比': 40, '占比变化': 10, '增减': 10}]},
-    year_repeat={'long_term': [{'name': '压缩机高温', 'count': 7, 'months': 4}],
-                 'long_term_n': 1, 'class_n': 3},
+    year_repeat={'long_term': [], 'long_term_n': 0, 'class_n': 3},
   )
   yearly = _sent(stats, None, EVENT_YEARLY_SPEC)
-  assert len(yearly) == 8, yearly
-  assert any(s.startswith('全年月度分布') for s in yearly), yearly
-  assert any(s.startswith('季度走势上') for s in yearly), yearly
-  assert any(s.startswith('结构上') for s in yearly), yearly
-  assert any(s.startswith('全年跨月反复') for s in yearly), yearly
+  assert len(yearly) == 7, yearly
+  assert any('4 个季度单量均衡' in s for s in yearly), yearly
+  assert any(s.startswith('结构保持稳定') for s in yearly), yearly
+  assert any(s.startswith('全年未出现跨月长期反复') for s in yearly), yearly
   # 每句仍含数字
   for s in yearly:
     assert any(ch.isdigit() for ch in s), s
@@ -443,8 +454,131 @@ def test_yearly_sentence_cap_is_eight_and_yearly_only():
   monthly = _sent(monthly_stats, None, EVENT_MONTHLY_SPEC)
   assert 0 < len(monthly) <= 5, monthly
   joined = ''.join(monthly)
-  for marker in ('全年月度分布', '季度走势', '结构上', '全年跨月反复'):
+  for marker in ('个季度单量均衡', '结构保持稳定', '全年未出现跨月'):
     assert marker not in joined, (marker, monthly)
+
+
+def _mix(level=None, park=None) -> dict:
+  dims = {}
+  if level is not None:
+    dims['等级'] = level
+  if park is not None:
+    dims['园区'] = park
+  return {'dims': dims, 'movers': []}
+
+
+_LEVEL_MIX_UP = [
+  {'项目': '1级', '上期占比': 1.2}, {'项目': '2级', '上期占比': 20.6},
+  {'项目': '3级', '上期占比': 50.0}, {'项目': '4级', '上期占比': 28.2}]
+_PARK_MIX = [
+  {'项目': '润泽科技', '本期占比': 36.1, '上期占比': 47.5},
+  {'项目': '广东润惠', '本期占比': 35.0, '上期占比': 29.3},
+  {'项目': '惠州润信', '本期占比': 11.2, '上期占比': 4.0},
+  {'项目': '浙江泽悦', '本期占比': 11.1, '上期占比': 19.1},
+  {'项目': '重庆润泽', '本期占比': 6.6, '上期占比': 0.0}]
+_TIMEOUT_RATES = [93.6, 95.1, 96.4, 97.5, 96.8, 96.3, 95.9, 95.4, 94.8, 93.7, 94.5, 91.6]
+
+
+def test_yearly_high_level_yoy_signal():
+  """高等级占比同比下降即视为改善信号（不要求去年也达标），带关注线限定。"""
+  lv = _level((1, 4), (2, 12), (3, 50), (4, 34))            # 16 / 100 = 16%
+  stats = _yearly_stats(**lv, mix_shift=_mix(level=_LEVEL_MIX_UP))
+  result = H.evaluate(stats, None, EVENT_YEARLY_SPEC)
+  want = ('1–2 级事件 16 起（16%），较去年（21.8%）下降 5.8 个百分点，'
+          '低于 20% 关注线，高等级事件占比可控，'
+          '表明高等级事件的源头管控与早期处置保持在较好水平')
+  assert want in result['sentences'], result['sentences']
+  row = next(r for r in result['rows'] if r['亮点项'] == '高等级占比')
+  assert row['本期表现'] == ('1–2 级事件 16 起（16%），较去年（21.8%）下降 5.8 个百分点'), row
+  assert '低于去年 21.8%' in row['数据依据'], row
+  # 未改善（占比持平/上升）→ 不出同比句，退回原年度句
+  flat = [{'项目': '1级', '上期占比': 6.0}, {'项目': '2级', '上期占比': 10.0},
+          {'项目': '3级', '上期占比': 50.0}, {'项目': '4级', '上期占比': 34.0}]
+  got = _sent(_yearly_stats(**lv, mix_shift=_mix(level=flat)), None, EVENT_YEARLY_SPEC)
+  assert not any('高等级' in s and '较去年' in s for s in got), got
+  assert '1–2 级事件 16 起（16%），低于 20% 关注线，高等级事件占比可控' in got, got
+  # 高等级为 0 → 原年度句（结构良好）
+  zero = _level((3, 70), (4, 30))
+  got = _sent(_yearly_stats(**zero, mix_shift=_mix(level=_LEVEL_MIX_UP)), None,
+              EVENT_YEARLY_SPEC)
+  assert '全年未出现 1–2 级高等级事件（100 起均在 3–4 级），等级结构良好' in got, got
+
+
+def test_yearly_park_balance_signal():
+  """园区分布更均衡：最大园区占比低于去年 → 出句；不降/单园区/缺数据不出。"""
+  stats = _yearly_stats(mix_shift=_mix(park=_PARK_MIX))
+  result = H.evaluate(stats, None, EVENT_YEARLY_SPEC)
+  want = ('事件分布于 5 个园区，最大园区占比由去年 47.5% 降至 36.1%（下降 11.4 个百分点），'
+          '分布更均衡，事件未过度集中于单一园区，各园区处置能力趋于均衡')
+  assert want in result['sentences'], result['sentences']
+  row = next(r for r in result['rows'] if r['亮点项'] == '园区分布')
+  assert row['本期表现'] == '事件分布于 5 个园区，最大园区占比由去年 47.5% 降至 36.1%', row
+  # 最大占比未降 → 不出句
+  flat = [{'项目': '润泽科技', '本期占比': 47.5, '上期占比': 47.5},
+          {'项目': '广东润惠', '本期占比': 52.5, '上期占比': 52.5}]
+  got = _sent(_yearly_stats(mix_shift=_mix(park=flat)), None, EVENT_YEARLY_SPEC)
+  assert not any('分布更均衡' in s for s in got), got
+  # 单园区 / 缺上期占比 → 不出句
+  assert not any('分布更均衡' in s for s in _sent(
+    _yearly_stats(mix_shift=_mix(park=_PARK_MIX[:1])), None, EVENT_YEARLY_SPEC))
+  no_prev = [{'项目': '润泽科技', '本期占比': 36.1, '上期占比': None},
+             {'项目': '广东润惠', '本期占比': 63.9, '上期占比': None}]
+  assert not any('分布更均衡' in s for s in _sent(
+    _yearly_stats(mix_shift=_mix(park=no_prev)), None, EVENT_YEARLY_SPEC))
+
+
+def test_yearly_timeout_trend_signal():
+  """验收超时率持续回落：峰值→末月回落 + 最长连续下降段 + 仍处高位限定。"""
+  ms = {'labels': [f'{m}月' for m in range(1, 13)], 'cur': [1] * 12,
+        'rates': {'验收超时率': _TIMEOUT_RATES}}
+  stats = _yearly_stats(month_series=ms, quality={'timeout_rate': 95.1})
+  result = H.evaluate(stats, None, EVENT_YEARLY_SPEC)
+  want = ('验收超时率自 4月 97.5% 回落至 12月 91.6%（下降 5.9 个百分点），'
+          '其中 4月 97.5% → 10月 93.7% 连续 7 个月下降，'
+          '说明验收环节时效管控已有改善；'
+          '全年 95.1% 仍处高位，需持续巩固')
+  assert want in result['sentences'], result['sentences']
+  row = next(r for r in result['rows'] if r['亮点项'] == '验收超时率')
+  assert row['本期表现'].endswith('全年 95.1% 仍处高位'), row
+  assert '最长连续下降 7 个月' in row['数据依据'], row
+  # 无回落、无 ≥3 月连续下降 → 不出句
+  flat = {'labels': [f'{m}月' for m in range(1, 13)], 'cur': [1] * 12,
+          'rates': {'验收超时率': [90, 91, 90, 91, 90, 91, 90, 91, 90, 91, 90, 91]}}
+  got = _sent(_yearly_stats(month_series=flat), None, EVENT_YEARLY_SPEC)
+  assert not any('验收超时率' in s for s in got), got
+  # 缺全年均值 → 仍出一句但无「仍处高位」限定
+  got = _sent(_yearly_stats(month_series=ms), None, EVENT_YEARLY_SPEC)
+  assert any('验收超时率自 4月 97.5%' in s and '仍处高位' not in s for s in got), got
+
+
+def test_yearly_rows_generated_from_signals():
+  """年度事件 rows 由信号生成（键名齐全、顺序固定），其它工单不启用信号驱动。"""
+  ms = {'labels': [f'{m}月' for m in range(1, 13)], 'cur': [1] * 12,
+        'rates': {'验收超时率': _TIMEOUT_RATES}}
+  stats = _yearly_stats(
+    **_level((1, 4), (2, 12), (3, 50), (4, 34)),
+    mix_shift={'dims': {'等级': _LEVEL_MIX_UP, '园区': _PARK_MIX}, 'movers': []},
+    month_series=ms, quality={'timeout_rate': 95.1, 'reject_rate': 8.7},
+    entry_lag={'p90': 17.1},
+  )
+  det = {'impact': {'available': True, 'short_pct': 100.0, 'readable': {'p50': '6 分钟'}}}
+  result = H.evaluate(stats, det, EVENT_YEARLY_SPEC)
+  assert _names(result['rows']) == [
+    '高等级占比', '园区分布', '验收超时率', '业务影响', '处置规范'], \
+    _names(result['rows'])
+  for row in result['rows']:
+    assert set(row) == {'亮点项', '本期表现', '数据依据'}, row
+    assert row['本期表现'] and row['数据依据'], row
+  # 建单延迟 P90 17.1h 不达标 → 正确不出信号，也不让通用句出现
+  assert not any('建单延迟' in s for s in result['sentences']), result['sentences']
+  # 非事件工单（即便年度窗口）不走信号驱动
+  bd = H.evaluate(stats, det, BREAKDOWN_SPEC)
+  assert '园区分布' not in _names(bd['rows']), _names(bd['rows'])
+  # 风险总句命中时率值类信号（处置规范）跳过
+  risk = {'risk_analysis': {'rows': [{'风险项': 'x', '等级': '—'}], 'overall': '—'}}
+  got = H.evaluate(stats, {**det, **risk}, EVENT_YEARLY_SPEC)
+  assert not any('驳回率' in s for s in got['sentences']), got['sentences']
+  assert '处置规范' not in _names(got['rows']), _names(got['rows'])
 
 
 def main() -> int:

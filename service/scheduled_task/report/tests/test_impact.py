@@ -13,11 +13,14 @@
 6. **分位口径**与 pandas 默认一致（与第 4 章可并读）。
 """
 
+import json
+
 import pandas as pd
 
 from service.scheduled_task.report.common import _IMPACT_LADDER
 from service.scheduled_task.report.impact import (
   LONG_TAIL_TOP, _IMPACT_LABELS, _impact_bin, _parse_minutes, _quantile, analyze,
+  analyze_high_level,
 )
 
 
@@ -124,6 +127,112 @@ def test_short_pct_uses_hour_boundary():
                   _row('T-3', '0天0小时30分钟')])
   out = analyze(det)
   assert out['short_pct'] == 66.7, out['short_pct']
+
+
+def test_high_level_degraded_on_empty_or_errors():
+  assert analyze_high_level(None) == {'available': False, 'n': 0}
+  assert analyze_high_level([]) == {'available': False, 'n': 0}
+  only_err = [{'ticketNo': 'X', 'error': 'boom'}, {'ticketNo': 'Y', 'fields': {}}]
+  assert analyze_high_level(only_err) == {'available': False, 'n': 0}
+
+
+def test_high_level_sort_stats_and_errors_skipped():
+  rows = [
+    _row('T-5', '1天0小时0分钟', 级别='2'),
+    _row('T-1', '0天0小时30分钟', 级别='1'),
+    _row('T-3', '0天2小时0分钟', 级别='0'),
+    {'ticketNo': 'T-E', 'error': '取数失败', 'fields': {'影响时长': '1天0小时0分钟'}},
+    _row('T-2', '0天0小时5分钟', 级别='0'),
+    _row('T-4', '', 级别='1'),
+    _row('T-6', '', 级别=''),
+  ]
+  out = analyze_high_level(rows)
+  assert out['available'] and out['n'] == 6, out
+  assert out['missing_duration'] == 2, out['missing_duration']
+  # 级别 0 级优先 → 同级别按时长降序、缺时长排后 → 未标注最末
+  assert [r['编号'] for r in out['rows']] == [
+    'T-3', 'T-2', 'T-1', 'T-4', 'T-5', 'T-6'], [r['编号'] for r in out['rows']]
+  lv = out['level_counts']
+  assert [r['类别'] for r in lv] == ['0级', '1级', '2级', '未标注'], lv
+  assert [r['单数'] for r in lv] == [2, 2, 1, 1], lv
+  assert lv[0]['占比'] == '33.3%' and lv[2]['占比'] == '16.7%', lv
+  bands = out['duration_bands']
+  assert [r['类别'] for r in bands] == list(_IMPACT_LABELS), bands
+  assert [r['单数'] for r in bands] == [1, 1, 1, 0, 1], bands   # 5/30/120/>1天，0 单档位照列
+  assert 'specialty' not in out and 'parks' not in out, list(out)
+  causes = out['causes']
+  assert causes['可归类'] + causes['未归入'] == 6, causes
+
+
+def test_high_level_specialty_parks_and_input_untouched():
+  r1 = _row('T-1', '0天0小时10分钟', 级别='0', 专业='制冷')
+  r1['park'] = '廊坊园区'
+  r2 = _row('T-2', '0天0小时20分钟', 级别='1', 专业='配电')
+  r2['park'] = '廊坊园区'
+  r3 = _row('T-3', '0天0小时30分钟', 级别='1')
+  rows = [r1, r2, r3]
+  before = json.dumps(rows, ensure_ascii=False, sort_keys=True)
+  out = analyze_high_level(rows)
+  assert json.dumps(rows, ensure_ascii=False, sort_keys=True) == before, '入参被修改'
+  sp = out['specialty']
+  assert {r['类别']: r['单数'] for r in sp} == {'制冷': 1, '配电': 1, '未标注': 1}, sp
+  parks = out['parks']
+  assert {r['类别']: r['单数'] for r in parks} == {'廊坊园区': 2, '未标注': 1}, parks
+  assert out['rows'][0]['园区'] == '廊坊园区', out['rows'][0]
+  assert out['rows'][0]['专业'] == '制冷', out['rows'][0]
+
+
+def test_high_level_decodes_specialty_and_park_names():
+  """平台码值专业（1/2/4/8）与法人主体园区名解码成短名；未登记/中文/未知原样透传。"""
+  rows = [
+    _row('RZKJ-FS-0001', '0天0小时10分钟', 级别='0', 专业='2'),
+    _row('RZKJ-LF-0002', '0天0小时20分钟', 级别='1', 专业='1'),
+    _row('RZKJ-ZZ-0003', '0天0小时30分钟', 级别='1', 专业='9'),
+    _row('T-5', '0天0小时40分钟', 级别='2', 专业='制冷'),
+  ]
+  rows[0]['park'] = '广东润惠科技发展有限公司'
+  rows[1]['park'] = '润泽科技发展有限公司'
+  rows[2]['park'] = '未知公司'
+  rows[3]['park'] = '廊坊园区'
+  before = json.dumps(rows, ensure_ascii=False, sort_keys=True)
+  out = analyze_high_level(rows)
+  assert json.dumps(rows, ensure_ascii=False, sort_keys=True) == before, '入参被修改'
+  by_no = {r['编号']: r for r in out['rows']}
+  assert by_no['RZKJ-FS-0001']['专业'] == '制冷', by_no['RZKJ-FS-0001']
+  assert by_no['RZKJ-FS-0001']['园区'] == '佛山园区', by_no['RZKJ-FS-0001']
+  assert by_no['RZKJ-LF-0002']['专业'] == '供配电', by_no['RZKJ-LF-0002']
+  assert by_no['RZKJ-LF-0002']['园区'] == '廊坊园区', by_no['RZKJ-LF-0002']
+  assert by_no['RZKJ-ZZ-0003']['专业'] == '专业9', by_no['RZKJ-ZZ-0003']
+  assert by_no['RZKJ-ZZ-0003']['园区'] == '未知公司', by_no['RZKJ-ZZ-0003']
+  assert by_no['T-5']['专业'] == '制冷', by_no['T-5']
+  assert by_no['T-5']['园区'] == '廊坊园区', by_no['T-5']
+  spec = {r['类别']: r['单数'] for r in out['specialty']}
+  assert spec == {'制冷': 2, '供配电': 1, '专业9': 1}, spec
+  parks = {r['类别']: r['单数'] for r in out['parks']}
+  assert parks == {'佛山园区': 1, '廊坊园区': 2, '未知公司': 1}, parks
+
+
+def test_high_level_render_table_one_row_per_dimension():
+  """第 9 章分布统计表：一个维度一行（维度 | 分布），不逐类别展开。"""
+  from types import SimpleNamespace
+  from service.scheduled_task.report.render import _high_level_block
+  rows = [
+    _row('T-1', '0天0小时10分钟', 级别='0', 专业='2', 原因分析='机房漏水'),
+    _row('T-2', '0天1小时30分钟', 级别='1', 专业='1', 原因分析='空调停机'),
+    _row('T-3', '0天0小时20分钟', 级别='1', 专业='1', 原因分析='空调停机'),
+  ]
+  for r in rows:
+    r['park'] = '润泽科技发展有限公司'
+  ctx = SimpleNamespace(details={'high_level': analyze_high_level(rows)}, appendix=[])
+  html = _high_level_block(ctx)
+  assert '>维度<' in html and '>分布<' in html, html
+  assert html.count('<td>级别</td>') == 1, html
+  assert '>影响时长档位<' in html and '>专业<' in html and '>园区<' in html, html
+  assert '0级 1（33.3%）' in html and '1级 2（66.7%）' in html, html
+  assert '供配电 2（66.7%）、制冷 1（33.3%）' in html, html
+  assert '廊坊园区 3（100%）' in html, html
+  assert html.count('<td>成因归类（按单首命中）</td>') == 1, html
+  assert '温度/湿度/漏水 1（33.3%）' in html, html
 
 
 if __name__ == '__main__':

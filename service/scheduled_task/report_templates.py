@@ -122,6 +122,13 @@ def ticket_type_ids(ticket_type: str) -> tuple[str, ...]:
 
 _NATIONWIDE = 'nationwide'
 
+
+def yearly_enabled() -> bool:
+  """年度分析报告开关（默认关：年度口径先不上，见 settings 同名配置）。"""
+  from config.settings import settings
+
+  return bool(getattr(settings, 'SCHEDULED_TASK_REPORT_YEARLY_ENABLED', False))
+
 # ==================== 园区清单（固定，不依赖接口） ====================
 
 # 出报告的园区**写死在这里**，不再启动时调 pen/mgmt 接口发现。
@@ -479,8 +486,11 @@ async def _ensure_preset_tasks_inner() -> list[str]:
                    else [(p['slug'], p['name'], p['kingdee']) for p in parks])
     for park, park_name, kingdee in ([(_NATIONWIDE, '全国', '')] + park_scopes):
       # 类型可声明只出哪些周期（`periods` 缺省＝全部）；该类型未声明的周期
-      # 由 `disable_stale_system_tasks()` 在启动时停用
-      for period in ticket.get('periods', PERIODS):
+      # 由 `disable_stale_system_tasks()` 在启动时停用。年度默认关、不进清单 → 库里
+      # 已有年度预设同样被停用（不删除，开关打开即恢复）
+      for period in (ticket.get('periods', PERIODS)
+                     if yearly_enabled()
+                     else [p for p in ticket.get('periods', PERIODS) if p != 'yearly']):
         key = preset_key(ticket['id'], park, period)
         cron = preset_cron(key)
         try:

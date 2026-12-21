@@ -666,6 +666,100 @@ def test_only_interactive_counted():
     'title': '交接班助手交接班记录', 'text': card_text,
     'raw': {'msg_type': 'interactive', 'body': '{}'},
   }
+  # 4c) 园区共用 open_id 账号（`_IGNORED_SENDER_IDS`）：标题是 `…夜班值班人员`（无「交接班」），
+  #     正文即便像变更卡片也按账号直接跳过
+  handover_bot = {
+    'chat_id': 'oc_hz_test', 'message_id': 'm-ho3', 'create_time': T + 300,
+    'sender': '', 'sender_id': 'ou_55d438ababb7d31eceddb0b45dc8ef22',
+    'sender_id_type': 'open_id',
+    'title': '廊坊 A1 2026-12-08 夜班值班人员', 'text': card_text,
+    'raw': {'msg_type': 'interactive', 'body': '{}'},
+  }
+  # 4d) 占位 text（无「交接班」字样、行 title 为空）但 user_dsl 的 body.title 带「交接班」：
+  #     旧顺序（先判再重建）会漏网关，重建后按 raw 头部标题排除
+  ho_inner = {
+    'header': {'title': {'tag': 'plain_text', 'content': '【廊坊A1数据中心】-变更开始通知'}},
+    'body': {'elements': [
+      {'tag': 'div', 'text': {'tag': 'lark_md', 'content': (
+        '变更单号：RZKJ-LF-A1-ZL-BG-20261208-2\n'
+        '变更名称：冷塔水泵检修\n'
+        '计划开始时间：2026-12-08 11:00\n'
+        '计划结束时间：2026-12-08 12:00\n')}},
+    ]},
+  }
+  ho_body = {'title': '交接班助手交接班记录', 'elements': [],
+             'user_dsl': json.dumps(ho_inner, ensure_ascii=False)}
+  handover_rebuilt = {
+    'chat_id': 'oc_hz_test', 'message_id': 'm-ho4', 'create_time': T + 360,
+    'sender': '', 'sender_id': 'cli_other_bot', 'sender_id_type': 'app_id',
+    'title': '', 'text': '请升级至最新版本客户端，以查看内容',
+    'raw': {'msg_type': 'interactive', 'body': json.dumps(ho_body, ensure_ascii=False)},
+  }
+  # 4e) 用户粘贴的交接班正文（无「交接班」字样）：重建后靠运行情况字段识别
+  ho_plain_inner = {
+    'header': {'title': {'tag': 'plain_text', 'content': '【廊坊A1数据中心】值班信息'}},
+    'body': {'elements': [
+      {'tag': 'div', 'text': {'tag': 'plain_text', 'content': (
+        '智能化\n消防主机运行情况: 正常\n动环监控系统运行情况: 正常\n'
+        '制冷专业\n蓄冷罐液位: 25.99M\n蓄冷罐温度均值: 13.2°C\n设备故障信息1')}},
+    ]},
+  }
+  ho_plain_raw = {
+    'msg_type': 'interactive',
+    'body': json.dumps({'title': '值班信息', 'elements': [],
+                        'user_dsl': json.dumps(ho_plain_inner, ensure_ascii=False)},
+                       ensure_ascii=False),
+  }
+  ho_plain_rebuilt = workflow._card_text(ho_plain_raw)
+  assert workflow._is_handover_card({'sender': '', 'title': ''}, ho_plain_rebuilt,
+                                    ho_plain_raw), '无「交接班」字样靠运行情况字段排除'
+  ho_rebuilt_ev = parse.parse_message(
+    workflow._card_text(handover_rebuilt['raw']), T + 360, park='惠州')
+  assert ho_rebuilt_ev is not None and not workflow._is_empty_event(ho_rebuilt_ev), \
+    '重建正文可解析出事件（故必须被交接班闸拦下）'
+
+  # 4f) 非屏蔽账号（惠州个人账号）+ raw 头部标题带「值班人员」（无「交接班」三字）：
+  #     头部判据兜底拦掉，换账号也漏不了
+  ho_duty_inner = {
+    'header': {'title': {'tag': 'plain_text',
+                         'content': '惠州 惠州A3分部 2026-12-01 夜班值班人员'}},
+    'body': {'elements': [
+      {'tag': 'div', 'text': {'tag': 'lark_md', 'content': (
+        '【惠州A3分部】-变更通知-变更进展开始\n'
+        '变更单号：RZKJ-HZ-A3-ZL-BG-20261208-3\n'
+        '变更名称：冷塔水泵检修\n'
+        '计划开始时间：2026-12-08 11:00\n'
+        '计划结束时间：2026-12-08 12:00\n')}},
+    ]},
+  }
+  ho_duty_body = {'title': '惠州A3分部', 'elements': [],
+                  'user_dsl': json.dumps(ho_duty_inner, ensure_ascii=False)}
+  handover_duty = {
+    'chat_id': 'oc_hz_test', 'message_id': 'm-ho5', 'create_time': T + 420,
+    'sender': '', 'sender_id': 'ou_81283cf66def79a4c02b9d01afac11fa',
+    'sender_id_type': 'open_id', 'title': '',
+    'text': '请升级至最新版本客户端，以查看内容',
+    'raw': {'msg_type': 'interactive',
+            'body': json.dumps(ho_duty_body, ensure_ascii=False)},
+  }
+  assert workflow._is_handover_card(
+    {'sender': '', 'title': ''}, workflow._card_text(handover_duty['raw']),
+    handover_duty['raw']), '非屏蔽账号靠 raw 头部「值班人员」兜底拦'
+
+  # 5) 真实变更卡片（「日常运维通知机器人」app_id）：绝不能被误拉黑
+  legit_text = (
+    '【惠州A3分部】-变更通知-变更进展开始\n'
+    '**变更名称**：A3-空调水管道阀门更换\n'
+    '**变更单号**：RZKJ-HZ-A3-ZL-BG-20261208-9\n'
+    '**计划开始时间**：2026-12-08 13:00\n'
+    '**计划结束时间**：2026-12-08 15:00\n'
+  )
+  legit_card = {
+    'chat_id': 'oc_hz_test', 'message_id': 'm-legit', 'create_time': T + 480,
+    'sender': '日常运维通知机器人', 'sender_id': 'cli_c08abc1da138d00f',
+    'sender_id_type': 'app_id', 'title': '惠州A3分部', 'text': legit_text,
+    'raw': {'msg_type': 'interactive', 'body': '{}'},
+  }
 
   orig_map = config.park_chat_map
   orig_load = source.load_messages
@@ -673,6 +767,7 @@ def test_only_interactive_counted():
   config.park_chat_map = lambda parks=None: {'惠州': 'oc_hz_test'}
   source.load_messages = lambda start_s, end_s, chat_ids=None: [
     text_row, card_row, ghost_row, handover_sender, handover_title,
+    handover_bot, handover_rebuilt, handover_duty, legit_card,
   ]
   workflow._schema_ready = True  # 跳过建表 DDL，避免连库
   try:
@@ -682,13 +777,18 @@ def test_only_interactive_counted():
     source.load_messages = orig_load
     workflow._schema_ready = orig_ready
 
-  assert_equal(len(parsed), 1, '只留完整交互卡片；纯文本/占位/交接班全部跳过')
-  ev = parsed[0]
+  assert_equal(len(parsed), 2, '只留真实变更卡片；纯文本/占位/交接班全部跳过')
+  by_msg = {ev['message_id']: ev for ev in parsed}
+  ev = by_msg.get('m-card')
+  assert ev is not None, '完整交互卡片保留'
   assert_equal(ev['fmt'], 'card', '保留交互卡片')
   assert_equal(ev['ticket_no'], 'RZKJ-HZ-A3-ZL-BG-20261208-1', '工单号还原')
   assert_equal(ev['title'], 'A3-冷冻站补水泵更换', '标题还原（** 已剥离）')
   assert ev['planned_start'] is not None, '计划开始解析'
   assert_equal(ev['message_id'], 'm-card', '来源消息 id 带出')
+  legit = by_msg.get('m-legit')
+  assert legit is not None, '日常运维通知机器人卡片仍解析（防误拉黑）'
+  assert_equal(legit['ticket_no'], 'RZKJ-HZ-A3-ZL-BG-20261208-9', '真实卡片工单号还原')
 
 
 def test_card_body_rebuild():

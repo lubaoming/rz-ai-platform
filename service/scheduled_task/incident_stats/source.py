@@ -52,7 +52,7 @@ def load_reports(start_s: int, end_s: int, cluster_prefix: str | None = None,
       cur.execute(sql, args)
       rows = list(cur.fetchall())
       return [r for r in rows
-              if not rules.is_ignored_report_title(r.get('title') or '')]
+              if not rules.is_ignored_report(r.get('title') or '', r.get('text') or '')]
   finally:
     repo.close()
 
@@ -450,7 +450,7 @@ def pending_reports(limit: int = 500, *, start_s: int | None = None,
       cur.execute(sql, tuple(params))
       rows = list(cur.fetchall())
       return [r for r in rows
-              if not rules.is_ignored_report_title(r.get('title') or '')]
+              if not rules.is_ignored_report(r.get('title') or '', r.get('text') or '')]
   finally:
     repo.close()
 

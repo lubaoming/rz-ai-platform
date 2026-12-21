@@ -181,12 +181,46 @@ def test_weekly_detail_table_goes_to_appendix():
 
 
 def test_monthly_detail_table_stays_in_chapter():
-  """月报只有 5 条代表单，表格短，留在根因章、不出附录。"""
+  """月报代表单表留在根因章、不出附录；事件月报/年度附抽样说明，周报不带。"""
   html = _detail_html('monthly')
   assert 'sec-appendix' not in html
   chapter = html[html.index('id="sec-2"'):html.index('id="sec-3"')]
   assert '测试事件1' in chapter
+  assert '分桶轮询去重抽样' in chapter
   assert html.count('href="#sec-') == 3
+  weekly = _detail_html('weekly')
+  assert '分桶轮询去重抽样' not in weekly
+  # 年度事件同样带抽样说明
+  yearly = _detail_html('yearly')
+  ychapter = yearly[yearly.index('id="sec-2"'):yearly.index('id="sec-3"')]
+  assert '分桶轮询去重抽样' in ychapter
+
+
+def test_high_level_review_toc_sub_entry():
+  """事件月/年度有 0–1 级重点单时，目录在根因章条目下插子条目 + 章内锚点。"""
+  hl = {'available': True, 'n': 1, 'missing_duration': 0,
+        'rows': [{'编号': 'E1', '事件名称': '测试重点单', '级别': '0级',
+                  '影响时长': '1天', '原因摘要': '原因', '过程摘要': '过程',
+                  '结果摘要': '结果'}],
+        'level_counts': [{'类别': '0级', '单数': 1, '占比': '100%'}],
+        'duration_bands': [], 'causes': {}}
+  for period in ('monthly', 'yearly'):
+    spec = dataclasses.replace(EVENT_SPEC, sections=('执行摘要', '根因', '数据说明'),
+                               roles=('summary', 'root_cause', 'notes'),
+                               charts=(), kpi=())
+    stats = {'total': 1, 'window': {'period': period, 'cur': ['2026-10-19', '2026-10-25'],
+                                    'prev': ['2026-10-12', '2026-10-18']}}
+    rows = [{'ticketNo': 'E1',
+             'fields': {'事件名称': '测试事件1', '原因分析': '原因', '处理结果': '处理'}}]
+    html = build_html(stats, {'rows': rows, 'high_level': hl}, {}, spec, set())
+    sub = '<li class="toc-sub"><a href="#sec-high-level">0–1 级重点单回顾</a></li>'
+    assert sub in html, period
+    # 子条目紧跟根因章（第 2 章）条目之后
+    assert html.index('href="#sec-2"') < html.index(sub) < html.index('href="#sec-3"')
+    assert 'id="sec-high-level"' in html and '测试重点单' in html, period
+    # 无重点单时不插子条目、不出锚点
+    no = build_html(stats, {'rows': rows}, {}, spec, set())
+    assert 'toc-sub' not in no and 'sec-high-level' not in no, period
 
 
 def test_nationwide_detail_table_has_park_column():
@@ -424,20 +458,22 @@ def test_action_chapter_leads_with_positive_summary():
   assert '一、运维流程与机制' in html_flow and '二、事件内容与详情' not in html_flow
   html_content = build_html(stats, details, {'流程改进': [], '内容改进': [content_item]}, spec, set())
   assert '二、事件内容与详情' in html_content and '一、运维流程与机制' not in html_content
-  # 年度：两类改进项合并为一张六列表（类别 | 层级 | 改进方向 | 具体建议 | 预期收益 | 时限）
+  # 年度：仍分两块两张表（不再合并六列单表），层级徽标保留、时限走年度分支
   stats_y = {**stats, 'window': {**stats['window'], 'period': 'yearly'}}
   flow_item2 = {**flow_item, '优先级': 'P1', '改进方向': '驳回原因复盘', '层级': '细化'}
   narr_y = {'流程改进': [{**flow_item, '层级': '总体'}, flow_item2],
             '内容改进': [{**content_item, '层级': '总体'}]}
   html_y = build_html(stats_y, {}, narr_y, spec, set())
-  assert html_y.count('class="act-table improve"') == 1, html_y.count('class="act-table improve"')
-  assert 'class="act-sub"' not in html_y, '年度合并单表，不再分两块子标题'
-  for h in ('>类别<', '>层级<', '>改进方向<', '>具体建议<', '>预期收益<', '>时限<'):
+  assert html_y.count('class="act-table improve"') == 2, html_y.count('class="act-table improve"')
+  assert '<p class="act-sub">一、运维流程与机制</p>' in html_y
+  assert '<p class="act-sub">二、事件内容与详情</p>' in html_y
+  assert html_y.index('一、运维流程与机制') < html_y.index('二、事件内容与详情')
+  assert '>类别<' not in html_y and '>层级<' not in html_y, '年度不再合并六列表'
+  for h in ('<th style="width:16%">改进方向</th>', '具体建议', '预期收益', '时限'):
     assert h in html_y, h
-  assert '<td>运维流程与机制</td><td><span class="lvl">总体</span></td>' in html_y
-  assert '<td>事件内容与详情</td><td><span class="lvl">总体</span></td>' in html_y, html_y[-1500:]
-  assert '<td>运维流程与机制</td><td>细化</td>' in html_y
-  assert html_y.count('class="lvl"') == 2 and 'lvl">细化' not in html_y
+  assert html_y.count('<span class="lvl">总体</span>') == 2 and 'lvl">细化' not in html_y
+  assert '<td>运维流程与机制</td>' not in html_y, '类别不再作为表格列'
+  assert 'P1｜本季度完成' in html_y, '年度时限分支'
   # 先按优先级、同优先级流程类在前：P0 流程 → P1 流程 → P1 内容
   assert html_y.index('验收时效') < html_y.index('驳回原因复盘')
   assert html_y.index('驳回原因复盘') < html_y.index('高频告警集中')
@@ -615,12 +651,15 @@ def test_trend_table_raw_and_yearly():
   assert '<td>响应时效</td><td>验收超时率 30%</td><td>验收超时率 10%</td>' in trend, trend
   assert '↑ 20' in trend and '↓ 20' in trend, trend
   assert '持平' not in trend, trend
-  # 年度：表头年度化
+  # 年度：表头年度化，且只保留 维度|去年数据|本年数据（评分/同比与第 3 章分值表重复）
   stats_y = {**stats, 'window': {**stats['window'], 'period': 'yearly'}}
   html_y = build_html(stats_y, {}, narr, spec, set())
   trend_y = html_y[html_y.index('基于历史数据的趋势参考'):html_y.index('综合结论</p>')]
-  for h in ('去年数据', '本年数据', '评分（去年 → 本年）', '同比变化'):
+  for h in ('去年数据', '本年数据'):
     assert h in trend_y, (h, trend_y)
+  assert '<td>规模控制</td><td>2 起</td><td>3 起</td></tr>' in trend_y, trend_y
+  for h in ('评分（去年 → 本年）', '同比变化', '↑ 20', '↓ 20'):
+    assert h not in trend_y, (h, trend_y)
   for h in ('上一期数据', '本期数据', '环比'):
     assert h not in trend_y, (h, trend_y)
 
@@ -709,8 +748,10 @@ def test_event_yearly_spec_restructured():
                       'risk_analysis', 'repeat', 'root_cause', 'action'), sp.roles
   assert len(sp.sections) == 10, sp.sections
   assert 'notes' not in sp.roles and sp.notes_appendix is True
+  assert '0–1 级' in sp.unavailable[2], sp.unavailable[2]
   assert sp.sections[4] == '工单多维结构分布' and sp.sections[6] == '风险识别与质量评估'
   assert 'structure' in _BRIEFS and 'guide' not in _BRIEFS
+  assert {c.key: c.title for c in sp.charts}['dc_level'] == '部门事件级别热力图'
   # 章节重映射：评分卡归 kpi 章、趋势 4、结构 5（含热力图）、时效 6
   sec = {c.key: c.section for c in sp.charts}
   assert sec['scorecard'] == 3 and sec['month_trend'] == 4 and sec['month_rates'] == 4
@@ -754,6 +795,8 @@ def test_event_yearly_spec_restructured():
   width_by_key = {c.key: c.width for c in sp.charts}
   assert width_by_key['level'] == '62%' == width_by_key['entry_lag_hist'], width_by_key
   assert '<th>事件级别</th><th>工单量</th>' not in ch5, ch5[:800]
+  assert '部门（最多 12 个）' in ch5, '热力图表注写部门'
+  assert '机房' not in ch5, ch5
   ch6 = html[html.index('id="sec-6"'):html.index('id="sec-7"')]
   assert '机房 × 事件级别' not in ch6, '热力图应移出处理时效章'
   assert '单个园区' in ch5, '无园区数据时给单园区说明'
@@ -763,6 +806,40 @@ def test_event_yearly_spec_restructured():
   # 附录不再重复术语说明
   app = html[html.index('id="sec-notes-appendix"'):]
   assert '术语说明' not in app
+
+
+def test_event_yearly_structure_dedup():
+  """年度结构章去重：不出「各专业总量」/重复园区表，级别时长表无单数/占比列。"""
+  sp = EVENT_YEARLY_SPEC
+  shift_row = {'项目': 'x', '本期': 5, '上期': 3, '本期占比': 100.0,
+               '上期占比': 60.0, '占比变化': 40.0, '增减': 2}
+  stats = {
+    'total': 5, 'window': {'period': 'yearly', 'scope': '全国各园区',
+                           'cur': ['2026-01-01', '2026-12-31'],
+                           'prev': ['2025-01-01', '2025-12-31']},
+    'accept': {}, 'kpi': {},
+    'level': [{'label': '3级', 'count': 5, 'pct': 100.0}],
+    'specialty': [{'label': '供配电', 'count': 5, 'pct': 100.0, 'prev': 3,
+                   'prev_pct': 60.0, 'delta_count': 2, 'delta_pp': 40.0}],
+    'park': [{'name': '廊坊园区', 'label': '廊坊园区', 'count': 5, 'prev': 3,
+              'pct': 100.0, 'prev_pct': 60.0, 'delta_count': 2, 'delta_pp': 40.0}],
+    'mix_shift': {'dims': {
+      '等级': [{**shift_row, '项目': '3级'}],
+      '专业': [{**shift_row, '项目': '供配电'}],
+      '园区': [{**shift_row, '项目': '廊坊园区'}],
+    }},
+    'level_duration': {'by_level': [
+      {'级别': '3级', '单数': 5, '占比': 100.0, 'P50分钟': 30.0,
+       'P90分钟': 90.0, '超时单数': 1, '超时率': 20.0}]},
+  }
+  html = build_html(stats, {}, {}, sp, set())
+  ch5 = html[html.index('id="sec-5"'):html.index('id="sec-6"')]
+  assert '各专业总量' not in ch5, ch5
+  assert '专业结构占比变化' in ch5 and '园区结构占比变化' in ch5, ch5
+  assert '同比幅度' not in ch5, '不再出旧园区表'
+  assert ('<th>事件级别</th><th>P50</th><th>P90</th><th>超时单数</th><th>超时率</th>'
+          in ch5), '级别时长表去掉单数/占比两列'
+  assert '<th>事件级别</th><th>单数</th>' not in ch5, ch5
 
 
 def main() -> int:

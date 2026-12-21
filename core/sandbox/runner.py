@@ -423,17 +423,22 @@ async def run_python(
     )
 
   run_start = time.monotonic()
+  # 脚本走 stdin 而不是 `-c wrapper`：Linux 单参数上限 128KB（MAX_ARG_STRLEN），
+  # 报告把 common.py + compute.py 拼进 wrapper 后中文按 3 字节算已超限（实测
+  # 2026-12-19 年度事件 compute 149KB → E2BIG「Argument list too long」）
   proc = await asyncio.create_subprocess_exec(
-    sys.executable, '-I', '-c', wrapper,
+    sys.executable, '-I', '-',
     cwd=cwd,
     env=child_env,
+    stdin=asyncio.subprocess.PIPE,
     stdout=asyncio.subprocess.PIPE,
     stderr=asyncio.subprocess.PIPE,
   )
 
   timed_out = False
   try:
-    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    stdout_b, stderr_b = await asyncio.wait_for(
+      proc.communicate(wrapper.encode('utf-8')), timeout=timeout)
   except asyncio.TimeoutError:
     timed_out = True
     proc.kill()

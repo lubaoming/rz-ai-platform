@@ -9,15 +9,16 @@
 2. 缺工单号 / 缺发生时间 → 不产键（不落表）；
 3. 口径归一：园区名/短名 → slug；空/全国 → `nationwide`；
 4. `is_reusable`：版本或覆盖指纹变了视为未命中；`unknown` 等非落表状态不可复用；
-   `no_alarm` 在 `recheck_after` 前每次重查、之后永久复用；
+   `no_alarm` 在 `recheck_after` 前每次重查、之后永久复用；`mismatch`（同秒候选
+   内容矛盾）永久复用；
 5. `build_decision`：临时状态不产文档；`no_alarm` 的重查时刻取
-   `max(now+30min, 发生时间+24h)`；
+   `max(now+30min, 发生时间+24h)`；`mismatch` 可落表且无重查时刻；
 6. `decision_view` 带出名称/部门（对话展示用）；
 7. 存储层读写失败 fail-open（`load`→{}、`query`→[]、`save` 不抛）。
 """
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from service.scheduled_task.report import alarm_decision as d
 
@@ -76,6 +77,26 @@ def test_is_reusable_version_and_fingerprint():
   assert d.is_reusable(_doc(coverage_fingerprint='旧范围'), _NOW) is False
   assert d.is_reusable(_doc(status='unknown'), _NOW) is False
   assert d.is_reusable(_doc(status='no_time'), _NOW) is False
+  assert d.is_reusable(_doc(status='mismatch'), _NOW) is True
+  # 旧版五园区之前（RULE_VERSION 2 / 仅廊坊指纹）的判定一律不复用
+  assert d.is_reusable(_doc(rule_version=2), _NOW) is False
+  # 旧版（v3 无内容矛盾校验）的 matched 错配不复用
+  assert d.is_reusable(_doc(rule_version=3), _NOW) is False
+  assert d.is_reusable(
+    _doc(coverage_fingerprint='廊坊A|廊坊B1M1|廊坊B1M2@2026-10-29'), _NOW) is False
+
+
+def test_coverage_constants():
+  assert d.RULE_VERSION == 4
+  assert d.COVERAGE_PARKS == ('廊坊', '平湖', '惠州', '佛山', '重庆')
+  assert d.COVERAGE_START == date(2026, 10, 29)
+  assert len(d.COVERAGE_CLUSTERS) == 12
+  assert d.COVERAGE_FINGERPRINT.startswith('廊坊A@2026-10-29|')
+  assert '惠州A2M2@2026-11-17' in d.COVERAGE_FINGERPRINT
+  assert '廊坊BM3' not in d.COVERAGE_FINGERPRINT
+  assert d.ALARM_COVERAGE['平湖'] == (
+    ('平湖A', date(2026, 11, 17)), ('平湖B', date(2026, 11, 18)),
+    ('平湖BM3M4', date(2026, 11, 18)))
 
 
 def test_no_alarm_recheck_window():
@@ -111,6 +132,12 @@ def test_build_decision_statuses():
   assert doc['point_sig'] == ['廊坊A', 'd1', 'P1']
   assert doc['recheck_after'] is None
   assert doc['decided_at'] == _NOW
+  # mismatch 可落表、永久复用（无重查时刻）
+  mismatch = d.build_decision(ticket_no='T1', occurrence_ts=_TS, scope='廊坊',
+                              status='mismatch', now=_NOW)
+  assert mismatch and mismatch['status'] == 'mismatch', mismatch
+  assert mismatch['recheck_after'] is None, mismatch
+  assert d.is_reusable(mismatch, _NOW) is True
 
 
 def test_build_decision_normalizes_scope():

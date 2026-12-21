@@ -180,9 +180,9 @@ def test_scorecard_dimensions_and_prev_baseline():
   sc = s['scorecard']
   assert [r['维度'] for r in sc['rows']] == \
          ['规模控制', '计划前瞻', '执行达成', '闭环质量', '高危管控', '数据规范'], sc
-  # 本期：单量 1→6 增幅扣到 0；提前期 P50=720 分档 85；按时率 75；
+  # 本期：单量 1→6 增幅 500% → 0.4×500=200 扣满 60 → 40；提前期 P50=720 分档 85；按时率 75；
   # 闭环 0.6*50+0.4*100=70；高危（取消/关闭屏蔽 3 单）50；数据规范 83.3
-  assert [r['本期'] for r in sc['rows']] == [0, 85, 75, 70, 50, 83.3], sc
+  assert [r['本期'] for r in sc['rows']] == [40, 85, 75, 70, 50, 83.3], sc
   assert [r['上一期'] for r in sc['rows']] == [100, 100, 100, 100, 0, 100], sc
   assert len(sc['cur']) == len(sc['prev']) == 6, sc
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc

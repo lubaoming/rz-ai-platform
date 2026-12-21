@@ -3,7 +3,8 @@
 四项均与对应告警技能逐字对齐（`skills/alarm_response_timeout` / `alarm_unclosed_order` /
 `alarm_premature_close` / `alarm_repeat`）。「告警响应超时」＝**重要及以上告警、本班次发生、
 超过 N 分钟仍未解除、且 N 分钟内没有建处置工单**（含事后补单 —— 工单晚到也说明当时超时了；
-5 分钟内解除的不计）。取数自己开 `DcimRepository` 连接、自己写 SQL —— **不改**
+5 分钟内解除的不计）。四项均排除屏蔽告警（`shield_alarm IS TRUE`；NULL=老数据未上报照旧计入）。
+取数自己开 `DcimRepository` 连接、自己写 SQL —— **不改**
 `service/dcim_ingest/repository.py` 的既有查询（那是对话工具的取数口径，给它加过滤参数
 会把技能口径搅乱）。
 
@@ -83,7 +84,7 @@ COLUMNS: dict[str, tuple[str, ...]] = {
   ),
   'premature_close': (
     '序号', '工单号', '园区', '空间', '设备', '测点', '级别', '告警内容', '告警时间',
-    '关单时间', '处理时长(分钟)', '处理人', '处理结果', '当前告警状态', '告警已持续(分钟)',
+    '关单时间', '处理时长', '处理人', '处理结果', '当前告警状态', '告警已持续(分钟)',
   ),
   # 前 14 列与值守台账《数据中心处置不合规统计表》的「重复告警」sheet 逐字对齐
   # （运维要能把这张表直接抄进周报）；「问题是否解决/解决办法/填报人」是人工填报列，
@@ -94,6 +95,9 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     '填报人', '首次时间', '跨度(分钟)',
   ),
 }
+
+# 页面列表读侧隐藏的列：人工填报列、无统计逻辑（恒空），xlsx 保留以对齐值守台账
+LIST_HIDDEN_COLUMNS: tuple[str, ...] = ('问题是否解决', '解决办法', '填报人')
 
 _LEVEL_LABELS = {1: '提示', 2: '一般', 3: '重要', 4: '紧急'}
 _ALARM_STATUS_LABELS = {'1': '触发', '2': '刷新', '3': '恢复'}
@@ -187,6 +191,20 @@ def _minutes(start_s, end_s, digits: int = 1):
   return round((b - a) / 60, digits)
 
 
+def _duration_text(start_s, end_s) -> str:
+  """处理时长文案：不足 1 分钟写秒（`45秒`），否则写分钟（`20分钟`/`5.5分钟`）；无效或倒挂留空。"""
+  try:
+    a, b = int(start_s), int(end_s)
+  except (TypeError, ValueError):
+    return ''
+  if a <= 0 or b <= 0 or b < a:
+    return ''
+  sec = b - a
+  if sec < 60:
+    return f'{sec}秒'
+  return f'{round(sec / 60, 1):g}分钟'
+
+
 def _text(value) -> str:
   return '' if value is None else str(value).strip()
 
@@ -230,6 +248,8 @@ _RESPONSE_TIMEOUT_SQL = (
   '     ORDER BY o2.response_time'
   '     LIMIT 1) o ON TRUE'
   ' WHERE NOT a.is_deleted'
+  # 屏蔽告警（shieldAlarm=true）不计入；NULL＝老数据未上报，照旧计入
+  '   AND a.shield_alarm IS NOT TRUE'
   '   AND a.alarm_level >= 3'
   # 仍未解除（刷新态 2 也算在跑）；alarm_time <= now-N 分钟
   "   AND a.status <> '3'"
@@ -295,6 +315,7 @@ _UNCLOSED_ORDER_SQL = (
   '  LEFT JOIN dcim_alarms a ON a.cluster = o.cluster AND a.guid = o.event_log_id'
   '  LEFT JOIN dcim_spaces s ON s.cluster = o.cluster AND s.guid = o.space_guid'
   ' WHERE NOT o.is_deleted AND o.status = 1'
+  '   AND a.shield_alarm IS NOT TRUE'
   '   AND o.response_time >= %s AND o.response_time < %s'
   ' ORDER BY o.cluster, o.response_time'
 )
@@ -339,6 +360,7 @@ _PREMATURE_CLOSE_SQL = (
   '  JOIN dcim_alarms a ON a.cluster = o.cluster AND a.guid = o.event_log_id'
   '  LEFT JOIN dcim_spaces s ON s.cluster = o.cluster AND s.guid = o.space_guid'
   " WHERE NOT o.is_deleted AND o.status = 2 AND a.status IN ('1', '2')"
+  '   AND a.shield_alarm IS NOT TRUE'
   '   AND o.end_time >= %s AND o.end_time < %s'
   ' ORDER BY o.cluster, o.end_time'
 )
@@ -359,7 +381,7 @@ def premature_close(start_s: int, end_s: int, now_s: int | None = None) -> list[
       '告警内容': _text(r.get('content')),
       '告警时间': fmt_ts(r.get('alarm_time')),
       '关单时间': fmt_ts(r.get('end_time')),
-      '处理时长(分钟)': _minutes(r.get('start_time'), r.get('end_time')),
+      '处理时长': _duration_text(r.get('start_time'), r.get('end_time')),
       '处理人': _text(r.get('handler')),
       '处理结果': _RESULT_LABELS.get(r.get('process_result'), ''),
       '当前告警状态': _ALARM_STATUS_LABELS.get(_text(r.get('alarm_status')), ''),
@@ -395,6 +417,7 @@ _REPEAT_SQL = (
   '  LEFT JOIN dcim_alarm_orders o'
   '         ON o.cluster = a.cluster AND o.event_log_id = a.guid AND NOT o.is_deleted'
   ' WHERE NOT a.is_deleted AND a.alarm_level >= 3'
+  '   AND a.shield_alarm IS NOT TRUE'
   '   AND a.alarm_time >= %s AND a.alarm_time < %s'
   ' GROUP BY day, a.cluster, a.space_guid,'
   "          COALESCE(NULLIF(a.point_guid, ''), a.point_name), a.content"

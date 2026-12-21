@@ -35,8 +35,8 @@ export interface ReportPreset {
   space_label: string;    // 全国 / 廊坊园区（园区级显示具体园区名）
   park: string;           // nationwide 或园区短名
   park_label: string;
-  period: 'weekly' | 'monthly';
-  period_label: string;   // 每周 / 每月
+  period: 'weekly' | 'monthly' | 'yearly';
+  period_label: string;   // 每周 / 每月 / 每年
   task_id: string;        // 对应的系统任务（未初始化时为空串）
   enabled: boolean;
   next_run_at: string | null;

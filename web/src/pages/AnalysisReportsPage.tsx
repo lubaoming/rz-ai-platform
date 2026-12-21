@@ -27,9 +27,9 @@ const TICKET_OPTS: Opt[] = [
 // 空间与园区合并成一个下拉（两者本是同一维度的两级，后端也是两个参数各自过滤）。
 // 值的编码：'' 全部空间 | 'nationwide' 全国 | 'by_park' 各园区（聚合） | 'park:<slug>' 具体园区
 const PARK_PREFIX = 'park:';
-const PERIOD_OPTS: Opt[] = [
+// 「每年」由后端实际下发的预设决定（年度报告默认不上，见 SCHEDULED_TASK_REPORT_YEARLY_ENABLED）
+const BASE_PERIOD_OPTS: Opt[] = [
   { value: '', label: '全部周期' }, { value: 'weekly', label: '每周' }, { value: 'monthly', label: '每月' },
-  { value: 'yearly', label: '每年' },
 ];
 const DAYS_OPTS: Opt[] = [
   { value: 0, label: '全部时间' }, { value: 30, label: '近 1 个月' },
@@ -329,7 +329,10 @@ export default function AnalysisReportsPage() {
           <FilterSelect icon={Layers} ariaLabel="按空间筛选" value={spaceValue}
             options={spaceOptions} onChange={onSpaceChange} />
           <FilterSelect icon={CalendarRange} ariaLabel="按周期筛选" value={filter.period}
-            options={PERIOD_OPTS} onChange={(v) => setFilter({ ...filter, period: String(v) })} />
+            options={presets.some((p) => p.period === 'yearly')
+              ? [...BASE_PERIOD_OPTS, { value: 'yearly', label: '每年' }]
+              : BASE_PERIOD_OPTS}
+            onChange={(v) => setFilter({ ...filter, period: String(v) })} />
           <FilterSelect icon={Clock} ariaLabel="按时间范围筛选" value={filter.days}
             options={DAYS_OPTS} onChange={(v) => setFilter({ ...filter, days: Number(v) })} />
         </div>

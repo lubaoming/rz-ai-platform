@@ -45,7 +45,16 @@
 
 `evaluate()` 返回行结构（`rows`，供解读层当依据）、逐句 `sentences` 与拼好的 `summary`。
 纯标准库，服务端与单测都能直接调用。
+
+**年度事件报告（2026-12-19）改「信号驱动」**：上面的严格门槛会把"浮动的指标只要有真实改善
+趋势"一律挡掉（用户：「都不达标说明你的优势角度有问题」）。仅 `yearly + ticket=='event'` 时
+改由 `_year_signals()` 产出**真实的改善信号**（高等级占比同比下降 / 园区分布更均衡 /
+验收超时率持续回落 / 业务影响可控 / 驳回率可控 / 建单及时），每条只有数据真
+支持才出、不要求全部达标；这些信号同时作为 `rows` 下发给解读层，核心优势正文由 LLM 据此
+润色（`narrate` 的 `核心优势` 字段），这里的句子是 LLM 失败时的兜底。其余周期与工单逐字不变。
 """
+
+from service.scheduled_task.report import year_points
 
 _MIN_SCORE = 80
 _MIN_SHORT_PCT = 70
@@ -54,8 +63,10 @@ _MIN_SPECIFIC_PCT = 60
 _MAX_SCORE_ROWS = 2
 _MAX_SENTENCES = 5
 # 年度报告一年一次：除 11 类通用句外再补 4 类年度专属句（月度节奏/季度走势/结构迁移/长期反复），
-# 上限提到 8 句（周报/月报仍 5 句，逐字不变）
+# 上限提到 8 句（周报/月报仍 5 句，逐字不变）。年度专属句只写正面结论，不达标不出句。
 _MAX_SENTENCES_YEARLY = 8
+# 年度结构稳定性线：各维度主导项占比同比变化 ≤10 个百分点才算「结构保持稳定」
+_MAX_MIX_STABLE_PP = 10.0
 # 「规模控制」是单量方向的分数化表达，与「单量规模」同源，重复列等于同一个成绩说两遍
 _SKIP_DIMS = ('规模控制',)
 _EFFICIENCY_DIMS = ('响应时效', '处理时效')   # 事件用前者，故障/问题等用后者
@@ -75,6 +86,7 @@ _MAX_REPEAT = 10           # 故障/问题重复占比：≥20 高 / 10–20 中
 _MAX_EMERGENCY = 10        # 紧急变更占比：≥20 高 / 10–20 中
 _MAX_ENTRY_LAG = 8         # 录入滞后 / 建单延迟 P90（小时）：≥24 高 / 8–24 中
 _MAX_HIGH_LEVEL = 20       # 1–2 级占比：**平台经验线**，risks 无对应项
+_MIN_TIMEOUT_DROP_PP = 2.0  # 验收超时率峰值→末月回落 ≥2 个百分点视为持续回落信号
 
 
 def _num(value):
@@ -301,6 +313,11 @@ def _say_high_level(stats: dict, spec) -> str:
     return ''
   noun, unit = ('事件', getattr(spec, 'count_unit', '起')) if ticket == 'event' \
     else ('故障', getattr(spec, 'count_unit', '起'))
+  if _is_yearly(stats, spec):
+    if not high:
+      return f'全年未出现 1–2 级高等级{noun}（{_t(total)} {unit}均在 3–4 级），等级结构良好'
+    return (f'1–2 级{noun} {_t(high)} {unit}（{_t(pct)}%），'
+            f'低于 {_MAX_HIGH_LEVEL}% 关注线，高等级{noun}占比可控')
   if not high:
     return f'本期未出现 1–2 级高等级{noun}（{_t(total)} {unit}均在 3–4 级）'
   return f'1–2 级{noun} {_t(high)} {unit}（{_t(pct)}%），仍以 3–4 级为主'
@@ -324,7 +341,7 @@ def _say_repeat(stats: dict, spec) -> str:
   return f'{noun}涉及 {_t(n)} 单（{_t(rate)}%），同一项反复出现的不多'
 
 
-def _say_norm(stats: dict, skip_dims: tuple[str, ...] = ()) -> str:
+def _say_norm(stats: dict, skip_dims: tuple[str, ...] = (), yearly: bool = False) -> str:
   """规范：驳回率低或质量维度达 80 分。
 
   **有驳回率时「处置质量」不参与判定**：它就是 `100 − 驳回率`，它的 80 分线等于驳回率
@@ -337,7 +354,8 @@ def _say_norm(stats: dict, skip_dims: tuple[str, ...] = ()) -> str:
   reject = _num((stats.get('quality') or {}).get('reject_rate'))
   has_reject = reject is not None
   if has_reject and reject < _MIN_REJECT:
-    parts.append(f'驳回率 {_t(reject)}%')
+    parts.append(f'驳回率 {_t(reject)}%（低于 {_MIN_REJECT}% 关注线）' if yearly
+                 else f'驳回率 {_t(reject)}%')
   skip = tuple(_REJECT_MIRROR_DIMS if has_reject else ()) + tuple(
     d for d in _QUALITY_DIMS if d in skip_dims)
   parts += [f'{d} {_t(scores[d])} 分' for d in _QUALITY_DIMS
@@ -404,31 +422,8 @@ def _is_yearly(stats: dict, spec) -> bool:
           or (stats.get('window') or {}).get('period') == 'yearly')
 
 
-def _say_year_months(stats: dict, spec) -> str:
-  """全年月度节奏：峰值月 / 谷值月 / 零单月（仅年度报告，读 `month_series`）。"""
-  ms = stats.get('month_series') or {}
-  peaks, troughs = ms.get('peaks') or [], ms.get('troughs') or []
-  zero = [str(z) for z in (ms.get('zero_months') or [])]
-  if not peaks or not troughs:
-    if zero:
-      return f'全年有 {len(zero)} 个月零单（{"、".join(zero)}）'
-    return ''
-  unit = getattr(spec, 'count_unit', '起')
-
-  def _extreme(rows: list[dict]) -> str:
-    labels = '、'.join(str(r.get('label') or '') for r in rows)
-    count = rows[0].get('count')
-    if len(rows) > 1:
-      return f'{labels}并列 {_t(count)} {unit}'
-    return f'{labels} {_t(count)} {unit}'
-
-  tail = f'，另有 {len(zero)} 个月零单（{"、".join(zero)}）' if zero else ''
-  return (f'全年月度分布有明显起伏，峰值 {_extreme(peaks)}，'
-          f'谷值 {_extreme(troughs)}{tail}')
-
-
 def _say_year_quarters(stats: dict, spec) -> str:
-  """季度走势：单量最高 / 最低季度（仅年度报告，读 `quarter_series`）。"""
+  """季度均衡：各季度单量相同才出正面句，有起落不出（仅年度报告）。"""
   qs = stats.get('quarter_series') or {}
   labels = [str(x) for x in (qs.get('labels') or [])]
   raw = qs.get('cur') or []
@@ -439,52 +434,25 @@ def _say_year_quarters(stats: dict, spec) -> str:
     return ''
   hi, lo = max(cur), min(cur)
   unit = getattr(spec, 'count_unit', '起')
-  if hi == lo:
-    return f'{len(labels)} 个季度单量均衡，各季度均为 {hi} {unit}'
-  best = [lbl for lbl, n in zip(labels, cur) if n == hi]
-  worst = [lbl for lbl, n in zip(labels, cur) if n == lo]
-  return (f'季度走势上 {"、".join(best)} 最高（{hi} {unit}），'
-          f'{"、".join(worst)} 最低（{lo} {unit}）')
-
-
-def _signed_pp(value) -> str:
-  """带符号百分点变化：「+2.5」「-6.7」（整数值不带小数，负零归 0）。"""
-  num = round(float(value), 1)
-  if num == 0:
-    num = 0.0
-  text = f'{num:+.1f}'
-  if text.endswith('.0'):
-    text = text[:-2]
-  return text
+  if hi != lo:
+    return ''
+  return f'{len(labels)} 个季度单量均衡，各季度均为 {hi} {unit}'
 
 
 def _say_year_mix(stats: dict, spec) -> str:
-  """结构迁移：占比较去年变化最大（增/减各取一项）的维度项目（仅年度报告，读 `mix_shift`）。"""
+  """结构稳定：各维度主导项占比同比变化均在 10 个百分点以内才出句（仅年度报告）。"""
   movers = [m for m in ((stats.get('mix_shift') or {}).get('movers') or [])
             if m.get('占比变化') is not None and _num(m.get('占比变化')) is not None]
   if not movers:
     return ''
-  up = max(movers, key=lambda m: _num(m.get('占比变化')))
-  down = min(movers, key=lambda m: _num(m.get('占比变化')))
-
-  def _text(row: dict, word: str) -> str:
-    return (f'{row.get("维度", "")}「{row.get("项目", "")}」占比{word}最多'
-            f'（{_signed_pp(row["占比变化"])} 个百分点，'
-            f'本期 {_t(_num(row.get("本期占比")) or 0)}%／'
-            f'去年 {_t(_num(row.get("上期占比")) or 0)}%）')
-
-  parts = []
-  if _num(up.get('占比变化')) > 0:
-    parts.append(_text(up, '提升'))
-  if _num(down.get('占比变化')) < 0 and down is not up:
-    parts.append(_text(down, '下降'))
-  if not parts:
+  if not all(abs(_num(m.get('占比变化'))) <= _MAX_MIX_STABLE_PP for m in movers):
     return ''
-  return '结构上，' + '；'.join(parts)
+  return (f'结构保持稳定，各维度主导项占比同比变化均在 '
+          f'{_t(_MAX_MIX_STABLE_PP)} 个百分点以内')
 
 
 def _say_year_repeat(stats: dict, spec) -> str:
-  """长期反复：跨月 ≥3 个月的重复类目数量与最突出类目（仅年度报告，读 `year_repeat`）。"""
+  """长期反复：只保留「全年 0 类跨月反复」的正面句，有长期反复类目则不出（仅年度报告）。"""
   yr = stats.get('year_repeat') or {}
   if not yr:
     return ''
@@ -492,47 +460,226 @@ def _say_year_repeat(stats: dict, spec) -> str:
   n = _num(yr.get('long_term_n'))
   if n is None:
     n = len(lt)
-  if not lt:
-    if not n:
-      return '全年未出现跨月长期反复的重复类目（跨月 ≥3 个月且全年 ≥3 次的类目为 0 类）'
+  if lt or n:
     return ''
-  top = lt[0]
+  return '全年未出现跨月长期反复的重复类目（跨月 ≥3 个月且全年 ≥3 次的类目为 0 类）'
+
+
+def _month_label(labels: list[str], idx) -> str:
+  if idx is not None and 0 <= idx < len(labels):
+    return labels[idx]
+  return f'{int(idx) + 1}月' if idx is not None else ''
+
+
+def _prev_high_level_pct(stats: dict) -> float | None:
+  """去年 1–2 级事件占比合计（取 `mix_shift.dims['等级']` 的 `上期占比` 求和）。"""
+  rows = ((stats.get('mix_shift') or {}).get('dims') or {}).get('等级')
+  if not isinstance(rows, list) or not rows:
+    return None
+  total = 0.0
+  seen = False
+  for r in rows:
+    label = str(r.get('项目') or '')
+    if not label.endswith('级'):
+      continue
+    try:
+      lv = int(label[:-1])
+    except ValueError:
+      continue
+    prev = _num(r.get('上期占比'))
+    if prev is None:
+      return None
+    seen = True
+    if lv <= 2:
+      total += prev
+  return round(total, 1) if seen else None
+
+
+def _sig_high_level(stats: dict, spec) -> dict | None:
+  """高等级占比：≤20% 且低于去年（同比改善即可，不要求去年也达标）。"""
+  split = _level_split(stats)
+  if split is None:
+    return None
+  high, total = split
+  if not high:
+    return None
+  pct = round(high / total * 100, 1)
+  prev_pct = _prev_high_level_pct(stats)
+  if prev_pct is None or pct > _MAX_HIGH_LEVEL or pct >= prev_pct:
+    return None
+  diff = round(prev_pct - pct, 1)
   unit = getattr(spec, 'count_unit', '起')
-  tail = ''
-  share = _num(yr.get('top10_share'))
-  if share is not None and (_num(yr.get('class_n')) or 0) > 10:
-    tail = f'，重复类目 Top10 合计占全年单量 {_t(share)}%'
-  return (f'全年跨月反复（≥3 个月）的重复类目 {_t(n)} 类，'
-          f'最突出的是「{top.get("name", "")}」'
-          f'（{_t(top.get("count"))} {unit}，跨 {_t(top.get("months"))} 个月）{tail}')
+  head = f'1–2 级事件 {_t(high)} {unit}（{_t(pct)}%）'
+  display = f'{head}，较去年（{_t(prev_pct)}%）下降 {_t(diff)} 个百分点'
+  sentence = (f'{head}，较去年（{_t(prev_pct)}%）下降 {_t(diff)} 个百分点，'
+              f'低于 {_MAX_HIGH_LEVEL}% 关注线，高等级事件占比可控，'
+              f'表明高等级事件的源头管控与早期处置保持在较好水平')
+  basis = (f'1–2 级事件占比 {_t(pct)}% ≤{_MAX_HIGH_LEVEL}% 关注线，'
+           f'且低于去年 {_t(prev_pct)}%')
+  return {'亮点项': '高等级占比', '本期表现': display, '数据依据': basis, '句子': sentence}
+
+
+def _sig_park_balance(stats: dict) -> dict | None:
+  """园区分布更均衡：最大园区占比低于去年（各园区占比来自结构占比迁移）。"""
+  rows = ((stats.get('mix_shift') or {}).get('dims') or {}).get('园区')
+  if not isinstance(rows, list) or len(rows) < 2:
+    return None
+  cur_vals, prev_vals = [], []
+  for r in rows:
+    cur, prev = _num(r.get('本期占比')), _num(r.get('上期占比'))
+    if cur is None or prev is None:
+      return None
+    cur_vals.append(cur)
+    prev_vals.append(prev)
+  cur_max, prev_max = max(cur_vals), max(prev_vals)
+  if cur_max >= prev_max:
+    return None
+  diff = round(prev_max - cur_max, 1)
+  head = (f'事件分布于 {len(rows)} 个园区，最大园区占比由去年 {_t(prev_max)}% '
+          f'降至 {_t(cur_max)}%')
+  sentence = (f'{head}（下降 {_t(diff)} 个百分点），分布更均衡，'
+              f'事件未过度集中于单一园区，各园区处置能力趋于均衡')
+  basis = (f'各园区占比（结构占比迁移）：本年最高 {_t(cur_max)}% '
+           f'低于去年最高 {_t(prev_max)}%')
+  return {'亮点项': '园区分布', '本期表现': head, '数据依据': basis, '句子': sentence}
+
+
+def _sig_timeout_trend(stats: dict) -> dict | None:
+  """验收超时率持续回落：峰值→末月回落 ≥2 个百分点，或存在 ≥3 个月连续下降段。"""
+  ms = stats.get('month_series') or {}
+  vals = (ms.get('rates') or {}).get('验收超时率')
+  if not vals:
+    return None
+  st = year_points.rate_stats(vals)
+  if st['max_val'] is None or st['last_val'] is None:
+    return None
+  labels = [str(x) for x in (ms.get('labels') or [])]
+  drop = round(st['max_val'] - st['last_val'], 1)
+  decline = st.get('decline')
+  if drop < _MIN_TIMEOUT_DROP_PP and not decline:
+    return None
+  peak_lbl = _month_label(labels, st['max_idx'])
+  last_lbl = _month_label(labels, st['last_idx'])
+  avg = _num((stats.get('quality') or {}).get('timeout_rate'))
+  if drop >= _MIN_TIMEOUT_DROP_PP:
+    core = (f'验收超时率自 {peak_lbl} {_t(st["max_val"])}% 回落至 '
+            f'{last_lbl} {_t(st["last_val"])}%（下降 {_t(drop)} 个百分点）')
+  else:
+    core = ''
+  if decline:
+    s, e, a, b = decline
+    k = e - s + 1
+    seg = (f'{_month_label(labels, s)} {_t(a)}% → {_month_label(labels, e)} '
+           f'{_t(b)}% 连续 {k} 个月下降')
+    if core:
+      sentence = f'{core}，其中 {seg}'
+    else:
+      core = f'验收超时率 {seg}'
+      sentence = core
+  else:
+    sentence = core
+  if avg is not None:
+    display = f'{core}，全年 {_t(avg)}% 仍处高位'
+    sentence += (f'，说明验收环节时效管控已有改善；'
+                 f'全年 {_t(avg)}% 仍处高位，需持续巩固')
+  else:
+    display = core
+  basis = (f'验收超时率月度序列峰值 {_t(st["max_val"])}%、末月 '
+           f'{_t(st["last_val"])}%')
+  if decline:
+    basis += f'，最长连续下降 {decline[1] - decline[0] + 1} 个月'
+  return {'亮点项': '验收超时率', '本期表现': display, '数据依据': basis,
+          '句子': sentence}
+
+
+def _sig_impact(details: dict | None) -> dict | None:
+  row = _impact(details)
+  if not row:
+    return None
+  return {**row, '句子': f'{row["本期表现"]}，诊断、通报与现场处置及时，业务影响控制良好'}
+
+
+def _sig_norm(stats: dict) -> dict | None:
+  """驳回率可控：<10% 关注线（与风险章中风险线同源）。"""
+  reject = _num((stats.get('quality') or {}).get('reject_rate'))
+  if reject is None or reject >= _MIN_REJECT:
+    return None
+  sentence = _say_norm(stats, yearly=True)
+  if not sentence:
+    return None
+  sentence += '，工单填报与处置流程规范性保持良好'
+  display = f'驳回率 {_t(reject)}%（低于 {_MIN_REJECT}% 关注线）'
+  basis = f'驳回率 <{_MIN_REJECT}% 视为处置规范（与质量与风险章中风险线同源）'
+  return {'亮点项': '处置规范', '本期表现': display, '数据依据': basis, '句子': sentence}
+
+
+def _sig_entry_lag(stats: dict, spec) -> dict | None:
+  sentence = _say_entry_lag(stats, spec)
+  if not sentence:
+    return None
+  p90 = _num((stats.get('entry_lag') or {}).get('p90'))
+  if p90 is None:
+    return None
+  basis = f'建单延迟 P90 <{_MAX_ENTRY_LAG} 小时视为建单及时（与质量与风险章中风险线同源）'
+  return {'亮点项': '建单及时', '本期表现': f'建单延迟 P90 {_t(p90)} 小时',
+          '数据依据': basis, '句子': sentence}
+
+
+def _year_signals(stats: dict, details: dict | None, spec) -> list[dict]:
+  """年度事件报告的「真实改善信号」列表（其它周期/工单恒空，保证行为逐字不变）。"""
+  if not (_is_yearly(stats, spec) and getattr(spec, 'ticket', '') == 'event'):
+    return []
+  sigs = [
+    _sig_high_level(stats, spec),
+    _sig_park_balance(stats),
+    _sig_timeout_trend(stats),
+    _sig_impact(details),
+    _sig_norm(stats),
+    _sig_entry_lag(stats, spec),
+  ]
+  return [s for s in sigs if s]
+
+
+def _active_signals(stats: dict, details: dict | None, spec) -> list[dict]:
+  """`_year_signals` 再套风险总句过滤（rows 与 sentences 共用，口径一致）。"""
+  signals = _year_signals(stats, details, spec)
+  if _say_risk(details):
+    # 风险总句命中时率值类信号与率值类通用句一样跳过（同一件事不说两遍）
+    signals = [s for s in signals if s.get('亮点项') not in ('处置规范', '建单及时')]
+  return signals
 
 
 def _sentences(stats: dict, details: dict | None, spec) -> list[str]:
   """按固定顺序拼句，去重后截到上限（周报/月报 5 句，年度 8 句）。"""
+  yearly = _is_yearly(stats, spec)
   risk = _say_risk(details)
   closed = '' if risk else _say_closed(stats, spec)
+  signals = _active_signals(stats, details, spec)
+  covered = {s.get('亮点项') for s in signals}
   seq = [
     _say_volume(stats, spec),
     risk,
-    _say_efficiency(stats, details),
+    '' if '业务影响' in covered else _say_efficiency(stats, details),
     closed,
     '' if risk else _say_on_time(stats, spec),
-    _say_high_level(stats, spec),
+    '' if '高等级占比' in covered else _say_high_level(stats, spec),
     '' if risk else _say_repeat(stats, spec),
-    '' if risk else _say_norm(stats, ('闭环质量',) if closed else ()),
+    '' if (risk or '处置规范' in covered)
+    else _say_norm(stats, ('闭环质量',) if closed else (), yearly=yearly),
     '' if risk else _say_emergency(stats, spec),
-    '' if risk else _say_entry_lag(stats, spec),
+    '' if (risk or '建单及时' in covered) else _say_entry_lag(stats, spec),
     _say_detail_fill(details),
   ]
-  yearly = _is_yearly(stats, spec)
   if yearly:
-    # 年度专属 4 类（不是率值句，risk 命中时也保留）
+    # 年度专属 3 类（不是率值句，risk 命中时也保留）
     seq += [
-      _say_year_months(stats, spec),
       _say_year_quarters(stats, spec),
       _say_year_mix(stats, spec),
       _say_year_repeat(stats, spec),
     ]
+  sig_seq = [s['句子'] for s in signals if s.get('句子')]
+  if sig_seq:
+    seq = [seq[0], *sig_seq, *seq[1:]]
   limit = _MAX_SENTENCES_YEARLY if yearly else _MAX_SENTENCES
   return [s for s in seq if s][:limit]
 
@@ -542,9 +689,14 @@ def evaluate(stats: dict, details: dict | None, spec) -> dict:
 
   无达标信号时 `rows` 为空、`sentences` 为空列表、`summary` 为空串。
   行序固定（规模 → 影响 → 评分），最多 3 行 —— 亮点是结论摘要，不是把每个指标都夸一遍。
+  年度事件改由 `_year_signals` 生成 rows（每条一个改善信号）。
   """
   stats = stats or {}
-  rows = [r for r in (_volume(stats, spec), _impact(details), _scorecard(stats)) if r]
+  signals = _active_signals(stats, details, spec)
+  if signals:
+    rows = [_row(s['亮点项'], s['本期表现'], s['数据依据']) for s in signals]
+  else:
+    rows = [r for r in (_volume(stats, spec), _impact(details), _scorecard(stats)) if r]
   sentences = _sentences(stats, details, spec)
   if _is_yearly(stats, spec):
     # 年度措辞只改显示文本（'本期表现' 键名不动，见 `_row`），周报/月报原样不变

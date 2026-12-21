@@ -115,7 +115,8 @@ def _rows_for(key: str, n: int, window: dict, rng: random.Random) -> list[dict]:
       rows.append({
         '序号': i, '工单号': order_no, **base,
         '告警时间': alarm_at, '关单时间': _at(rng, start, end),
-        '处理时长(分钟)': round(rng.uniform(3, 90), 1),
+        '处理时长': (f'{rng.randrange(15, 59)}秒' if rng.random() < 0.25
+                   else f'{round(rng.uniform(1, 90), 1):g}分钟'),
         '处理人': people['处理人'],
         '处理结果': rng.choice(['确认告警', '已恢复正常']),
         '当前告警状态': rng.choice(['触发', '刷新']),

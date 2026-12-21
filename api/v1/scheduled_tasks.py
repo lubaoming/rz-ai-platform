@@ -74,61 +74,20 @@ async def list_notifications(request: Request, limit: int = Query(20, le=50)):
 # scheduled_task:manage），并且**不做按人隔离**——数据本身就是公司全部门的公共口径。
 # 注意：必须声明在 `/{task_id}` 之前，否则会被路径参数吃掉。
 
-async def _preset_tasks(*, include_disabled: bool = True) -> dict[str, dict]:
-  """预设 key → 对应的系统任务文档（**从库里取**：园区是运行时数据，不能再对着代码常量查）。
+from service.scheduled_task import report_views
 
-  `include_disabled` 默认 **True**：停用只停「生成」（cron 不再触发），**历史 run 仍需
-  出现在报告页列表**（2026-11-30 用户要求：旧「变更工单」报告不能从列表消失）。停用的
-  预设不进「执行清单」（`presets` 数组），但通过 `keys → task_ids` 让历史产出照常列出。
-  """
-  from config.mongodb_conn import mongodb_manager
-  from service.scheduled_task import report_templates as report_tpl
-  from service.scheduled_task.repository import SYSTEM_USER_ID, TASKS_COLLECTION
-
-  query: dict = {
-    'created_by': SYSTEM_USER_ID,
-    'template_id': {'$nin': [None, '']},
-  }
-  if not include_disabled:
-    query['enabled'] = True
-  cursor = mongodb_manager.db[TASKS_COLLECTION].find(query)
-  out: dict[str, dict] = {}
-  best: dict[str, tuple[int, object]] = {}
-  async for d in cursor:
-    key = d.get('template_id', '')
-    if not report_tpl.is_preset_key(key):
-      continue
-    # 同一 key 多文档（历史 4-worker 并发 ensure 竞态遗留）时**确定性**选一条：
-    # 启用优先、再 `_id` 升序取最早。与调度器口径一致——`get_due_tasks()` 只跑 enabled，
-    # `disable_duplicate_system_tasks()`/`enable_system_tasks()` 也都保留「最早启用」那条。
-    # 旧的「无排序 find + 后写覆盖」会取到不确定的那条（有时是停用副本），按它的 task_id
-    # 过滤 run 就看不到调度器实际跑出来的报告（2026-12 W50 全国/佛山/惠州/重庆故障周报即此因）。
-    rank = (0 if d.get('enabled') else 1, d.get('_id'))
-    if key not in best or rank < best[key]:
-      best[key] = rank
-      out[key] = d
-  return out
+# 共享件（内部接口与对外集成接口逐字一致，实现见 report_views）
+_preset_tasks = report_views.preset_tasks
+_teaser = report_views.teaser
+_download_name = report_views.download_name
 
 
-def _teaser(final_reply: str, limit: int = 110) -> str:
-  """从运行记录里取**一句摘要预览**，给列表当 excerpt。
-
-  列表**不能**回 `final_reply` 原文（整轮过程文本、动辄数 KB）。但一个只有元信息的目录
-  读起来像日志 —— 调研过的"期刊/归档"类列表（newsletter archive、issue index）里，
-  **每一条都带一句 one-line excerpt**，这是它们能扫视的关键。所以只取一句：
-
-  优先取**要点行**（`-`/`•` 开头）—— 报告工作流写入的第一条执行摘要信息量最大；
-  没有要点时退回第一条非抬头行（跳过「《…》已生成（…）」这种样板句），仍取不到就留空。
-  """
-  clean = re.sub(r'<file\b[^>]*/>', '', final_reply or '')
-  lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
-  for ln in lines:
-    if ln[0] in '-•·*':
-      return ln.lstrip('-•·* ').strip()[:limit]
-  for ln in lines:
-    if not ln.startswith('《') and not ln.startswith('完整报告'):
-      return ln[:limit]
-  return ''
+async def _preset_run_or_404(run_id: str):
+  """取预设报告的某次运行；不属于任何预设任务的 run 一律 404（防止拿它读用户任务的记录）。"""
+  try:
+    return await report_views.preset_run_or_404(run_id)
+  except LookupError:
+    raise HTTPException(404, '运行记录不存在')
 
 
 @router.get('/presets')
@@ -148,116 +107,12 @@ async def list_report_presets(
   产出项**只回元信息**（期号/时间/状态/产物…），**不回 `final_reply`** ——
   那是整轮过程文本、且动辄数 KB，列表用不上（详情看产物 PDF）。
   """
-  from datetime import datetime, timedelta, timezone
-
-  from models.scheduled_task import _ensure_utc
-  from service.scheduled_task import report_templates as report_tpl
-
-  tasks = await _preset_tasks()   # 含已停用预设：历史产出仍列出（见该函数说明）
-  # 预设清单**由库驱动**（园区是运行时发现的）；筛选（类型/园区/空间/周期）同时作用于清单与产出
-  presets = []
-  keys: list[str] = []
-  meta_by_key: dict[str, dict] = {}      # 顺带留给下面给产出补「工单类型/空间」用
-  for key, task in sorted(tasks.items()):
-    meta = report_tpl.preset_meta(key, task.get('name', ''))
-    if not meta:
-      continue
-    if meta['ticket_type'] == 'supplier':
-      continue   # 供应商服务工单不出报告、历史也不进列表（与前端过滤一致）
-    meta_by_key[key] = meta
-    if ticket_type and meta['ticket_type'] not in report_tpl.ticket_type_ids(ticket_type):
-      continue
-    if space and meta['space'] != space:
-      continue
-    if period and meta['period'] != period:
-      continue
-    if park and meta['park'] != park:
-      continue
-    keys.append(key)               # 含已停用的 key：下面 task_ids 据此把历史 run 也查出来
-    if not task.get('enabled'):
-      continue                     # 已停用预设不进「执行清单」，但历史 run 仍列出
-    presets.append({
-      **meta,
-      'task_id': task.get('task_id', ''),
-      'enabled': bool(task.get('enabled')),
-      # Mongo 里是 naive UTC：不补时区，前端 new Date() 会按本地时间解析 → 显示差 8 小时
-      'next_run_at': _ensure_utc(task.get('next_run_at')),
-    })
-  task_ids = [t['task_id'] for k, t in tasks.items() if k in keys and t.get('task_id')]
-  since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
-  # 注意：**按 task_id 过滤就够了**（每个预设 = 一条系统任务，1:1）——不要额外按
-  # `preset_key` 过滤：那个字段是 2026-10-13 才加的，历史 run 没有它，会被整批漏掉。
-  runs, total = await tasks_repo.list_runs_for_tasks(
-    task_ids, limit=limit, offset=offset, since=since,
+  data = await report_views.collect_presets(
+    ticket_type=ticket_type, space=space, period=period, park=park,
+    days=days, offset=offset, limit=limit,
   )
-  # 按状态的**全量**计数（不受分页影响）：筛选条要显示「✓x ✗y」，
-  # 让前端数"已加载那一页"会与 total 自相矛盾（实测 26 份时只能数出 2 条）。
-  status_counts = await tasks_repo.count_runs_by_status(task_ids, since=since)
-  key_of = {t['task_id']: k for k, t in tasks.items() if t.get('task_id')}
-  name_of = {k: t.get('name', '') for k, t in tasks.items()}
-  runs_out = []
-  for r in runs:
-    key = r.preset_key or key_of.get(r.task_id, '')
-    meta = meta_by_key.get(key) or {}
-    runs_out.append({
-      'run_id': r.run_id, 'status': r.status.value, 'triggered_at': r.triggered_at.isoformat(),
-      'duration_ms': r.duration_ms, 'error': r.error, 'artifact_urls': r.artifact_urls,
-      'preset_key': key,
-      'preset_name': name_of.get(key, ''),
-      # 拆分字段供列表拼行标题用：前端渲染「工单类型 · 空间 · 期号」（报告名/期号整串
-      # 在一条记录里拼好，避免前端再解析 preset_key）。
-      'ticket_name': meta.get('ticket_name', ''),
-      'space_label': meta.get('space_label', ''),
-      'period_key': r.period_key,
-      'period_label': r.period_label or meta.get('period_label', ''),
-      # 周期类型（每周/每月）：`period_label` 是**期号**（2026 第 41 周），列表行标题
-      # 需要的是**频率**（每周/每月）—— 两者同名不同义，别混用
-      'period_type_label': meta.get('period_label', ''),
-      # 一句话摘要（见 `_teaser`）：列表每行要有内容预览才扫得动，不给整段 final_reply
-      'teaser': _teaser(r.final_reply),
-      'report_navigation': r.report_navigation,
-    })
-  return {'ok': True, 'data': {'presets': presets, 'runs': runs_out, 'total': total,
-                              'status_counts': status_counts}}
-
-
-def _download_name(task: dict, filename: str, path) -> str:
-  """下载时给用户的**可读中文文件名**（磁盘上的文件名保持 ASCII 不动）。
-
-  为什么要分开：磁盘名必须是纯 ASCII —— 产物 URL 段与磁盘目录名要逐字相等，
-  而 `resolve_artifact_path` **不解码 URL**，中文名会让下载 404（踩过）。
-  但用户下载时看到 `event-report-2026-10-05_2026-10-11.pdf` 是"没定好"的名字，
-  所以这里另外拼一个人类可读名（Starlette 会按 RFC 5987 编码 Content-Disposition 的中文）。
-  """
-  base = (task.get('name') or '分析报告').replace(' · ', '_').replace(' ', '')
-  m = re.search(r'(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})', filename or '')
-  if m:
-    base = f'{base}_{m.group(1)}至{m.group(2)}'
-  return f'{base}{path.suffix or ".pdf"}'
-
-
-async def _preset_run_or_404(run_id: str):
-  """取预设报告的某次运行；不属于任何预设任务的 run 一律 404（防止拿它读用户任务的记录）。"""
-  from service.scheduled_task import report_templates as report_tpl
-  from service.scheduled_task.repository import SYSTEM_USER_ID
-
-  run = await tasks_repo.get_run(run_id)
-  if not run:
-    raise HTTPException(404, '运行记录不存在')
-  from config.mongodb_conn import mongodb_manager
-  from service.scheduled_task.repository import TASKS_COLLECTION
-
-  task = await mongodb_manager.db[TASKS_COLLECTION].find_one({
-    'task_id': run.task_id, 'created_by': SYSTEM_USER_ID,
-  })
-  # 判据用 `is_preset_key()`（＝`parse_key` 能解析），**与清单端点 `_preset_tasks()` 同一套**。
-  # ⚠️ 这里原先查的是 `template_id ∈ report_tpl.PRESET_KEYS`（一份静态列表）—— 那份列表
-  # 在 2026-10-15 清理 report_templates 死代码时被一并删掉，而本文件仍在引用 →
-  # `AttributeError` → 端点 500 → 报告页"点开都是请求失败"（用户实测）。静态列表本身也是隐患：
-  # 园区是运行时数据，列表不可能跟上，园区级预设的 run 会被误判成"不存在"。
-  if not task or not report_tpl.is_preset_key(task.get('template_id') or ''):
-    raise HTTPException(404, '运行记录不存在')
-  return run, task
+  data.pop('meta_by_key', None)
+  return {'ok': True, 'data': data}
 
 
 @router.get('/presets/runs/{run_id}/metadata')
@@ -544,6 +399,12 @@ async def get_compliance_sheet(run_id: str, key: str, request: Request):
     raise HTTPException(404, '产物不存在')
   sheet = next(c['sheet'] for c in checks.CHECKS if c['key'] == key)
   columns, records = _read_sheet(path, sheet)
+  # 人工填报列（恒空、无统计逻辑）页面列表读侧隐藏；xlsx 保留以对齐值守台账
+  if any(col in checks.LIST_HIDDEN_COLUMNS for col in columns):
+    columns = [col for col in columns if col not in checks.LIST_HIDDEN_COLUMNS]
+    for record in records:
+      for col in checks.LIST_HIDDEN_COLUMNS:
+        record.pop(col, None)
   # **不套 `{ok, data}`**：这个端点的消费方是 `RecordsTable`（受控组件按 `{columns, records}`
   # 解析），与 agent 的 `/records` 端点同形。
   return {'key': key, 'name': sheet, 'columns': columns, 'records': records}

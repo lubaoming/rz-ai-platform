@@ -13,9 +13,10 @@
 | status | 含义 | 复用 |
 |--------|------|------|
 | `matched` | 已确定告警身份 | 永久 |
-| `not_covered` | 明确不在覆盖范围（非廊坊 / 早于 2026-10-29） | 永久（指纹变了才重判） |
+| `not_covered` | 明确不在覆盖范围（园区未接入 / 早于该园区的数据起始日） | 永久（指纹变了才重判） |
 | `no_alarm` | 发生时间那一秒无候选 | 到 `recheck_after` 前**每次重查**（等数据落库），之后永久 |
 | `ambiguous` | 多候选且模型判不出 | 永久（显式 refresh 才重判） |
+| `mismatch` | 同秒候选与事件内容矛盾（方向相反 / 模组号不一致） | 永久（显式 refresh 才重判） |
 
 `unknown`（档案不可用 / 仲裁调用异常）与 `no_time`（缺发生时间）**不落表**，下次重试。
 读取时校验 `rule_version` 与 `coverage_fingerprint`，不一致视为未命中。
@@ -27,7 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from pymongo import UpdateOne
 
@@ -38,12 +39,45 @@ logger = logging.getLogger(__name__)
 COLLECTION = 'event_alarm_link_decisions'
 # 匹配规则变更（时间口径、候选判定、仲裁口径）时 +1，旧判定自动失效。
 # v2：时间口径从「±120s 窗口」改为「发生时间精确同秒」（2026-11-19）。
-RULE_VERSION = 2
-# 覆盖范围指纹：园区代号集合 + 数据起始日。范围变了旧判定（尤其是 not_covered）失效。
-COVERAGE_FINGERPRINT = '廊坊A|廊坊B1M1|廊坊B1M2@2026-10-29'
+# v3：覆盖范围从「仅廊坊三集群」扩为五园区全量 12 集群（2026-12-20）。
+# v4：同秒候选内容矛盾校验（2026-12-20），旧 matched/time 错配整体失效重判。
+RULE_VERSION = 4
 
-# 只有这四种状态可落表、可复用。
-STATUSES = ('matched', 'not_covered', 'no_alarm', 'ambiguous')
+# 覆盖范围唯一来源：园区 slug → ((集群代号, 数据起始日), ...)。
+# 起始日 = 该集群在 PG 的入库起始日（`dcim_alarms.min(created_at)`，与
+# `dcim_alarms_history` 最早一条 `status='1'` 触发记录同日；2026-12-20 生产实测）。
+# ⚠️ 别用 `dcim_alarms.min(alarm_time)`：2026-10-29 前的行全是 `status='3'`（已恢复）的
+# 零星历史残留（各园区 3~6974 行），不代表可关联的覆盖。廊坊 BM3 无数据，不纳入。
+ALARM_COVERAGE: dict[str, tuple[tuple[str, date], ...]] = {
+  '廊坊': (
+    ('廊坊A', date(2026, 10, 29)),
+    ('廊坊B1M1', date(2026, 10, 30)),
+    ('廊坊B1M2', date(2026, 10, 30)),
+  ),
+  '平湖': (
+    ('平湖A', date(2026, 11, 17)),
+    ('平湖B', date(2026, 11, 18)),
+    ('平湖BM3M4', date(2026, 11, 18)),
+  ),
+  '惠州': (
+    ('惠州A3M1', date(2026, 11, 13)),
+    ('惠州A2M1', date(2026, 11, 13)),
+    ('惠州A3M2', date(2026, 11, 13)),
+    ('惠州A2M2', date(2026, 11, 17)),
+  ),
+  '佛山': (('佛山', date(2026, 11, 13)),),
+  '重庆': (('重庆', date(2026, 11, 3)),),
+}
+COVERAGE_PARKS = tuple(ALARM_COVERAGE)
+COVERAGE_CLUSTERS = tuple(c for items in ALARM_COVERAGE.values() for c, _ in items)
+# 全国口径的整期门控起点 = 各园区最早起始日。
+COVERAGE_START = min(d for items in ALARM_COVERAGE.values() for _, d in items)
+# 覆盖范围指纹：各集群 + 各自起始日（固定顺序）。范围变了旧判定（尤其是 not_covered）失效。
+COVERAGE_FINGERPRINT = '|'.join(
+  f'{c}@{d.isoformat()}' for items in ALARM_COVERAGE.values() for c, d in items)
+
+# 只有这五种状态可落表、可复用。
+STATUSES = ('matched', 'not_covered', 'no_alarm', 'ambiguous', 'mismatch')
 # no_alarm 的重查窗口：至少等 30 分钟，且不早于事件发生 +24 小时（等 DCIM 数据落库）。
 NO_ALARM_RECHECK_SECONDS = 24 * 3600
 NO_ALARM_MIN_RECHECK_SECONDS = 30 * 60

@@ -317,14 +317,15 @@ def classify(text: str, chat_id: str = '') -> str:
   **告警产生**（`<告警产生>`）是速报的另一种格式，同样算速报（`<告警恢复>` 不算）。
   速报优先于通报 —— 速报正文常写「已通报二线」，先判通报会把速报算成首报。
   B1-M4 / B1-M2 的通报卡片（标题命中 `rules.is_ignored_report_title`）格式有问题，
-  暂不计入事件统计，一律判 `other`（含进展卡片「进展三」）。
+  暂不计入事件统计，一律判 `other`（含进展卡片「进展三」）；只写一句信息、无换行的
+  单行裸速报 `速报：<描述>` 同样判 `other`（`rules.is_ignored_report`）。
   """
   text = text or ''
   if chat_id and is_change_chat(chat_id):
     return 'change' if _CHANGE_HEADER_RE.search(text) else 'other'
   if _CHANGE_HEADER_RE.search(text):
     return 'change'
-  if rules.is_ignored_report_title(_title(text)):
+  if rules.is_ignored_report(_title(text), text):
     return 'other'
   if '速报' in text:
     return 'sos'

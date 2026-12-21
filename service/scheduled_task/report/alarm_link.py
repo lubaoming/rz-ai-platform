@@ -3,13 +3,16 @@
 **为什么只能启发式匹配**：事件单（列表 + 详情）没有任何设备 / 点位 / guid 字段，
 能用的只有「发生时间 + 园区 + 部门 + 事件名称」；而 DCIM 告警是按测点推的。
 所以这里不追求「匹配上」，而是**不配优于配错**：告警触发时间必须与事件发生时间
-**完全同秒**，再用机房编码收敛，多候选交给模型仲裁，判不出就留空。
+**完全同秒**，再用机房编码收敛，并排除与事件方向 / 模组号明显矛盾的候选，
+多候选交给模型仲裁，判不出就留空。
 
 口径（用户 2026-10-30 确认，2026-11-02 改为全量 + 逐次发生；2026-11-19 改为精确同秒）：
 
 - **全部重复类目都关联**（`stats['repeat']`，同一 `projectName` ≥2 次），不设类目数上限；
 - **每一次发生各搜一次**（代表单先搜；其余发生先复用代表单命中的点位签名，
   没有签名时再按同秒检索）；
+- 同秒候选先排除**方向相反**（过高↔过低）或**模组号无交集**（M3 vs M2）的告警，
+  与事件矛盾的候选不会关联（与事件同秒的候选全矛盾 → `mismatch` 落表复用）；
 - 同秒命中多条时**由模型按地点 / 设备 / 测点 / 事件名称语义仲裁**，
   **不要求字面完全相同**；判不出留空；每次歧义发生各自一次仲裁调用；
 - 展示**告警值**与该点位**四档阈值**（提示 / 一般 / 重要 / 紧急，未配置印 `—`）；
@@ -20,11 +23,13 @@
 
 数据边界：
 
-- DCIM 告警当前只覆盖**廊坊**园区（`A` / `B1M1` / `B1M2` 集群），且自
-  `2026-10-29` 起才有数据 —— 更早的期次、其他园区一律关联不到，只出一句按原因计数的说明
+- DCIM 告警覆盖**五个园区**（廊坊 / 平湖 / 惠州 / 佛山 / 重庆，共 12 个集群），
+  **各园区（集群）自其入库起始日**起才有数据（唯一来源 `alarm_decision.ALARM_COVERAGE`）——
+  更早的期次、未接入园区一律关联不到，只出一句按原因计数的说明
   （`NOTE` 仅对话工具使用，报告不渲染）；
-- **库里的 `cluster` 是带园区前缀的代号**（`廊坊A` / `廊坊B1M1` / `廊坊B1M2`），
-  按短码查 SQL 恒不命中（2026-11-02 生产实测：候选数全为 0）；
+- **库里的 `cluster` 是带园区前缀的代号**（`廊坊A` / `廊坊B1M1` / `廊坊B1M2` / `惠州A2M1` / …），
+  按短码查 SQL 恒不命中（2026-11-02 生产实测：候选数全为 0）；查询只取**该园区已开始覆盖**的集群，
+  防跨园区同秒告警串台；
 - 全国口径的 `companyName` 是**法人主体**，要用 mgmt 公司档案的 `gardenName`
   才能判园区（园区级报告直接以预设的 `park` 为准）；
 - 当前态 `dcim_alarms.alarm_value` 会被刷新(2)/恢复(3)推送覆盖 →
@@ -41,25 +46,40 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 from config.settings import settings
 from service.scheduled_task.report import alarm_decision
 
 logger = logging.getLogger(__name__)
 
-ALARM_COVERAGE_PARKS = ('廊坊',)
-ALARM_COVERAGE_CLUSTER_SUFFIXES = ('A', 'B1M1', 'B1M2')
-# 库里的 `cluster` 是**带园区前缀**的代号（实测 `廊坊A` / `廊坊B1M1` / `廊坊B1M2`）。
+# 覆盖范围常量统一来自 `alarm_decision.ALARM_COVERAGE`（保留原名字，render 与测试在用）。
+ALARM_COVERAGE_PARKS = alarm_decision.COVERAGE_PARKS
+# 库里的 `cluster` 是**带园区前缀**的代号（实测 `廊坊A` / `廊坊B1M1` / `廊坊B1M2` / `惠州A2M1` …）。
 # 传短码（`A`）SQL 恒不命中 —— 2026-11-02 生产实测：全国/园区报告候选数均为 0。
-ALARM_COVERAGE_CLUSTERS = tuple('廊坊' + s for s in ALARM_COVERAGE_CLUSTER_SUFFIXES)
-ALARM_COVERAGE_START = date(2026, 10, 29)
+ALARM_COVERAGE_CLUSTERS = alarm_decision.COVERAGE_CLUSTERS
+ALARM_COVERAGE_START = alarm_decision.COVERAGE_START
 LLM_MAX_CANDS = 8            # 交给模型仲裁的候选上限（按文本 Dice 降序）
 LLM_TIMEOUT = 15
 ALARM_QUERY_LIMIT = 200
 
-NOTE = ('未关联到告警不等于没有告警：DCIM 告警当前仅覆盖廊坊园区'
-        '（A / B1M1 / B1M2 集群），且自 2026-10-29 起才有数据。')
+# 可能命中的机房码兜底（仅全国口径且公司档案不可用/未命中时用）：只有 B1M1/B1M2
+# 明确属于廊坊；`A1` / `A18` 等跨园区歧义码不猜。
+_ROOM_PARK_FALLBACK = {'B1M1': '廊坊', 'B1M2': '廊坊'}
+
+# 事件发生时间的日期口径：北京时间（覆盖起始日按北京日期算）。
+_CST = timezone(timedelta(hours=8))
+
+
+def park_starts_text() -> str:
+  return ' / '.join(
+    f'{slug} {min(d for _, d in items).isoformat()}'
+    for slug, items in alarm_decision.ALARM_COVERAGE.items())
+
+
+NOTE = ('未关联到告警不等于没有告警：DCIM 告警覆盖'
+        + '、'.join(f'{p}园区' for p in ALARM_COVERAGE_PARKS)
+        + '，各园区自其数据起始日起才有数据（' + park_starts_text() + '）。')
 
 _LEVEL_LABELS = {1: '提示', 2: '一般', 3: '重要', 4: '紧急'}
 _LEVEL_RANK = {'紧急': 4, '重要': 3, '一般': 2, '提示': 1}
@@ -67,6 +87,9 @@ _LEVEL_RANK = {'紧急': 4, '重要': 3, '一般': 2, '提示': 1}
 _TIERS = (('提示', 'hint_alarm'), ('一般', 'general_alarm'),
           ('重要', 'important_alarm'), ('紧急', 'urgent_alarm'))
 _ROOM_RE = re.compile(r'[A-Z]\d+(?:M\d+)?')
+_MODULE_RE = re.compile(r'(?<![A-Z])M\d+')
+_HIGH_WORDS = ('过高', '偏高', '高于', '高报警', '超上限', '高限')
+_LOW_WORDS = ('过低', '偏低', '低于', '低报警', '超下限', '低限')
 
 _MAX_TEXT = 200
 _MAX_REASON = 60
@@ -321,46 +344,63 @@ def _detail_text(details, ticket_no: str) -> str:
   return ''
 
 
-def _covered_park(rec: dict | None, park: str | None, *texts,
-                  company_parks: dict | None = None) -> bool | None:
-  """True 覆盖 / False 明确不覆盖 / None 无法判断（园区字段缺失）。
+def _resolve_park(rec: dict | None, park: str | None, *texts,
+                  company_parks: dict | None = None) -> str | None:
+  """判定该次发生所属园区 slug：命中返回 slug，`''` = 明确不覆盖，`None` = 无法判断。
 
-  **园区级报告以显式 `park` 为准**。全国口径没有单个园区：`companyName` 是法人主体
-  （如「润泽科技发展有限公司」），要先经 mgmt 公司档案换成 `gardenName`（「廊坊园区」）
-  才能判；取不到档案时再看部门 / 事件名称里的集群代号（`B1M2分部`、`B1M2-301机房…`），
-  命中覆盖集群才算 —— 不猜 `A18` 这类跨园区歧义码。
+  **园区级报告以显式 `park` 为准**（归一后命中 `ALARM_COVERAGE` 的园区 slug，否则不覆盖）。
+  全国口径没有单个园区：`companyName` 含任一园区名 → 该园区；否则经 mgmt 公司档案
+  换成 `gardenName`（「廊坊园区」）再判；再否则机房码兜底（只有 `B1M1`/`B1M2` 明确属
+  廊坊，`A1`/`A18` 等跨园区歧义码不猜）。`companyName` 非空且档案可用仍判不出 → `''`
+  （不覆盖）；档案不可用 → `None`（unknown，不落表，下次重试）。
   """
-  park_text = str(park or '').strip()
-  if park_text and park_text != 'nationwide':
-    return any(k in park_text for k in ALARM_COVERAGE_PARKS)
+  scope = alarm_decision.normalize_scope(park)
+  if scope != 'nationwide':
+    return scope if scope in alarm_decision.ALARM_COVERAGE else ''
   name = str((rec or {}).get('companyName') or '').strip()
-  if any(k in name for k in ALARM_COVERAGE_PARKS):
-    return True
+  for slug in alarm_decision.ALARM_COVERAGE:
+    if slug in name:
+      return slug
   garden = str((company_parks or {}).get(name) or '')
-  if garden:
-    return any(k in garden for k in ALARM_COVERAGE_PARKS)
+  for slug in alarm_decision.ALARM_COVERAGE:
+    if slug in garden:
+      return slug
   codes = set(_room_codes((rec or {}).get('dc'), *texts))
-  if codes & set(ALARM_COVERAGE_CLUSTER_SUFFIXES):
-    return True
+  for code, slug in _ROOM_PARK_FALLBACK.items():
+    if code in codes:
+      return slug
   if name:
-    # 档案可用时才敢判「非廊坊」；档案不可用 → None（unknown，不落表，下次重试）
-    return False if company_parks is not None else None
+    return '' if company_parks is not None else None
   return None
+
+
+def _park_start(park_key: str) -> date | None:
+  """该园区最早的数据起始日；未登记园区返回 None。"""
+  items = alarm_decision.ALARM_COVERAGE.get(park_key)
+  if not items:
+    return None
+  return min(d for _, d in items)
+
+
+def _clusters_on(park_key: str, day: date | None) -> list[str]:
+  """该园区在 `day`（含）当日已开始覆盖的集群代号；日期未知/未登记园区返回空列表。"""
+  if day is None:
+    return []
+  return [c for c, d in alarm_decision.ALARM_COVERAGE.get(park_key, ()) if d <= day]
 
 
 def _needs_company_map(rows: list[dict], cur_recs: list[dict],
                        park: str | None) -> bool:
   """全国口径且确有类目只能靠法人主体判断时才去查公司档案（园区级不用查）。"""
-  park_text = str(park or '').strip()
-  if park_text and park_text != 'nationwide':
+  if alarm_decision.normalize_scope(park) != 'nationwide':
     return False
   for item in rows:
     rec = _pick_record(item, cur_recs) or {}
     name = str(rec.get('companyName') or '').strip()
-    if not name or any(k in name for k in ALARM_COVERAGE_PARKS):
+    if not name or any(slug in name for slug in alarm_decision.ALARM_COVERAGE):
       continue
     codes = set(_room_codes(rec.get('dc'), item.get('name')))
-    if not codes & set(ALARM_COVERAGE_CLUSTER_SUFFIXES):
+    if not (codes & set(_ROOM_PARK_FALLBACK)):
       return True
   return False
 
@@ -401,6 +441,41 @@ def _narrow_by_room(cands: list[dict], codes: list[str]) -> list[dict]:
   kept = [a for a in cands
           if any(code in str(a.get('space_name') or '').upper() for code in codes)]
   return kept or cands
+
+
+def _directions(text) -> set[str]:
+  s = str(text or '')
+  out = set()
+  if any(w in s for w in _HIGH_WORDS):
+    out.add('high')
+  if any(w in s for w in _LOW_WORDS):
+    out.add('low')
+  return out
+
+
+def _modules(text) -> set[str]:
+  return set(_MODULE_RE.findall(str(text or '').upper()))
+
+
+def _semantic_conflict(name: str, alarm: dict) -> str:
+  """同秒候选与事件内容是否明显矛盾（返回原因；空串=不矛盾）。
+
+  只拦可证明相反的两类：方向词互斥（过高 vs 过低）、模组号无交集（M3 vs M2）。
+  两边都要有方向词 / 模组号才判（一侧没有就放行），不比广义楼宇编码（A1 常共享）。
+  """
+  event_dir = _directions(name)
+  alarm_dir = _directions(
+    f'{alarm.get("content") or ""} {alarm.get("point_name") or ""}')
+  if event_dir and alarm_dir and not (event_dir & alarm_dir):
+    want, got = ('过高', '过低') if 'high' in event_dir else ('过低', '过高')
+    return f'方向相反（事件{want} / 告警{got}）'
+  event_mod = _modules(name)
+  alarm_mod = _modules(
+    f'{alarm.get("device_name") or ""} {alarm.get("space_name") or ""}')
+  if event_mod and alarm_mod and not (event_mod & alarm_mod):
+    return (f'模组不一致（事件{"/".join(sorted(event_mod))} / '
+            f'告警{"/".join(sorted(alarm_mod))}）')
+  return ''
 
 
 def _dedupe(cands: list[dict]) -> list[dict]:
@@ -563,15 +638,16 @@ def _default_repo():
   return DcimRepository(settings.DCIM_PG_DSN)
 
 
-def _query_alarms(repo, ts: int) -> list[dict]:
+def _query_alarms(repo, ts: int, clusters) -> list[dict]:
   """**精确同秒**候选（`ts..ts`），按**触发态时间**（历史表第一条 `status='1'`）。
 
+  只查 `clusters`（该园区当日已开始覆盖的集群），防跨园区同秒告警串台。
   当前态 `alarm_time` 会被刷新(2)/恢复(3)推送覆盖，晚到的通报按当前态查会漏
   （事件统计表已改按触发时间，事件报告此前没改）。查询结果把 `alarm_time`
   统一成 `trigger_ts`，下游展示时间、给模型的「触发时间」都用它。
   """
   rows = repo.find_alarms_by_trigger_time(
-    list(ALARM_COVERAGE_CLUSTERS), ts, ts, limit=ALARM_QUERY_LIMIT,
+    list(clusters), ts, ts, limit=ALARM_QUERY_LIMIT,
   )
   out = []
   for row in rows or []:
@@ -668,18 +744,34 @@ async def _match_occurrence(rec: dict, meta: dict, ts: int | None, name: str,
                             repo_get, picker, out: dict,
                             signature: tuple | None) -> dict:
   """单次发生 → 判定结果 dict；`repo_get` 是惰性连接工厂（判定不需要时不碰 PG）。"""
-  covered = _covered_park(rec, park, name, company_parks=company_parks)
-  if covered is None:
+  park_key = _resolve_park(rec, park, name, company_parks=company_parks)
+  if park_key is None:
     return _verdict('unknown', reason='无法确定事件所属园区，未查询 DCIM 告警')
-  if not covered:
-    return _verdict('not_covered', reason='非廊坊园区，DCIM 告警未覆盖')
+  if not park_key:
+    raw_park = str(park or '').strip()
+    label = (raw_park if raw_park and raw_park != 'nationwide' else
+             str((rec or {}).get('companyName') or '').strip() or '该园区')
+    return _verdict('not_covered', reason=f'{label}未纳入 DCIM 告警覆盖')
   if ts is None:
     return _verdict('no_time', reason='该次发生缺少发生时间，未查询 DCIM 告警')
 
-  cands = _query_alarms(repo_get(), ts)
+  occ_day = datetime.fromtimestamp(ts, tz=_CST).date()
+  clusters = _clusters_on(park_key, occ_day)
+  if not clusters:
+    start = _park_start(park_key)
+    return _verdict(
+      'not_covered',
+      reason=f'发生时间早于 {park_key} DCIM 告警数据起始日（{start}）')
+
+  cands = _query_alarms(repo_get(), ts, clusters)
   cands = _narrow_by_room(cands, _room_codes(meta.get('dc'), name))
   if not cands:
     return _verdict('no_alarm', reason='发生时间那一秒没有告警')
+  conflicts = [(a, _semantic_conflict(name, a)) for a in cands]
+  cands = [a for a, why in conflicts if not why]
+  if not cands:                           # 与事件矛盾的候选不关联（含单候选）
+    return _verdict(
+      'mismatch', reason=f'同秒候选告警与事件内容矛盾（{conflicts[0][1]}）')
   if signature:                           # 复用代表单命中的点位：确定性选中，不调模型
     hit = [c for c in cands if _signature(c) == signature]
     if hit:
@@ -920,10 +1012,20 @@ async def link_repeat_alarms(stats: dict, cur_recs: list[dict], details: dict,
   if not settings.DCIM_ENABLED or not settings.DCIM_PG_DSN:
     out['reason'] = 'DCIM 数据接入未启用'
     return out
+  scope = alarm_decision.normalize_scope(park)
   win = window if isinstance(window, (tuple, list)) else ()
   end = _as_date(win[1] if len(win) > 1 else None)
-  if end is not None and end < ALARM_COVERAGE_START:
-    out['reason'] = f'DCIM 告警自 {ALARM_COVERAGE_START} 起才有数据，本期不在覆盖范围'
+  if scope == 'nationwide':
+    gate_start = alarm_decision.COVERAGE_START
+    gate_reason = f'DCIM 告警自 {gate_start} 起才有数据，本期不在覆盖范围'
+  elif scope in alarm_decision.ALARM_COVERAGE:
+    gate_start = _park_start(scope)
+    gate_reason = f'{scope} DCIM 告警自 {gate_start} 起才有数据，本期不在覆盖范围'
+  else:
+    gate_start = None
+    gate_reason = f'{scope}未纳入 DCIM 告警覆盖'
+  if gate_start is None or (end is not None and end < gate_start):
+    out['reason'] = gate_reason
     return out
 
   rows = _repeat_rows(stats)
@@ -932,7 +1034,6 @@ async def link_repeat_alarms(stats: dict, cur_recs: list[dict], details: dict,
     return out
 
   picker = picker or _default_picker
-  scope = alarm_decision.normalize_scope(park)
   plans = _build_plans(rows, cur_recs)
   decisions: dict = {}
   if store is not None and not force_refresh:

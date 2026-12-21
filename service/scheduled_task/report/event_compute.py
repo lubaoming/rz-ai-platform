@@ -61,12 +61,76 @@ _HEATMAP_MAX_DC = 12
 
 # 综合评分维度（0~100）：事件单关注"量、快、准、不重复、及时建单"
 _SCORE_DIMS = (
-  ('规模控制', '单量较上一期增长按增幅扣分，持平或下降满分（无上期基数不扣分）。'),
-  ('响应时效', '验收未超时的事件单占比（100 − 验收超时率）。'),
+  ('规模控制', '单量较上一期增长按 0.4×增幅% 扣分（最多扣 60 分、下限 40），持平或下降满分'
+               '（无上期基数不扣分）。'),
+  ('响应时效', '验收超时率折分：100 − 0.6×验收超时率（下限 40）。'),
   ('处置质量', '未被平台驳回的事件单占比。'),
   ('重复管控', '未落在重复问题簇中的事件单占比。'),
   ('建单及时', '建单时间到事件发生的延迟 P90 分档给分：≤1 小时满分，越长越低。'),
 )
+
+
+def _diverse_detail_targets(df: pd.DataFrame, repeat: list[dict], cap: int = 20,
+                            park_label: str = '') -> list[str]:
+  """按（园区 × 专业）分桶轮询挑代表单编号，最多 `cap` 条。
+
+  每个重复类目取它代表单那一行的（园区, 专业）作桶键：园区优先 `companyName`，
+  单园区取数没有该列时回退 `park_label`；专业经 `SPECIALTY_LABEL` 解码。
+  轮询时每轮每桶最多取 1 条（桶内按重复次数降序、名称升序），保证多园区、多专业
+  都能被抽到，而不是被某个高频园区包圆。纯函数、顺序确定。
+  """
+  has_no = 'ticketNo' in df.columns
+  meta: dict[str, tuple[str, str]] = {}
+  if has_no and len(df):
+    park_col = df['companyName'] if 'companyName' in df.columns else None
+    spec_col = df['specialty'] if 'specialty' in df.columns else None
+    for i, raw_no in enumerate(df['ticketNo'].tolist()):
+      no = str(raw_no).strip() if isinstance(raw_no, str) else ''
+      if not no or no in meta:
+        continue
+      park = ''
+      if park_col is not None:
+        pv = park_col.iloc[i]
+        if isinstance(pv, str) and pv.strip():
+          park = pv.strip()
+      if not park and park_label:
+        park = str(park_label)
+      spec = '未标注'
+      if spec_col is not None:
+        sv = spec_col.iloc[i]
+        try:
+          spec = SPECIALTY_LABEL.get(int(float(sv)), '未标注')
+        except (TypeError, ValueError):
+          s = str(sv).strip() if sv is not None else ''
+          spec = s if s and s not in ('nan', 'None') else '未标注'
+      meta[no] = (park, spec)
+  buckets: dict[tuple[str, str], list[str]] = {}
+  totals: dict[tuple[str, str], int] = {}
+  for r in repeat or []:
+    no = str(r.get('ticketNo') or '').strip()
+    if not no:
+      continue
+    key = meta.get(no, (str(park_label or ''), '未标注'))
+    buckets.setdefault(key, []).append(no)
+    totals[key] = totals.get(key, 0) + int(r.get('count') or 0)
+  order = sorted(buckets, key=lambda k: (-totals.get(k, 0), k))
+  picked: list[str] = []
+  round_i = 0
+  while len(picked) < cap and order:
+    progressed = False
+    for key in order:
+      lst = buckets[key]
+      if round_i < len(lst):
+        no = lst[round_i]
+        if no not in picked:
+          picked.append(no)
+        progressed = True
+      if len(picked) >= cap:
+        break
+    if not progressed:
+      break
+    round_i += 1
+  return picked[:cap]
 
 
 def _score_inputs(df: pd.DataFrame) -> dict:
@@ -568,8 +632,13 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'accept': accept, 'level_duration': level_duration, 'dc_level': dc_level,
     'quality': quality, 'entry_lag': entry_lag,
     'repeat': repeat, 'kpi': kpi, 'extras': extras, 'scorecard': scorecard,
-    # 第 10 章要取详情的代表单（工作流按它去 fetch_row_details）：事件单＝按名称聚类的重复问题
-    'detail_targets': [r['ticketNo'] for r in repeat if r.get('ticketNo')],
+    # 第 10 章要取详情的代表单（工作流按它去 fetch_row_details）：事件单＝按名称聚类的重复问题；
+    # 月报/年度按（园区 × 专业）分桶轮询最多 20 条，周报保持原顺序（全量详情另走 detail_all）
+    'detail_targets': (
+      _diverse_detail_targets(df_cur, repeat, cap=20,
+                              park_label=str((window or {}).get('scope') or ''))
+      if period in ('monthly', 'yearly')
+      else [r['ticketNo'] for r in repeat if r.get('ticketNo')]),
     # 周报逐单取详情用；月报返回空列表（唯一消费方只在周报读取，不影响月报输出）
     'detail_all': (_all_ticket_nos(df_cur)
                    if (window or {}).get('period') == 'weekly' else []),
@@ -617,6 +686,17 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
                  if 'projectName' in df_cur.columns else None)
     out['year_repeat'] = _year_repeat_block(
       dt_cur, names_cur, repeat, total, repeat_rate=quality['repeat_rate'])
+  # 月报/年度重点单（0–1 级）：工作流按它单独取详情（正文 Top10 + 附录全量）
+  if period in ('monthly', 'yearly'):
+    if 'level' in df_cur.columns:
+      lv_num = pd.to_numeric(df_cur['level'], errors='coerce')
+      hv = df_cur[lv_num.isin([0, 1])]
+    else:
+      hv = df_cur.iloc[0:0]
+    hl_nos = ([str(x).strip() for x in hv['ticketNo'].tolist() if str(x).strip()]
+              if 'ticketNo' in hv.columns else [])
+    out['high_level_targets'] = list(dict.fromkeys(hl_nos))
+    out['high_level_n'] = len(out['high_level_targets'])
   return out
 
 
@@ -791,20 +871,45 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   _int_ticks(ax)
   _emit(fig, '06_accept_hist', plt, rz_save)
 
-  # 图 6 机房 × 级别（热力图）：顺序色图 + colorbar（顺序色图不该用彩虹色）；
-  # Blues 与新主色（深蓝）同族
+  # 图 6 部门 × 级别（热力图）：顺序色图 + colorbar（顺序色图不该用彩虹色）；
+  # Blues 与新主色（深蓝）同族。年度事件加深色带 + 非线性归一 + 单元格数值（仅年度）。
   dl = stats['dc_level']
   if dl['dcs'] and dl['levels']:
     fig, ax = plt.subplots(figsize=(9.6, max(3.2, 0.42 * len(dl['dcs']) + 1.6)))
     from matplotlib.colors import LinearSegmentedColormap
-    im = ax.imshow(dl['matrix'],
-                   cmap=LinearSegmentedColormap.from_list('rz_heat', list(rz_heat)),
-                   aspect='auto')
-    ax.set_xticks(range(len(dl['levels']))), ax.set_xticklabels(dl['levels'])
-    ax.set_yticks(range(len(dl['dcs']))), ax.set_yticklabels(dl['dcs'])
-    ax.set_xlabel('事件级别'), ax.set_ylabel('机房（部门）')
-    ax.grid(False)
-    fig.colorbar(im, ax=ax, label='工单量')
+    if yearly:
+      from matplotlib.colors import PowerNorm
+      band = ['#e3eef7', '#b4d1e8', '#78abcf', '#3b7cb4', '#134b70']
+      cmap = LinearSegmentedColormap.from_list('rz_heat_yearly', band)
+      mat = dl['matrix']
+      peak = max((max(row) for row in mat), default=0) or 0
+      norm = PowerNorm(gamma=0.45, vmin=0, vmax=peak if peak > 0 else 1)
+      im = ax.imshow(mat, cmap=cmap, norm=norm, aspect='auto')
+      ax.set_xticks(range(len(dl['levels']))), ax.set_xticklabels(dl['levels'])
+      ax.set_yticks(range(len(dl['dcs']))), ax.set_yticklabels(dl['dcs'])
+      ax.set_xlabel('事件级别'), ax.set_ylabel('部门')
+      ax.grid(False)
+      for i, row in enumerate(mat):
+        for j, v in enumerate(row):
+          frac = (float(v) / peak) ** 0.45 if peak > 0 else 0.0
+          if not v:
+            color, weight = '#9db3c8', 'normal'
+          elif frac >= 0.6:
+            color, weight = 'white', 'bold'
+          else:
+            color, weight = '#134b70', 'normal'
+          ax.text(j, i, f'{int(v)}', ha='center', va='center',
+                  fontsize=9, color=color, fontweight=weight)
+      fig.colorbar(im, ax=ax, label='工单量')
+    else:
+      im = ax.imshow(dl['matrix'],
+                     cmap=LinearSegmentedColormap.from_list('rz_heat', list(rz_heat)),
+                     aspect='auto')
+      ax.set_xticks(range(len(dl['levels']))), ax.set_xticklabels(dl['levels'])
+      ax.set_yticks(range(len(dl['dcs']))), ax.set_yticklabels(dl['dcs'])
+      ax.set_xlabel('事件级别'), ax.set_ylabel('机房（部门）')
+      ax.grid(False)
+      fig.colorbar(im, ax=ax, label='工单量')
     _emit(fig, '07_dc_level', plt, rz_save)
 
   # 图 7 验收时长分布（按事件级别）：按全体最大值统一换算量纲（阈值同 `_human_minutes`：

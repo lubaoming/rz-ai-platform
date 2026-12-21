@@ -93,6 +93,8 @@ h2 { font-size: 13pt; color: #134b70; margin: 0 0 8px 0; padding-bottom: 6px;
              padding-bottom: 6px; border-bottom: 1px solid #eef4fa; }
 .toc ul { list-style: none; margin: 8px 0 0 0; padding: 0; }
 .toc li { margin: 6px 0; font-size: 10.5pt; }
+/* 章内子条目（如事件报告「0–1 级重点单回顾」）：缩进、字号略小 */
+.toc li.toc-sub { margin: 2px 0 2px 16px; font-size: 9.5pt; }
 .toc a { color: #22303f; text-decoration: none; }
 .toc a::after { content: leader('.') target-counter(attr(href), page); color: #8a97a6; }
 h3 { font-size: 11.5pt; color: #2d7fb9; margin: 14px 0 6px 0; }
@@ -133,6 +135,8 @@ td.nw { white-space: nowrap; }
 
 /* 章末「本章要点」的小标签（数据在前、说明在后） */
 .sum-head { font-size: 9.5pt; color: #6b7a8d; margin: 10px 0 2px 0; }
+/* 章内子标题（如重点单回顾）：沿用 sum-head 视觉，但带二级书签、可被目录锚点引用 */
+.hl-sub { font-size: 9.5pt; color: #6b7a8d; margin: 10px 0 2px 0; bookmark-level: 2; }
 
 /* 「综合评价与改进方向」章首的正面结论：正文结论不是脚注 —— 用正常字号（10.5pt）而不是
    `.note`（9pt 灰），整块淡绿底 + 左侧 3px 绿条（DcOps 的 #2a9d6e），与下方橙黄改进项

@@ -16,12 +16,15 @@
 **不依赖任何外部数据/网络**。
 """
 
+import asyncio
+
 from service.scheduled_task.report import meta_guard, name_guard
 from service.scheduled_task.report.narrate import (
-  _action_system, _normalize_terms, _section_payload, _trim_extras, _trim_stats,
-  _validate_section, _yearly_obj)
+  _add_yearly_event_payload, _action_system, _clean_strengths, _normalize_terms,
+  _section_payload, _trim_extras, _trim_stats, _validate, _validate_section,
+  _yearly_obj)
 from service.scheduled_task.report.spec import (
-  EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC)
+  BREAKDOWN_SPEC, EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC)
 
 
 # ---------------- name_guard ----------------
@@ -416,6 +419,262 @@ def test_yearly_wording_normalization_and_payload():
   assert obj == {'本年单量': 3,
                  '对比': {'去年总量': 5, '同比': {'delta': -2}},
                  '列表': ['本年数据']}, obj
+
+
+# ---------------- 年度事件：核心优势模型润色 + 三层总评 + 拐点/信号载荷 ----------------
+
+def test_action_system_yearly_event_deep_extra():
+  """年度事件专属追加块只属 yearly+event；其余周期/工单逐字不变。"""
+  deep = _action_system('yearly', 'event')
+  for kw in ('核心优势', '稳定向好', '重点异常', '不确定待核实',
+             '年度趋势拐点', '年度积极信号'):
+    assert kw in deep, (kw, deep)
+  for period, ticket in (('yearly', 'breakdown'), ('monthly', 'event'),
+                         ('weekly', 'event')):
+    text = _action_system(period, ticket)
+    for kw in ('稳定向好', '不确定待核实', '年度积极信号'):
+      assert kw not in text, (period, ticket, kw)
+  # 非事件年度仍保留年度通用块
+  assert '年度报告补充要求' in _action_system('yearly', 'breakdown')
+  # 非年度与不带 ticket 的旧调用互不影响
+  assert _action_system('yearly') == _action_system('yearly', '')
+  assert '年度报告补充要求' not in _action_system('weekly', 'event')
+
+
+def test_validate_with_strengths():
+  """with_strengths=True 才解析 `核心优势`（去空、截 5 条）；否则不产出该键。"""
+  raw = {'核心优势': ['  第一条  ', '', '   ', '二', '三', '四', '五', '六']}
+  got = _validate(raw, with_strengths=True)
+  assert got['核心优势'] == ['第一条', '二', '三', '四', '五'], got['核心优势']
+  assert '核心优势' not in _validate(raw), _validate(raw)
+  assert _validate({'核心优势': '不是列表'}, with_strengths=True)['核心优势'] == []
+
+
+def test_yearly_event_payload_gating():
+  """拐点/积极信号只在 yearly+event 注入；信号注入时去掉重复的「本期运行亮点」。"""
+  ms = {'labels': [f'{m}月' for m in range(1, 13)],
+        'cur': [10, 0, 20, 30, 40, 50, 60, 70, 65, 55, 68, 30],
+        'prev': [10, 5, 20, 30, 40, 50, 60, 70, 65, 55, 68, 99]}
+  stats = {'month_series': ms, 'quarter_series': {'labels': ['Q1'], 'cur': [30]}}
+  hl = {'rows': [{'亮点项': '高等级占比', '本期表现': '可控', '数据依据': '16.4%'}]}
+  p = {'本期运行亮点': hl['rows']}
+  assert _add_yearly_event_payload(p, stats, hl, True, EVENT_YEARLY_SPEC) is True
+  assert p['年度趋势拐点']['单量']['最高月'] == '8月 70', p['年度趋势拐点']
+  assert p['年度积极信号'] == [{'角度': '高等级占比', '表现': '可控', '依据': '16.4%'}], p
+  assert '本期运行亮点' not in p, p
+  # 非年度：不注入、也不动原有亮点
+  p2 = {'本期运行亮点': hl['rows']}
+  assert _add_yearly_event_payload(p2, stats, hl, False, EVENT_YEARLY_SPEC) is False
+  assert p2 == {'本期运行亮点': hl['rows']}, p2
+  # 年度但非事件：不注入、返回值 False
+  p3 = {'本期运行亮点': hl['rows']}
+  assert _add_yearly_event_payload(p3, stats, hl, True, BREAKDOWN_SPEC) is False
+  assert '年度趋势拐点' not in p3 and '年度积极信号' not in p3, p3
+  # 年度事件但无 month_series：只注入信号，不造空拐点
+  p4 = {}
+  assert _add_yearly_event_payload(p4, {}, hl, True, EVENT_YEARLY_SPEC) is True
+  assert '年度趋势拐点' not in p4 and '年度积极信号' in p4, p4
+
+
+def test_clean_strengths_guards():
+  """核心优势逐条出口：猜测/自我否定丢弃，载荷外机构名只记日志，年度措辞归一。"""
+  items = [
+    '',
+    '本期单量下降 4 起，需确认是否存在漏报风险',
+    '本章缺少分位数据，无法评估时效。',
+    'B1M4分部积压最严重，需重点解决',
+    '本期验收超时率持续回落，体现了管控措施有效',
+  ]
+  got = _clean_strengths(items, False, {'A1分部'}, True)
+  assert len(got) == 2, got
+  assert got[0] == 'B1M4分部积压最严重，需重点解决', got
+  assert got[1].startswith('本年验收超时率持续回落'), got
+  # 有缺失证据时猜测句放行
+  assert len(_clean_strengths(items, True, {'A1分部'}, True)) == 3
+
+
+_HIGH_LEVEL_STATS = {
+  'available': True, 'n': 3, 'missing_duration': 1,
+  'level_counts': [{'类别': '0级', '单数': 2, '占比': '66.7%'},
+                   {'类别': '1级', '单数': 1, '占比': '33.3%'}],
+  'duration_bands': [{'类别': '≤30分', '单数': 2, '占比': '100%'}],
+  'specialty': [{'类别': '制冷', '单数': 3, '占比': '100%'}],
+  'parks': [{'类别': '廊坊园区', '单数': 3, '占比': '100%'}],
+  'causes': {'空调停机': 2, '可归类': 2, '未归入': 1},
+}
+
+
+def test_section_payload_high_level_stats():
+  """root_cause 载荷带重点单（0–1 级）统计；无该键 / 不可用 / 空统计块都不出现。"""
+  stats = {'window': {'period': 'yearly', 'scope': '全国各园区'}}
+  p = _section_payload(stats, {'high_level': _HIGH_LEVEL_STATS},
+                       EVENT_YEARLY_SPEC, 'root_cause')
+  assert '重点单（0–1 级）统计' in p, list(p)
+  hl = p['重点单（0–1 级）统计']
+  assert hl['重点单数'] == 3 and hl['影响时长有效样本'] == 2, hl
+  assert hl['级别'] == _HIGH_LEVEL_STATS['level_counts'], hl
+  assert hl['影响时长档位'] == _HIGH_LEVEL_STATS['duration_bands'], hl
+  assert hl['专业'] == _HIGH_LEVEL_STATS['specialty'], hl
+  assert hl['园区'] == _HIGH_LEVEL_STATS['parks'], hl
+  assert hl['成因归类（按单，首命中）'] == _HIGH_LEVEL_STATS['causes'], hl
+  # 可选键（专业/园区）缺省时不写
+  no_sp = {k: v for k, v in _HIGH_LEVEL_STATS.items() if k not in ('specialty', 'parks')}
+  p1 = _section_payload(stats, {'high_level': no_sp}, EVENT_YEARLY_SPEC, 'root_cause')
+  assert '专业' not in p1['重点单（0–1 级）统计'], p1['重点单（0–1 级）统计']
+  for details in ({}, {'high_level': {'available': False}},
+                  {'high_level': {'available': True, 'n': 0, 'missing_duration': 0}}):
+    p2 = _section_payload(stats, details, EVENT_YEARLY_SPEC, 'root_cause')
+    assert '重点单（0–1 级）统计' not in p2, (details, list(p2))
+
+
+def _root_cause_systems(stats, details, spec):
+  from service.scheduled_task.report import narrate as narrate_mod
+  calls = []
+
+  async def fake_call(system, payload, *, retries, label, max_tokens=2000):
+    calls.append((system, payload))
+    return {}
+
+  orig = narrate_mod._call
+  narrate_mod._call = fake_call
+  try:
+    asyncio.run(narrate_mod.narrate(stats, details, spec, retries=0))
+  finally:
+    narrate_mod._call = orig
+  return [s for s, p in calls
+          if '章节' in p and '高频问题详情' in ((p.get('本章数据') or {}))]
+
+
+def test_root_cause_brief_high_level_gating():
+  """重点单 brief 追加句在年度 + 月度事件、且 high_level 可用时出现。"""
+  phrase = '0–1 级重点单的处置过程表'
+  yearly = {'window': {'period': 'yearly', 'scope': '全国各园区'}}
+  hi = _root_cause_systems(yearly, {'high_level': _HIGH_LEVEL_STATS}, EVENT_YEARLY_SPEC)
+  assert len(hi) == 1 and phrase in hi[0], len(hi)
+  # 年度事件但无重点单（键缺失 / 不可用）→ 不追加
+  for details in ({}, {'high_level': {'available': False}}):
+    no = _root_cause_systems(yearly, details, EVENT_YEARLY_SPEC)
+    assert len(no) == 1 and phrase not in no[0], details
+  # 月度事件同样追加（与年度口径一致）
+  monthly = {'window': {'period': 'monthly', 'scope': '全国各园区'}}
+  mo = _root_cause_systems(monthly, {'high_level': _HIGH_LEVEL_STATS}, EVENT_MONTHLY_SPEC)
+  assert len(mo) == 1 and phrase in mo[0], len(mo)
+  for details in ({}, {'high_level': {'available': False}}):
+    no = _root_cause_systems(monthly, details, EVENT_MONTHLY_SPEC)
+    assert len(no) == 1 and phrase not in no[0], details
+  # 周报即使带了 high_level 也不追加
+  weekly = {'window': {'period': 'weekly', 'scope': '全国各园区'}}
+  wk = _root_cause_systems(weekly, {'high_level': _HIGH_LEVEL_STATS}, EVENT_SPEC)
+  assert len(wk) == 1 and phrase not in wk[0], len(wk)
+
+
+# ---------------- 行动计划调用预算 / json_mode 降级 ----------------
+
+class _BadRequest(Exception):
+  status_code = 400
+
+
+def test_call_parse_failure_keeps_json_mode():
+  """截断/坏 JSON 只是解析失败：返回 {}，但不关 json_mode（否则污染同进程后续报告）。"""
+  from core.model_gateway import model_gateway
+  from service.scheduled_task.report import narrate as narrate_mod
+  seen = []
+
+  async def chat(**kw):
+    seen.append(kw)
+    return '{"总体评价":"甲'
+
+  orig_chat, orig_ok = model_gateway.chat, narrate_mod._JSON_MODE_OK
+  model_gateway.chat = chat
+  narrate_mod._JSON_MODE_OK = True
+  try:
+    out = asyncio.run(narrate_mod._call('s', {'a': 1}, retries=1, label='x'))
+    ok_after = narrate_mod._JSON_MODE_OK
+  finally:
+    model_gateway.chat = orig_chat
+    narrate_mod._JSON_MODE_OK = orig_ok
+  assert out == {}, out
+  assert ok_after is True, ok_after
+  assert len(seen) == 2 and all(kw.get('json_mode') is True for kw in seen), seen
+
+
+def test_call_timeout_keeps_json_mode():
+  """超时/网络错误不关 json_mode。"""
+  from core.model_gateway import model_gateway
+  from service.scheduled_task.report import narrate as narrate_mod
+
+  async def chat(**kw):
+    raise asyncio.TimeoutError('chat timeout after 60s')
+
+  orig_chat, orig_ok = model_gateway.chat, narrate_mod._JSON_MODE_OK
+  model_gateway.chat = chat
+  narrate_mod._JSON_MODE_OK = True
+  try:
+    out = asyncio.run(narrate_mod._call('s', {'a': 1}, retries=1, label='x'))
+    ok_after = narrate_mod._JSON_MODE_OK
+  finally:
+    model_gateway.chat = orig_chat
+    narrate_mod._JSON_MODE_OK = orig_ok
+  assert out == {}, out
+  assert ok_after is True, ok_after
+
+
+def test_call_rejection_disables_json_mode():
+  """上游明确拒绝 response_format（400 且文案提到它）→ 降级普通模式重试。"""
+  from core.model_gateway import model_gateway
+  from service.scheduled_task.report import narrate as narrate_mod
+  seen = []
+
+  async def chat(**kw):
+    seen.append(kw)
+    if len(seen) == 1:
+      raise _BadRequest('unsupported response_format parameter')
+    return '{"a":1}'
+
+  orig_chat, orig_ok = model_gateway.chat, narrate_mod._JSON_MODE_OK
+  model_gateway.chat = chat
+  narrate_mod._JSON_MODE_OK = True
+  try:
+    out = asyncio.run(narrate_mod._call('s', {'a': 1}, retries=1, label='x'))
+    ok_after = narrate_mod._JSON_MODE_OK
+  finally:
+    model_gateway.chat = orig_chat
+    narrate_mod._JSON_MODE_OK = orig_ok
+  assert out == {'a': 1}, out
+  assert len(seen) == 2, seen
+  assert seen[0].get('json_mode') is True and seen[1].get('json_mode') is False, seen
+  assert ok_after is False, ok_after
+
+
+def test_action_call_tokens_by_period():
+  """年度事件行动计划预算 6000，其余周期 2000，其它章仍 2000。"""
+  from service.scheduled_task.report import narrate as narrate_mod
+  seen = []
+
+  async def fake_call(system, payload, *, retries, label, max_tokens=2000):
+    seen.append((label, max_tokens))
+    return {}
+
+  orig = narrate_mod._call
+  narrate_mod._call = fake_call
+  try:
+    asyncio.run(narrate_mod.narrate(
+      {'window': {'period': 'yearly', 'scope': '全国各园区'}}, {},
+      EVENT_YEARLY_SPEC, retries=0))
+    yearly_seen = list(seen)
+    seen.clear()
+    asyncio.run(narrate_mod.narrate(
+      {'window': {'period': 'weekly', 'scope': '全国各园区'}}, {},
+      EVENT_SPEC, retries=0))
+    weekly_seen = list(seen)
+  finally:
+    narrate_mod._call = orig
+  y = [t for lbl, t in yearly_seen if lbl == '行动计划']
+  w = [t for lbl, t in weekly_seen if lbl == '行动计划']
+  assert y == [narrate_mod._YEARLY_ACTION_MAX_TOKENS] == [6000], y
+  assert w == [narrate_mod._ACTION_MAX_TOKENS] == [2000], w
+  others = [t for lbl, t in yearly_seen if lbl != '行动计划']
+  assert others and all(t == 2000 for t in others), others
 
 
 def main() -> int:

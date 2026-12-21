@@ -157,7 +157,7 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
     if _has_chart(spec, 'park_specialty', role):
       lines += _matrix_facts(stats.get('park_specialty'), 'parks', 'specialties', '园区×专业')
     if _has_chart(spec, 'dc_level', role):
-      lines += _matrix_facts(stats.get('dc_level'), 'dcs', 'levels', '机房×级别')
+      lines += _matrix_facts(stats.get('dc_level'), 'dcs', 'levels', '部门×级别')
   elif role == 'level':
     bl = impact_level(stats, details)
     # 周报改用**影响时长**（详情口径）时本表与图都是它，事实必须同源 —— 否则模型会照着

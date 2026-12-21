@@ -77,13 +77,38 @@ _ALARM_STATUS_RECOVERED = '3'
 
 # B1-M4 / B1-M2 的事件通报（格式有问题）暂不计入事件统计，只看标题
 _IGNORED_TITLE_RE = re.compile(
-  r'(?<![0-9A-Za-z])B1[\s\-_]?M[24](?![0-9A-Za-z])', re.IGNORECASE,
+  r'(?<![0-9A-Za-z])B1[\s\-_－—–]?M[24](?![0-9A-Za-z])', re.IGNORECASE,
 )
+
+_BARE_SOS_RE = re.compile(r'^\s*速报\s*[：:]\s*\S')
 
 
 def is_ignored_report_title(title: str) -> bool:
   """B1-M4 / B1-M2 事件通报（格式有问题）暂不计入事件统计。"""
   return bool(_IGNORED_TITLE_RE.search(title or ''))
+
+
+def is_ignored_bare_sos(text: str) -> bool:
+  """单行裸速报（`速报：<一句描述>`，无换行、无【】/[] 结构化标签）→ 忽略。"""
+  s = (text or '').strip()
+  if '\n' in s or '【' in s or '[' in s:
+    return False
+  return bool(_BARE_SOS_RE.match(s))
+
+
+def is_ignored_report(title: str, text: str = '') -> bool:
+  """事件统计忽略判断（写侧 classify 与读侧 load_reports/pending_reports 共用）。
+
+  - 标题含 B1-M4 / B1-M2（`is_ignored_report_title`）
+  - 正文首行含 B1-M4 / B1-M2（`【速报】B1-M4…` 这类标题只取到「速报」）
+  - 单行裸速报 `速报：<描述>`（`is_ignored_bare_sos`；title 缺省时也看 title）
+  """
+  if is_ignored_report_title(title):
+    return True
+  heading = (text or '').strip().split('\n', 1)[0]
+  if heading and is_ignored_report_title(heading):
+    return True
+  return is_ignored_bare_sos(text or title)
 
 
 def event_type(name: str) -> str:

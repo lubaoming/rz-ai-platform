@@ -43,16 +43,17 @@ COLUMNS = ('日期', '发生时间', '工单编号', '事件名称', '部门', '
 
 _STATUS_TEXT = {
   'matched': '已关联',
-  'not_covered': '未覆盖（非廊坊或早于 2026-10-29）',
-  'no_alarm': '±2 分钟内无告警',
+  'not_covered': '未覆盖（园区未接入或早于数据起始日）',
+  'no_alarm': '发生时间那一秒无告警',
   'ambiguous': '多候选待判定',
+  'mismatch': '同秒告警与事件矛盾',
   'unknown': '暂无法判定',
   'no_time': '缺发生时间',
   'fetch_error': '取详情失败',
   'undecided': '未判定',
 }
 
-_MATCH_TEXT = {'point': '点位签名', 'time': '时间窗唯一候选', 'llm': '模型仲裁'}
+_MATCH_TEXT = {'point': '点位签名', 'time': '同秒唯一候选', 'llm': '模型仲裁'}
 
 
 def _err(message: str) -> str:
@@ -443,8 +444,8 @@ async def event_alarm_link(
     ticket_no: 事件工单编号（如 `SJ20261030001`）。与 `start` 至少给一个；同时给时以它为准。
     start: 起始日期 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM`（按事件发生时间筛）。
     end: 结束日期，精度与 `start` 一致；留空 = start 当天（带时分则 1 小时）。
-    park: 园区口径，如 `廊坊`（园区名或短名都行）。留空/`全国` = 全国口径
-      （法人主体经公司档案换算园区）。判定结论按口径分开存，互不串用。
+    park: 园区口径，如 `廊坊`（园区名或短名都行，可选：廊坊/平湖/惠州/佛山/重庆）。
+      留空/`全国` = 全国口径（法人主体经公司档案换算园区）。判定结论按口径分开存，互不串用。
     refresh: 默认 false：命中判定表直接出结论；true = 忽略已存判定、全部重算并覆盖写回。
     link_missing: 默认 true：缺失的发生补判；false 只标注「未判定」，不补算、不查 DCIM。
   """

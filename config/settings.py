@@ -305,6 +305,9 @@ class Settings(BaseSettings):
   # 判定规则变更、或要按新规则重判时置 True：读取被绕过、重算后按同一 _id 覆盖写回。
   # 日常保持 False，避免每份报告重复点查/仲裁。
   SCHEDULED_TASK_REPORT_ALARM_REFRESH: bool = False
+  # 年度分析报告先不上（用户口径）：关时四类工单（故障/问题/事件/阈值）的 yearly 预设不生成、
+  # 不复活、页面与 /presets 不展示年度预设与产出；库里已有年度任务被 stale 清理停用（不删）。
+  SCHEDULED_TASK_REPORT_YEARLY_ENABLED: bool = False
   # 定时任务并发闸（跨进程 Redis 计数）：调度器是"到点就 asyncio.create_task"，**原本无上限** ——
   # 多份重任务撞在一起会同时打上游，而上游对长流式生成本就不稳（并发越高越易被抢占）。
   # 上限只为保护、不为提速（报告仍按错峰逐档跑）。
@@ -617,6 +620,10 @@ class Settings(BaseSettings):
   CHANGE_NOTICE_CONTACT_LEVEL_ENABLED: bool = True
   # 等级命中缓存 7 天（查无此人固定 1 天）。
   CHANGE_NOTICE_CONTACT_LEVEL_TTL: int = 604800
+  # 变更统计直接屏蔽的账号（sender_id，open_id 或 app_id，逗号分隔）：仅作追加，
+  # 默认 4 个交接班卡片 open_id 账号已内置在 `workflow._IGNORED_SENDER_IDS`。
+  # 勿加 `cli_c08abc1da138d00f`（日常运维通知机器人，真实变更卡片）。
+  CHANGE_NOTICE_IGNORED_SENDER_IDS: str = ''
   # 变更通知**合规周报**（分析报告 · `changenotice__nationwide__weekly`）的判定参数。
   # 规则①：计划开始后多少分钟内发开始通知仍算合规（默认 0 = 晚于计划开始即不合规）。
   CHANGE_COMPLIANCE_LATE_START_GRACE_MINUTES: int = 0
@@ -933,6 +940,14 @@ class Settings(BaseSettings):
   INFRARED_QUALITY_IMAGE_DIR: str = str(
     Path(__file__).parent.parent / 'data' / 'infrared_quality'
   )
+
+  # ==================== 对外集成接口（/api/v1/integrations/） ====================
+  INTEGRATION_API_ENABLED: bool = False
+  INTEGRATION_API_KEYS: str = ''                # 逗号分隔；空 = 全部拒绝（fail-closed）
+  INTEGRATION_API_INFRARED_MAX_FILES: int = 50
+  INTEGRATION_API_INFRARED_MAX_IMAGE_MB: int = 20
+  INTEGRATION_API_INFRARED_QUEUE_TIMEOUT: int = 600      # 等单飞租约的最长秒数
+  INTEGRATION_API_INFRARED_STALE_SECONDS: int = 1800     # 读侧判断任务中断
 
   # ==================== 应急演练记录合规审查 ====================
   # 取每个演练周的 4 份班组 PDF（扫描件）→ 云端 MinerU OCR → 检索知识库 EOP →

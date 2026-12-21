@@ -82,6 +82,25 @@ def _human_only(rows: list[dict]) -> list[dict]:
 # 佛山/惠州：早先只有这两园区的机器人卡片纳统计，`cli._diag` 仍用它做诊断标注（统计主链已按全园区）。
 _CARD_PARKS = frozenset({'佛山', '惠州'})
 
+# 「交接班助手」账号（按账号直接排除，与变更统计无关）：实际为各园区共用的 open_id 账号
+# 发的「<园区> <分部> <日期> 白班/夜班值班人员」卡片（sender 为空、sender_id_type=open_id），
+# 不是 app_id 机器人；生产实测这四个账号 100% 是交接班卡片。可用
+# `CHANGE_NOTICE_IGNORED_SENDER_IDS`（逗号分隔）追加；另靠 `_is_handover_card` 头部「值班人员」/
+# 内容标记兜底（惠州仅 1 条交互卡片交接班、来自个人账号，靠兜底拦，不拉黑个人账号）。
+# 绝不能加入 `cli_c08abc1da138d00f`（日常运维通知机器人，真实变更卡片）。
+_IGNORED_SENDER_IDS: frozenset[str] = frozenset({
+  'ou_55d438ababb7d31eceddb0b45dc8ef22',  # 廊坊
+  'ou_c873193d3c629b86e5be5d594527cd83',  # 平湖
+  'ou_352d20c7c8c6bf97117433c0221ea8c4',  # 重庆
+  'ou_25bcd9cbe50daf92e687066a80ef51e3',  # 佛山
+})
+# 交接班卡片特有的运行情况字段（命中 ≥2 个即判为交接班卡片；变更卡片不含这些字段）。
+_HANDOVER_MARKERS = (
+  '消防主机运行情况', '防火门监控运行情况', '应急照明及疏散指示运行情况',
+  '消防电源监控运行情况', '动环监控系统运行情况', '五方对讲系统运行情况',
+  '蓄冷罐液位', '蓄冷罐温度均值',
+)
+
 
 def _cell_text(cell) -> str:
   """表格单元格取文本（可能是裸字符串、`{text/content}` 对象或嵌套 dict）。"""
@@ -381,18 +400,55 @@ async def _background_refresh(marker: str, day: str, parks_key: str,
     _lock_release(key, token)
 
 
-def _is_handover_card(row: dict, text: str) -> bool:
-  """「交接班助手」发的交接班卡片（固定发件人，或标题/正文首行含「交接班」）。
+def _ignored_sender_ids() -> set[str]:
+  ids = set(_IGNORED_SENDER_IDS)
+  ids |= config.ignored_sender_ids()
+  return ids
 
-  WS 机器人卡片的 `sender` 姓名可能为空（`_sender_name` 取不到 open_id 姓名），故除固定姓名
-  「交接班助手」外，再用内容标记兜底：标题（`_title` 取首个【】或前 40 字）或正文首行含
-  「交接班」。变更卡片首行恒为 `【地点】-变更…`，不会误伤。
+
+def _raw_header_titles(raw) -> list[str]:
+  """卡片 raw 里的标题字段（`body.title` / `user_dsl.header.title.content`）。"""
+  out: list[str] = []
+  try:
+    body = raw.get('body') if isinstance(raw, dict) else None
+    if isinstance(body, str):
+      body = json.loads(body)
+    if not isinstance(body, dict):
+      return out
+    title = body.get('title')
+    if isinstance(title, str) and title.strip():
+      out.append(title)
+    dsl = body.get('user_dsl')
+    if isinstance(dsl, str):
+      dsl = json.loads(dsl)
+    if isinstance(dsl, dict):
+      header = ((dsl.get('header') or {}).get('title') or {}).get('content')
+      if isinstance(header, str) and header.strip():
+        out.append(header)
+  except Exception:
+    return out
+  return out
+
+
+def _is_handover_card(row: dict, text: str, raw: dict | None = None) -> bool:
+  """「交接班助手」发的交接班卡片（非变更统计）。
+
+  必须在 `_card_text` 重建正文**之后**调用：WS 机器人卡片的 `sender` 姓名常为空、`text`
+  只是占位符，重建后的头部/正文才是真实内容。判据：发件人姓名/库内 `title`、raw 头部标题
+  （`body.title` / `user_dsl.header.title.content`）含「交接班」或「值班人员」（交接班卡片
+  真实标题是 `…夜班值班人员`，不含「交接班」三字；真实变更卡片头恒为 `【地点】-变更…`，
+  且正文里的「值班人员」字样只在正文、不在标题）、正文首行含「交接班」，或命中交接班特有
+  的运行情况字段（`_HANDOVER_MARKERS` ≥2 个）。
   """
   if '交接班助手' in (row.get('sender') or ''):
     return True
-  if '交接班' in (row.get('title') or ''):
+  if '交接班' in (row.get('title') or '') or '值班人员' in (row.get('title') or ''):
     return True
-  return '交接班' in text.split('\n', 1)[0]
+  if any(('交接班' in h or '值班人员' in h) for h in _raw_header_titles(raw or {})):
+    return True
+  if '交接班' in text.split('\n', 1)[0]:
+    return True
+  return sum(1 for m in _HANDOVER_MARKERS if m in text) >= 2
 
 
 def _is_empty_event(event: dict) -> bool:
@@ -423,6 +479,7 @@ def parse_message_rows(rows: list[dict],
     那些纯文本报文会被滤掉整段变 0）。
   """
   parsed: list[dict] = []
+  ignored_ids = _ignored_sender_ids()
   for row in rows:
     park = chat_to_park.get(row.get('chat_id') or '', '')
     text = row.get('text') or ''
@@ -434,10 +491,14 @@ def parse_message_rows(rows: list[dict],
       # 只统计交互卡片；纯文本报文（text/post）不再纳入
       if not (isinstance(raw, dict) and raw.get('msg_type') == 'interactive'):
         continue
-      if _is_handover_card(row, text):
+      # 「交接班助手」机器人账号直接排除（与变更统计无关，不解析）
+      if (row.get('sender_id') or '').strip() in ignored_ids:
         continue
       # 卡片正文重建：WS 入库的 `text` 只是占位符（请升级至最新版本），真实正文在 user_dsl。
+      # 必须在交接班判定**之前**重建，否则判的是占位符文本、重建后的正文绕过交接班闸。
       text = _card_text(raw) or text
+      if _is_handover_card(row, text, raw):
+        continue
     # 姓名未反查到时留空（别把 open_id 当名字），展示层写「未知发送者」
     event = parse.parse_message(
       text, row.get('create_time') or 0, park=park,

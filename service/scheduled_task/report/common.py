@@ -706,6 +706,13 @@ def _draw_rhythm(rhythm, name: str, plt, rz_save) -> None:
 # ==================== 综合评分（雷达图）：五类报告共用 ====================
 # 把分散在各章的率/时长折成 3~6 个业务维度的 0~100 分，一眼看出强项/短板与环比。
 # **全部确定性**：评分规则写进各 spec 的「数据说明」，维度含义由各 compute 逐维给出。
+# 2026-12-19 用户要求：规模控制与时效类不再线性「100−增幅/100−率」（单量翻倍直接 0 分、
+# 超时率 95% 只剩 4.9 分，雷达视觉放大负面影响）→ 压缩线性 + 下限 40。
+_SCALE_SLOPE = 0.4          # 规模控制：每 1% 增幅扣 0.4 分
+_SCALE_MAX_DEDUCT = 60.0    # 规模控制最多扣 60 分（下限 40）
+_RATE_SLOPE = 0.6           # 时效类：100 − 0.6 × 超时率
+_RATE_FLOOR = 40.0          # 时效类下限 40 分
+
 
 def _clamp_score(value) -> float:
   return max(0.0, min(100.0, float(value)))
@@ -718,11 +725,12 @@ def _round_score(value) -> float:
 
 
 def _scale_score(total, prev_total) -> float:
-  """规模控制：单量增长按增幅扣分，持平或下降满分；无上期基数不扣分。"""
+  """规模控制：增长按增幅扣 0.4×增幅% 分，最多扣 60 分（下限 40）；持平或下降满分；
+  无上期基数不扣分。"""
   if not prev_total:
     return 100.0
   growth = (int(total) - int(prev_total)) / float(prev_total) * 100
-  return 100.0 - max(0.0, growth)
+  return 100.0 - min(_SCALE_MAX_DEDUCT, _SCALE_SLOPE * max(0.0, growth))
 
 
 # 单量增减的极性按「报告对象含义」区分（与 narrate._TICKET_MEANINGS 同源）：
@@ -795,8 +803,8 @@ def _volume_verdict(total, prev_total, unit: str = '起', ticket: str = '',
 
 
 def _rate_score(rate) -> float:
-  """率越低越好：100 − rate；字段拿不到（None）记 0 分。"""
-  return 100.0 - float(rate) if rate is not None else 0.0
+  """时效类：率越低越好，100 − 0.6×rate（下限 40）；字段拿不到（None）记 0 分。"""
+  return max(_RATE_FLOOR, 100.0 - _RATE_SLOPE * float(rate)) if rate is not None else 0.0
 
 
 def _band_score(value, bands) -> float:
@@ -831,7 +839,10 @@ def _build_scorecard(items, cur_raw: dict = None, prev_raw: dict = None) -> dict
 
 def _draw_scorecard(sc, name, plt, rz_save, show_prev: bool = True,
                     cur_label: str = '本期', prev_label: str = '上一期') -> None:
-  """雷达图：上一期虚线 + 本期实线；环线不标数字（图上不加数值标签的硬规则）。
+  """雷达图：上一期虚线 + 本期实线，环线不标刻度数字。
+
+  2026-12-19 用户要求撤掉雷达径向刻度（此前曾作为唯一业务例外保留 20/40/60/80/100），
+  现回到「图上不加任何数值标签」硬规则。
 
   `show_prev=False`（无上一期可用时）不画上一期虚线/填充，图例只留本期。
   默认 True → 五类兄弟报告行为逐字不变。年度报告传「本年 / 去年」。
@@ -852,9 +863,14 @@ def _draw_scorecard(sc, name, plt, rz_save, show_prev: bool = True,
   ax.set_xticks(angles[:-1])
   ax.set_xticklabels(labels)
   ax.set_ylim(0, 100)
+  # 环线位置固定但**不标刻度数字**（2026-12-21 用户反馈径向数字压线难看）；
+  # tick_params(length=0) 去掉轴上的小刻度短线，刻度只留维度名。
   ax.set_yticks([20, 40, 60, 80, 100])
-  ax.set_yticklabels([])              # 环线不标数字：图上不加任何数值标签（硬规则）
-  ax.grid(color='#dfe8f2')
+  ax.set_yticklabels([])
+  ax.tick_params(axis='both', length=0)
+  ax.grid(color='#e3ecf4')
+  ax.spines['polar'].set_color('#9db3c8')
+  ax.spines['polar'].set_linewidth(1.0)
   if show_prev:
     prev_vals = [float(v) for v in sc['prev']] + [float(sc['prev'][0])]
     ax.plot(angles, prev_vals, color=prev_c, linewidth=1.6, linestyle='--',

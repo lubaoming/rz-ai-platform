@@ -258,8 +258,8 @@ def test_scorecard_dimensions_and_meanings():
   assert len(sc['cur']) == len(sc['prev']) == 5, sc
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   assert all(r['含义'].strip() for r in sc['rows']), sc
-  # 规模控制交换参数：本期 2→6 增幅扣到 0，上一期 6→2 下降给满分
-  assert (sc['rows'][0]['本期'], sc['rows'][0]['上一期']) == (0, 100), sc
+  # 规模控制交换参数：本期 2→6 增幅 200% → 0.4×200=80 扣满 60 → 40；上一期 6→2 下降给满分
+  assert (sc['rows'][0]['本期'], sc['rows'][0]['上一期']) == (40, 100), sc
   ag, q = s['aging'], s['quality']
   assert sc['cur'][1] == float(q['close_rate']), sc
   over_rate = _pct(ag['over_n'], ag['open_n']) if ag['open_n'] else 0

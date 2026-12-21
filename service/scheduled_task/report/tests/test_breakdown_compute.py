@@ -323,7 +323,7 @@ def test_scorecard_dimensions_and_meanings():
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   assert all(r['含义'].strip() for r in sc['rows']), sc
   q = s['quality']
-  assert sc['cur'][1] == round(100 - q['over_6h_rate'], 1), sc
+  assert sc['cur'][1] == round(max(40.0, 100 - 0.6 * q['over_6h_rate']), 1), sc
   assert sc['cur'][2] == round(0.6 * q['closed_rate'] + 0.4 * (100 - q['reject_rate']), 1), sc
   assert sc['cur'][3] == round(100 - q['repeat_rate'], 1), sc
   assert sc['cur'][4] == round(100 - s['risk']['high_open_n'] / s['total'] * 100, 1), sc

@@ -404,11 +404,11 @@ def test_scorecard_dimensions_and_meanings():
   assert len(sc['cur']) == len(sc['prev']) == 5, sc
   assert all(0 <= v <= 100 for v in sc['cur'] + sc['prev']), sc
   assert all(r['含义'].strip() for r in sc['rows']), sc
-  # 规模控制必须交换参数：本期 2→6 增幅扣到 0，上一期 6→2 下降给满分
-  assert (sc['rows'][0]['本期'], sc['rows'][0]['上一期']) == (0, 100), sc
+  # 规模控制必须交换参数：本期 2→6 增幅 200% → 0.4×200=80 扣满 60 → 40；上一期 6→2 下降给满分
+  assert (sc['rows'][0]['本期'], sc['rows'][0]['上一期']) == (40, 100), sc
   q = s['quality']
   assert sc['cur'][1] == s['schedule']['on_time_rate'], sc
-  assert sc['cur'][2] == round(100 - q['approve_timeout_rate'], 1), sc
+  assert sc['cur'][2] == round(max(40.0, 100 - 0.6 * q['approve_timeout_rate']), 1), sc
   assert sc['cur'][3] == round(0.6 * (100 - q['open_rate'])
                                + 0.4 * (100 - q['reject_rate']), 1), sc
   # 紧急变更 2 单 / 6 单 = 33.3% → 66.7 分

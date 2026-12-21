@@ -79,6 +79,14 @@ def test_format() -> None:
   _ok(checks._minutes(100, 160) == 1.0, '分钟数')
   _ok(checks._minutes(0, 60) == '' and checks._minutes(160, 100) == '',
       '无效/倒挂 → 空串')
+  _ok(checks._duration_text(1000, 1020) == '20秒', '处理时长不足 1 分钟写秒')
+  _ok(checks._duration_text(1000, 1059) == '59秒', '59 秒边界')
+  _ok(checks._duration_text(1000, 1060) == '1分钟', '60 秒起写分钟')
+  _ok(checks._duration_text(1000, 1090) == '1.5分钟', '带小数的分钟')
+  _ok(checks._duration_text(1000, 2200) == '20分钟', '整分钟不带小数')
+  _ok(checks._duration_text(0, 0) == '' and checks._duration_text(160, 100) == ''
+      and checks._duration_text(None, 60) == '',
+      '无效/倒挂 → 空串')
 
   # 大楼名称：园区短码 + 楼宇号（与值守台账 LF-A1 / PH-B1M1M2 的写法一致）
   _ok(checks._building_code('廊坊A', '廊坊园区A1数据中心') == 'LF-A1', '大楼名称 LF-A1')
@@ -152,9 +160,18 @@ def test_row_transforms() -> None:
   }], checks.premature_close, start_s, end_s, now_s)
   row = rows[0]
   _ok(row['处理结果'] == '已恢复正常', '处理结果解码')
-  _ok(row['处理时长(分钟)'] == 20.0, '处理时长 = end - start')
+  _ok(row['处理时长'] == '20分钟', '处理时长 = end - start')
   _ok(row['告警已持续(分钟)'] == 120.0, '告警已持续从发生算起')
   _ok(row['当前告警状态'] == '刷新', '刷新态也算未解除')
+
+  # 不足 1 分钟：写秒
+  rows = _with_query([{
+    'cluster': '佛山C', 'order_no': 'wo-3', 'space_name': '佛山园区', 'device_name': 'PDU',
+    'point_name': '电流', 'alarm_level': 3, 'content': '过流',
+    'alarm_time': now_s - 7200, 'start_time': now_s - 3000, 'end_time': now_s - 2975,
+    'handler': '李四', 'process_result': 2, 'alarm_status': '2',
+  }], checks.premature_close, start_s, end_s, now_s)
+  _ok(rows[0]['处理时长'] == '25秒', '处理时长不足 1 分钟写秒')
 
   rows = _with_query([{
     'day': date(2026, 10, 27), 'cluster': '惠州D', 'space_guid': 'sp-1',
@@ -232,6 +249,37 @@ def test_response_timeout_sql_caliber() -> None:
                 'NOT EXISTS', 'a.alarm_time <= %s'):
     _ok(token in sql, f'响应超时 SQL 应含 {token}')
   _ok('response_time - a.alarm_time' not in sql, '不能退回「已响应但慢」口径')
+
+
+def test_shield_alarm_excluded_sql() -> None:
+  """四项检查都应排除屏蔽告警（`IS NOT TRUE` 保留 NULL 老数据）。"""
+  for name in ('_RESPONSE_TIMEOUT_SQL', '_UNCLOSED_ORDER_SQL',
+               '_PREMATURE_CLOSE_SQL', '_REPEAT_SQL'):
+    sql = getattr(checks, name)
+    _ok('a.shield_alarm IS NOT TRUE' in sql, f'{name} 应排除屏蔽告警')
+    _ok('a.shield_alarm IS FALSE' not in sql, f'{name} 不能用 IS FALSE（会丢 NULL 老数据）')
+
+
+def test_list_hidden_columns() -> None:
+  """人工填报列（恒空）只在 repeat_alarm，页面列表读侧隐藏。"""
+  hidden = checks.LIST_HIDDEN_COLUMNS
+  _ok(hidden == ('问题是否解决', '解决办法', '填报人'), '隐藏列清单')
+  _ok(all(col in checks.COLUMNS['repeat_alarm'] for col in hidden),
+      '隐藏列都在重复告警列声明里')
+  for key, columns in checks.COLUMNS.items():
+    if key == 'repeat_alarm':
+      continue
+    _ok(not any(col in columns for col in hidden), f'{key} 不应含隐藏列')
+
+  now_s = int(_at(date(2026, 10, 27), 9, 0).timestamp())
+  rows = _with_query([{
+    'day': date(2026, 10, 27), 'cluster': '廊坊A', 'space_guid': 'sp-1',
+    'space_name': '', 'device_name': '', 'point_name': '', 'max_level': 3,
+    'content': '', 'n': 3, 'first_s': now_s - 60, 'last_s': now_s,
+    'last_alarm_status': '3', 'process': None, 'process_result': None,
+    'order_status': None, 'order_no': None,
+  }], checks.repeat_alarm, now_s - 3600, now_s, now_s)
+  _ok(all(rows[0][col] == '' for col in hidden), '重复告警人工填报列恒空')
 
 
 # ==================== 汇总 / 总览矩阵 ====================
@@ -313,6 +361,8 @@ def main() -> None:
   test_format()
   test_row_transforms()
   test_columns_match_rows()
+  test_shield_alarm_excluded_sql()
+  test_list_hidden_columns()
   test_summary_matrix()
   test_xlsx_empty_and_full()
   print(f'合规检查自检通过：{_passed} 项')

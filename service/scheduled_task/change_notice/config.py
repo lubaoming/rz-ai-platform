@@ -25,3 +25,9 @@ def configured_parks() -> list[str]:
 
 def cron() -> str:
   return (getattr(settings, 'CHANGE_NOTICE_CRON', '') or '10 18 * * *').strip()
+
+
+def ignored_sender_ids() -> set[str]:
+  """`CHANGE_NOTICE_IGNORED_SENDER_IDS`（逗号分隔的 sender_id：open_id 或 app_id）→ 集合。"""
+  raw = getattr(settings, 'CHANGE_NOTICE_IGNORED_SENDER_IDS', '') or ''
+  return {item.strip() for item in str(raw).split(',') if item.strip()}

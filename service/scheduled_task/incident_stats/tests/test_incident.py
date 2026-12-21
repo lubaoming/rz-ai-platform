@@ -158,7 +158,15 @@ def test_classify():
   # 用户口径：关键字字面匹配，不要求「数据中心」前缀
   assert feishu.classify(_CARD) == 'first'                       # 卡片「事件通报」= 首报
   assert feishu.classify('【RZ-CQ-A1数据中心事件速报】') == 'sos'
-  assert feishu.classify('速报：M1-204 机房漏水') == 'sos'
+  # 单行裸速报（只一句信息、无结构化字段）不计入事件统计
+  assert feishu.classify('速报：M1-204 机房漏水') == 'other'
+  assert feishu.classify('速报：B1-M4数据中心A系统3#制冷单元V3Q5电动阀门故障') == 'other'
+  assert feishu.classify('速报：B1－M4数据中心A系统3#制冷单元故障') == 'other'
+  assert feishu.classify('速报：B1—M4数据中心A系统3#制冷单元故障') == 'other'
+  assert feishu.classify('【速报】B1-M4数据中心A系统3#制冷单元故障') == 'other'
+  # 多行结构化速报仍算速报
+  assert feishu.classify(
+    '【RZ-FS-A3数据中心速报】\n【发生时间】2026-11-05 10:00:00') == 'sos'
   # 速报优先于通报 —— 速报正文常写「已通报二线」，先判通报会把速报算成首报
   assert feishu.classify('【RZ-FS-A3数据中心速报】\n已通报二线工程师') == 'sos'
   assert feishu.classify('今天进展怎么样') == 'other'
@@ -196,6 +204,9 @@ def test_ignored_title_predicate():
     'RZ-LF-B1 M2事件通报',
     'RZ-LF-B1_M2事件通报',
     'rz-b1-m4 数据中心事件通报',
+    'RZ-B1－M4数据中心事件通报',
+    'RZ-B1—M4事件通报',
+    'RZ-B1–M2事件通报',
   ):
     assert rules.is_ignored_report_title(title), title
   for title in (
@@ -208,6 +219,27 @@ def test_ignored_title_predicate():
     None,
   ):
     assert not rules.is_ignored_report_title(title), title
+
+
+def test_ignored_report_predicate():
+  """事件统计忽略判断：标题/首行 B1-M4/M2 + 单行裸速报，不误伤结构化速报。"""
+  for title, text in (
+    ('速报', '速报：M1-204 机房漏水'),
+    ('速报', '【速报】B1-M4数据中心A系统3#制冷单元故障'),
+    ('RZ-B1-M4数据中心事件通报', ''),
+    ('速报', '速报：B1－M4数据中心A系统故障'),
+    ('B1-M2数据中心速报', '任意正文'),
+  ):
+    assert rules.is_ignored_report(title, text), (title, text)
+  for title, text in (
+    ('RZ-LF-A12数据中心速报',
+     '【RZ-LF-A12数据中心速报】\n【发生时间】2026-11-05 10:00:00'),
+    ('速报', '数据中心 【速报】 事件'),
+    ('', _EWATCH),
+    ('', '速报：M1-204 机房漏水\n已通报二线'),
+    ('速报：M1-204 机房漏水', '速报：M1-204 机房漏水\n已通报二线'),
+  ):
+    assert not rules.is_ignored_report(title, text), (title, text)
 
 
 def test_classify_by_chat():
@@ -2311,10 +2343,15 @@ def test_load_reports_filters_ignored_titles():
   from types import SimpleNamespace
 
   rows = [
-    {'id': 1, 'kind': 'sos', 'title': 'RZ-LF-A12数据中心速报'},
-    {'id': 2, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一发生'},
-    {'id': 3, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一进展三'},
-    {'id': 4, 'kind': 'first', 'title': None},
+    {'id': 1, 'kind': 'sos', 'title': 'RZ-LF-A12数据中心速报',
+     'text': '【RZ-LF-A12数据中心速报】\n【发生时间】2026-11-05 10:00:00'},
+    {'id': 2, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一发生', 'text': ''},
+    {'id': 3, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一进展三', 'text': ''},
+    {'id': 4, 'kind': 'first', 'title': None, 'text': None},
+    {'id': 5, 'kind': 'sos', 'title': '速报',
+     'text': '速报：B1-M4数据中心A系统3#制冷单元V3Q5电动阀门故障'},
+    {'id': 6, 'kind': 'sos', 'title': '速报：M1-204 机房漏水',
+     'text': '速报：M1-204 机房漏水'},
   ]
 
   class _Cur:

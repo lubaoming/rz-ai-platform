@@ -268,10 +268,15 @@ def test_row_columns_and_status_text():
   assert row['告警值'] == '12.5 A' and row['越限档'] == '一般、提示', row
   assert '提示 高于 10' in row['四档阈值'] and '紧急 —' in row['四档阈值'], row
   assert row['工单编号'] == 'T1' and row['部门'] == 'A1分部', row
+  row_time = tool_mod._row(
+    dict(item, view={'status': 'matched', 'match': 'time', 'reason': ''}),
+    _alarm_view())
+  assert row_time['匹配方式'] == '同秒唯一候选', row_time
 
-  for status, text in (('not_covered', '未覆盖（非廊坊或早于 2026-10-29）'),
-                       ('no_alarm', '±2 分钟内无告警'),
+  for status, text in (('not_covered', '未覆盖（园区未接入或早于数据起始日）'),
+                       ('no_alarm', '发生时间那一秒无告警'),
                        ('ambiguous', '多候选待判定'),
+                       ('mismatch', '同秒告警与事件矛盾'),
                        ('unknown', '暂无法判定'),
                        ('no_time', '缺发生时间')):
     item2 = dict(item, view={'status': status, 'match': '', 'reason': ''})

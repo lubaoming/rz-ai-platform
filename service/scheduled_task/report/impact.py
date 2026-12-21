@@ -15,7 +15,7 @@
 import re
 
 from service.scheduled_task.report.causes import CAUSE_KEYWORDS, classify
-from service.scheduled_task.report.common import _human_minutes, _pct
+from service.scheduled_task.report.common import _human_minutes, _pct, _pct_text
 
 # 影响时长的最短有效样本：少于此数不出分布（三条以下的"分布"只有形状、没有信息）
 MIN_VALID = 3
@@ -79,6 +79,44 @@ def _level_of(raw) -> str:
 def _clip(value, limit: int) -> str:
   text = '' if value is None else str(value).strip()
   return text[:limit]
+
+
+# 详情接口的「专业」是平台码值（与各 compute 的 SPECIALTY_LABEL 同表），不是中文；
+# 未登记码回退 `专业{code}`，已是中文的输入原样透传（测试与既有数据都依赖这点）。
+_SPECIALTY_LABEL = {'1': '供配电', '2': '制冷', '4': '智能化', '8': '其他'}
+
+# `park` 由列表 companyName（法人主体）回填，按「工单前缀」或「法人主体」换成园区短名，
+# 都命不中时原样返回（保留已友好的园区名与未知值，不猜）。
+_PARK_BY_PREFIX = {
+  'LF': '廊坊园区', 'FS': '佛山园区', 'HZ': '惠州园区',
+  'PH': '平湖园区', 'CQ': '重庆园区',
+}
+_PARK_BY_COMPANY = {
+  '润泽科技发展有限公司': '廊坊园区',
+  '广东润惠科技发展有限公司': '佛山园区',
+  '惠州润信科技发展有限公司': '惠州园区',
+  '浙江泽悦信息科技有限公司': '平湖园区',
+  '重庆润泽智惠大数据有限公司': '重庆园区',
+}
+
+
+def _specialty_name(raw) -> str:
+  text = str(raw or '').strip()
+  if not text:
+    return ''
+  if text.isdigit():
+    return _SPECIALTY_LABEL.get(text, f'专业{text}')
+  return text
+
+
+def _park_name(park, ticket_no) -> str:
+  text = str(park or '').strip()
+  m = re.match(r'RZKJ-([A-Za-z0-9]+)-', str(ticket_no or '').strip())
+  if m and m.group(1).upper() in _PARK_BY_PREFIX:
+    return _PARK_BY_PREFIX[m.group(1).upper()]
+  if text in _PARK_BY_COMPANY:
+    return _PARK_BY_COMPANY[text]
+  return text
 
 
 def _impact_rows(details: dict) -> list[dict]:
@@ -161,3 +199,87 @@ def analyze(details: dict | None) -> dict:
     } for r in long_tail],
     'causes': classify(details, CAUSE_KEYWORDS),
   }
+
+
+def _level_num(level: str) -> int | None:
+  m = re.search(r'\d+', level or '')
+  return int(m.group(0)) if m else None
+
+
+def _share_dist(items: list[str], order: list[str] | None = None) -> list[dict]:
+  """值列表 → 分布行 `[{'类别', '单数', '占比'}]`。
+
+  `order` 给了就按它排（且零单档位也列出）；不给按单数降序。
+  """
+  counts = {k: 0 for k in order} if order is not None else {}
+  for v in items:
+    counts[v] = counts.get(v, 0) + 1
+  total = len(items)
+  keys = list(order) if order is not None else sorted(
+    counts, key=lambda k: (-counts[k], k))
+  return [{'类别': k, '单数': counts[k],
+           '占比': _pct_text(_pct(counts[k], total)) if total else '—'}
+          for k in keys]
+
+
+def analyze_high_level(rows: list | None, spec=None) -> dict:
+  """事件重点单（0–1 级）处置过程：有序明细 + 确定性分类统计（纯函数）。
+
+  排序：级别数字升序（0 级优先）→ 影响时长降序（解析不到排后）→ 编号。
+  跳过取数失败（带 `error`）的行；空输入返回 `available=False`。
+  """
+  items = [r for r in (rows or [])
+           if isinstance(r, dict) and not r.get('error') and (r.get('fields') or {})]
+  if not items:
+    return {'available': False, 'n': 0}
+  records = []
+  for it in items:
+    f = it.get('fields') or {}
+    minutes = _parse_minutes(f.get('影响时长'))
+    raw_dur = str(f.get('影响时长') or '').strip()
+    level = _level_of(f.get('级别'))
+    ticket_no = str(it.get('ticketNo') or f.get('工单编号') or '').strip()
+    specialty = _specialty_name(f.get('专业'))
+    park = _park_name(it.get('park'), ticket_no)
+    records.append({
+      'ticketNo': ticket_no, 'level': level, 'level_num': _level_num(level),
+      'minutes': minutes, 'specialty': specialty, 'park': park,
+      'row': {
+        '编号': ticket_no,
+        '事件名称': _clip(f.get('事件名称'), 60),
+        '级别': level or '—',
+        '专业': specialty or '—',
+        '园区': park or '—',
+        '影响时长': raw_dur or ('—' if minutes is None else _human_minutes(minutes)),
+        '原因摘要': _clip(f.get('原因分析'), _TRUNC['原因摘要']),
+        '过程摘要': _clip(f.get('处理过程'), _TRUNC['过程摘要']),
+        '结果摘要': _clip(f.get('处理结果'), _TRUNC['结果摘要']),
+      },
+    })
+  records.sort(key=lambda r: (
+    r['level_num'] if r['level_num'] is not None else 10 ** 6,
+    -r['minutes'] if r['minutes'] is not None else float('inf'),
+    r['ticketNo']))
+  n = len(records)
+  valid_dur = [r['minutes'] for r in records if r['minutes'] is not None]
+  level_items = [r['level'] or '未标注' for r in records]
+  level_order = sorted({x for x in level_items if x != '未标注'},
+                       key=lambda x: _level_num(x)
+                       if _level_num(x) is not None else 10 ** 6)
+  if '未标注' in level_items:
+    level_order.append('未标注')
+  out = {
+    'available': True, 'n': n, 'missing_duration': n - len(valid_dur),
+    'rows': [r['row'] for r in records],
+    'level_counts': _share_dist(level_items, level_order),
+    'duration_bands': _share_dist(
+      [_impact_bin(m) for m in valid_dur], _IMPACT_LABELS),
+  }
+  specs = [r['specialty'] for r in records]
+  if any(specs):
+    out['specialty'] = _share_dist([s or '未标注' for s in specs])
+  parks = [r['park'] for r in records]
+  if any(parks):
+    out['parks'] = _share_dist([p or '未标注' for p in parks])
+  out['causes'] = classify({'rows': items}, CAUSE_KEYWORDS)
+  return out

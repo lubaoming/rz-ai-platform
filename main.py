@@ -370,7 +370,7 @@ app.add_middleware(
   allow_origins=origins,
   allow_credentials=allow_creds,
   allow_methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allow_headers=['Authorization', 'Content-Type', 'X-Trace-Id'],
+  allow_headers=['Authorization', 'Content-Type', 'X-Trace-Id', 'X-API-Key', 'X-Caller'],
 )
 
 app.add_middleware(AuthMiddleware)
