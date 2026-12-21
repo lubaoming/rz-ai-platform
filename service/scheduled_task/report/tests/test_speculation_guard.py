@@ -245,7 +245,7 @@ def test_prompts_repositioned_as_evaluation():
   assert '周期性运行评价' in narrate._SUMMARY_SYSTEM
   assert '周期性运行评价' in narrate._ACTION_SYSTEM
   assert '不强制附带动作' in narrate._SECTION_SYSTEM
-  assert '0~3 条' in narrate._ACTION_SYSTEM
+  assert '{ACTION_CAPS}' in narrate._ACTION_SYSTEM
 
 
 def test_guard_drops_low_volume_as_monitoring_granularity():

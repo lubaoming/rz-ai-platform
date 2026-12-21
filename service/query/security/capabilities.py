@@ -172,7 +172,7 @@ CAPABILITIES: tuple[Capability, ...] = (
     description='查询监控点/摄像头清单（名称、编号、所属区域等），可按名称关键词与区域筛选。',
     params=_params({
       'keyword': '监控点名称关键词，如「东门」。',
-      'region': '所属区域名称关键词，可选。',
+      'region': '所属区域名称关键词，可选（命中区域时自动包含其下属子区域的监控点）。',
     }),
     category='video',
     domain='camera',

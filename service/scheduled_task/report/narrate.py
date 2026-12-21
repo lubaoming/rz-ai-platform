@@ -24,7 +24,7 @@ from service.scheduled_task.report.causes import (
   THRESHOLD_CAUSE_KEYWORDS, classify,
 )
 from service.scheduled_task.report.common import (
-  DEPT_TABLE_LIMIT, _human_minutes, _volume_verdict,
+  DEPT_TABLE_LIMIT, _human_minutes, _period_text, _volume_verdict,
 )
 from service.scheduled_task.report.compare_guard import collect_deltas, collect_numbers
 
@@ -87,9 +87,10 @@ def _to_simplified(text: str) -> str:
   return _zh_convert(text, 'zh-cn')
 
 
-def _normalize_terms(text: str) -> str:
+def _normalize_terms(text: str, yearly: bool = False) -> str:
   """把模型夹带的英文运维术语归一回中文（连同紧邻空格，避免「高 等级 风险」），
-  并把生僻书面语换成常用词。"""
+  并把生僻书面语换成常用词。年度报告再套一层确定性年度措辞（本期→本年、
+  上一期/上期→去年、环比→同比）；非年度原样返回。"""
   out = str(text or '')
   for pattern, repl in _PLAIN_FIXES:
     out = pattern.sub(repl, out)
@@ -97,7 +98,25 @@ def _normalize_terms(text: str) -> str:
     out = pattern.sub(repl, out)
   for pattern, repl in _TERM_FIXES:
     out = pattern.sub(repl, out)
+  if yearly:
+    out = _period_text('yearly', out)
   return out
+
+
+def _yearly_obj(obj):
+  """年度口径的载荷副本：递归把 dict 键与 str 值里的「本期/上一期/上期/环比/本周期」
+  换成「本年/去年/同比/本年度」。**只在 yearly 时对喂给模型的副本用**，不改 stats 源数据；
+  键名同步变换后与 `compare_guard.DELTA_KEYS` 的年度变体对齐。幂等。"""
+  if isinstance(obj, dict):
+    return {(_period_text('yearly', k) if isinstance(k, str) else k): _yearly_obj(v)
+            for k, v in obj.items()}
+  if isinstance(obj, list):
+    return [_yearly_obj(v) for v in obj]
+  if isinstance(obj, tuple):
+    return tuple(_yearly_obj(v) for v in obj)
+  if isinstance(obj, str):
+    return _period_text('yearly', obj)
+  return obj
 
 
 def _audit_latin(text: str) -> None:
@@ -125,8 +144,14 @@ def _audit_template(text: str, label: str = '') -> None:
                    label or '正文', '，'.join(f'「{w}」×{n}' for w, n in hot.items()))
 
 _MAX_SUMMARY = 8
-# 改进方向是「有就写、没有就不写」：上限 3 条（2026-10-27 从 9 收紧——上限 9 时模型必然凑满）
-_MAX_ACTIONS = 3
+# 重点改进方向分两类、条数随周期分档（2026-12-18）：流程改进只来自风险分析 / 统计率值与计数，
+# 内容改进只来自详情 / 成因 / 质量 / 影响时长 / 重复类目；年度要更多，且每项带「总体 / 细化」层级。
+_ACTION_CAPS = {
+  'weekly': {'流程': 3, '内容': 2},
+  'monthly': {'流程': 4, '内容': 4},
+  'yearly': {'流程': 6, '内容': 6},
+}
+_MAX_YEARLY_OVERALL = 2       # 年度每类「总体」最多 2 条，多出的降级为「细化」
 # 周报详情的解读预算：条数、单字段字数、总字符上限（超出即停止追加，首条必留）
 _WEEKLY_DETAIL_ROWS = 30
 _WEEKLY_DETAIL_CHARS = 150
@@ -230,7 +255,7 @@ _RULES = (
 
 _ACTION_SYSTEM = (
   '你是数据中心运维分析报告的文字撰写助手。你会收到统计 JSON（含**各章要点**、可归因切片、'
-  '高频问题详情）。\n'
+  '高频问题详情、成因归类、详情质量、影响时长、重复类目）。\n'
   + _EVAL_FRAME +
   '本章是「综合评价与改进方向」，按「综合总评 → 核心优势（平台生成）→ 重点改进方向（表格）'
   '→ 趋势参考（平台生成）→ 综合结论」组织；你只需产出下列字段：\n'
@@ -242,28 +267,35 @@ _ACTION_SYSTEM = (
   '本期确实没有可写的达标项时才略过积极句，不要硬夸；\n'
   '  · `综合结论`：1~2 句，收束全篇的定位句（本期整体态势 + 最优先事项），'
   '**不复述总评里的数字**；\n'
-  '  · `行动计划`：**只写确有数据证据的改进项，按优先级分档，0~3 条（可以是 0 条）** ——'
-  '没有需要专项干预的项就留空数组，**不得凑数**；各章已写明为正向（改善/达标）的维度不要硬凑动作。\n'
+  '  · 重点改进方向分**两个独立的数组**（`流程改进` / `内容改进`），各自**只写确有数据证据的改进项、'
+  '按优先级分档**，**{ACTION_CAPS}（各自可以是 0 条）** ——'
+  '没有需要专项干预的项就留空数组，**不得凑数**；各章已写明为正向（改善/达标）的维度不要硬凑动作。'
+  '**同一个发现不得在两个数组里各写一遍**：流程类讲机制与率值，内容类讲具体对象与成因。\n'
   '  {TIMEBUX}；优先级**只允许 P0 / P1 / P2**。\n'
-  '  **每条必须是「体系化动作」**——专项治理 / 机制 / 标准 / 规则 / 资源保障 / 平台或流程建设；\n'
-  '  **禁止写成"对某部门某 N 单逐单清理"这类工单级执行项**：那是日常工单管理，不是行动计划。\n'
-  '  可按需覆盖三类视角（不必凑满）：① 专业/设备体系（专项排查、预防性维护）'
-  '② 规则与数据质量（告警阈值与去重规则、级别/关闭时间填报标准）'
+  '  `流程改进`（运维流程 / 机制类）的证据边界：**只能来自「风险分析」中等级为 高/中的行'
+  '（及其「建议排查方向」）与「统计」/「可归因切片」里的率值、计数**；'
+  '风险分析为空时通常也不该有流程改进项。每条必须是「体系化动作」——专项治理 / 机制 / 标准 / '
+  '规则 / 资源保障 / 平台或流程建设；**禁止写成"对某部门某 N 单逐单清理"这类工单级执行项**：'
+  '那是日常工单管理，不是改进方向。可按需覆盖三类视角（不必凑满）：① 专业/设备体系'
+  '（专项排查、预防性维护）② 规则与数据质量（告警阈值与去重规则、级别/关闭时间填报标准）'
   '③ 机制与能力（园区对标、备件与供应保障、平台或流程建设）。\n'
-  '  注意与各章要点衔接：行动计划要针对**各章指出的需要改进的问题**给动作，不要另起炉灶；'
+  '  `内容改进`（事件 / 工单内容详情类）的证据边界：**只能来自「高频问题详情」「成因归类」'
+  '（注意是**按单**计数）「详情质量」「影响时长」「影响时长最长单」「重复类目」等内容证据**，'
+  '必须点名载荷里出现过的具体对象（告警名 / 事件名、设备类型 × 发生地点、成因类别、'
+  '长尾单、重复类目名称）；**不得引用载荷里没有的对象或成因，不要从事件名猜**；'
+  '载荷里若没有上述内容证据，`内容改进` 留空数组。\n'
+  '  注意与各章要点衔接：改进项要针对**各章指出的需要改进的问题**给动作，不要另起炉灶；'
   '写入表格前要写成短句（每条一行能放下）：`改进方向` 为不超过 12 个字的主题词；'
   '`行动项` 即表格「具体建议」列；`预期收益` 写 1 句定性收益'
   '（只能用给定 JSON 里的数字，**不得编造百分比或目标值**）。\n'
-  '  数据里若带「风险分析」：改进项**优先对应其中等级为 高/中的风险项**（写明对应哪一项、'
-  '按它给的排查方向落地成体系化动作），不要另提表外的动作；风险分析为空时通常也不该有动作。\n'
   '  数据里若带「本期运行亮点」：只点名正文与「本期整体表现」**都还没覆盖的维度**'
   '（数字照抄，不换算）；**不得新增表外的成绩**。\n'
-  '  体系化动作写完后，**用括号附本期数据锚点**作为依据（数字只能取自给定 JSON）；'
-  '成因要有证据（取自高频问题详情/成因归类，注意「成因归类」是**按单**计数），'
-  '不要从事件名猜。\n\n'
+  '  每条改进项写完后，**用括号附本期数据锚点**作为依据（数字只能取自给定 JSON）。\n\n'
   + _RULES + '\n\n'
   '输出 JSON：{"总体评价": "...", "综合结论": "...", '
-  '"行动计划": [{"优先级": "P0|P1|P2", "改进方向": "...", "行动项": "...", "预期收益": "...", '
+  '"流程改进": [{"优先级": "P0|P1|P2", "改进方向": "...", "行动项": "...", "预期收益": "...", '
+  '"责任维度": "...", "时限": "..."}], '
+  '"内容改进": [{"优先级": "P0|P1|P2", "改进方向": "...", "行动项": "...", "预期收益": "...", '
   '"责任维度": "...", "时限": "..."}]}'
 )
 
@@ -279,24 +311,34 @@ _YEARLY_ACTION_EXTRA = (
   '\n\n年度报告补充要求（本报告覆盖完整自然年、一年一次）：\n'
   '  · 总体评价要覆盖：全年规模与同比去年（扩大/收缩/持平）、结构与节奏变化'
   '（月度峰谷、季度走势、结构占比迁移、长期反复问题）、年度亮点与短板、全年整体定位；\n'
-  '  · 行动计划优先年度体系化治理（制度 / 规则 / 专项 / 流程建设），每条用括号附年度数据锚点。'
+  '  · 两类改进项各自都要有「总体」与「细化」两个层级：每项多一个 `层级` 字段'
+  '（取值只能是「总体」或「细化」）；每类 1~2 条「总体」（年度性、体系化治理：制度 / 规则 / '
+  '专项 / 流程建设），其余为「细化」（落到具体对象 / 部门 / 阶段 / 成因的可执行措施）；'
+  '每条用括号附年度数据锚点。'
 )
+
+
+def _action_caps_text(period: str) -> str:
+  """按周期把 `{ACTION_CAPS}` 替换成条数说明（流程改进 ≤N 条、内容改进 ≤M 条）。"""
+  caps = _ACTION_CAPS.get(period) or _ACTION_CAPS['monthly']
+  return f'流程改进 ≤{caps["流程"]} 条、内容改进 ≤{caps["内容"]} 条'
 
 
 def _action_system(period: str = 'monthly', ticket: str = '') -> str:
   period = period if period in _ACTION_TIMEBUX else 'monthly'
   text = (_ACTION_SYSTEM.replace('{TIMEBUX}', _ACTION_TIMEBUX[period])
+          .replace('{ACTION_CAPS}', _action_caps_text(period))
           .replace('{ticket_meaning}', _ticket_meaning(ticket)))
   if period == 'yearly':
-    text = (text.replace('4~6 句', '5~8 句')
-            .replace('0~3 条（可以是 0 条）', '0~5 条（可以是 0 条）')
-            + _YEARLY_ACTION_EXTRA)
+    text = text.replace('4~6 句', '5~8 句') + _YEARLY_ACTION_EXTRA
+    text = _period_text('yearly', text)
   return text
 
 # 执行摘要**最后**生成：输入是各章要点 + 行动计划 —— 这才是"分析完之后提炼的本篇要点"。
 # 之前它是最先跑的（那时各章还没生成），手上只有总量统计 → 只能复述卡片，这是结构问题不是措辞问题。
 _SUMMARY_SYSTEM = (
-  '你是数据中心运维分析报告的文字撰写助手。你会收到**各章的分析要点**、**行动计划**与总体统计。\n'
+  '你是数据中心运维分析报告的文字撰写助手。你会收到**各章的分析要点**、'
+  '**改进方向（流程改进 / 内容改进）**与总体统计。\n'
   + _EVAL_FRAME +
   '请把它们提炼成「执行摘要」——**本篇的关键发现**（面向管理层），4~6 条。'
   '写成本期**运行评价**（总体表现 + 主要结构与变化），不是整改清单；'
@@ -305,10 +347,10 @@ _SUMMARY_SYSTEM = (
   '用给定数字支撑结论。\n'
   '    **本期改善的指标要明确指出**（如"验收超时率降至 8.3%，为近几期最好"）——'
   '报告是客观记录，不是问题清单，不要只挑问题说。\n'
-  '  · **不要复述指标卡片**：总量、级别/专业/园区的占比已在第 2 章卡片里展示，摘要里不再念一遍。\n'
+  '  · **不要复述指标卡片**：总量、级别/专业/园区的占比已在指标卡片展示，摘要里不再念一遍。\n'
   '  · 要**跨章提炼**：挑最值得管理层先知道的（如"验收超时率降至…""积压卡在验收环节而非现场处置"'
   '"同一机房反复出现同一告警"）。\n'
-  '  · 不要与行动计划重复：行动计划是"要做什么"，摘要是"发现了什么"。\n'
+  '  · 不要与改进方向（流程改进 / 内容改进）重复：改进方向是"要做什么"，摘要是"发现了什么"。\n'
   '  · 第 1 条可一句话交代范围与总量作背景，其余每一条都必须是发现。\n'
   '  · **不得把单量下降解读为数据问题**：数据里没有缺失/异常证据时，下降就是下降'
   '（见「综合评分」的规模控制口径）。\n'
@@ -321,9 +363,22 @@ _SUMMARY_SYSTEM = (
 )
 
 
-def _summary_system(ticket: str = '') -> str:
+# 年度报告执行摘要额外约束（仅 period == 'yearly' 追加；周报/月报提示词逐字不变）
+_YEARLY_SUMMARY_EXTRA = (
+  '\n\n本章是**年度报告**：执行摘要只写 3~4 条全篇最核心的跨章结论'
+  '（全年规模与同比、最高风险等级与主要风险项、结构变化或长期反复等特征、综合评价）。\n'
+  '  · **不得出现工单号、代表单、单个事件/故障的个案细节**（那是正文各章的内容）；\n'
+  '  · 不要逐章罗列，只挑管理层最该先知道的 3~4 条；\n'
+  '  · 全篇使用年度措辞（本年 / 去年 / 同比）。\n'
+)
+
+
+def _summary_system(ticket: str = '', period: str = '') -> str:
   """执行摘要的 system 提示词（把「报告对象含义」按工单类型填入）。"""
-  return _SUMMARY_SYSTEM.replace('{ticket_meaning}', _ticket_meaning(ticket))
+  text = _SUMMARY_SYSTEM.replace('{ticket_meaning}', _ticket_meaning(ticket))
+  if period == 'yearly':
+    text = text.replace('4~6 条', '3~4 条') + _YEARLY_SUMMARY_EXTRA
+  return text
 
 _SECTION_SYSTEM = (
   '你是数据中心运维分析报告的文字撰写助手，**只写一章**的解读。\n'
@@ -361,7 +416,7 @@ _SECTION_SYSTEM = (
   '**也不得因为某园区单量小就推断监测粒度粗 / 漏报 / 上报偏保守** —— '
   '平台没有设备台数等规模口径，分不清"体量小"和"上报少"。\n'
   '   **不要写「本章缺少…」「数据未提供…」「无法判断…」这类说明** —— 报告不提供的项'
-  '统一在末章「数据说明」列出，本正文只讲已有的数据。\n'
+  '统一在数据说明中列出，本正文只讲已有的数据。\n'
   '8. **全篇使用中文术语**，不得夹用英文（如 Severity / Owner / level）；'
   '专有名词（UPS、SLA、P50/P95、A1/A2 分部、M1-204 机房编号）除外。\n'
   '9. 只输出 JSON，不要 markdown 代码块。\n'
@@ -417,6 +472,9 @@ _BRIEFS: dict[str, str] = {
               '要说清卡在哪一档、哪些部门最慢、是现场处置慢还是流程环节积压。'
               '部门时长若带**本期与上期 P50 两列**，方向判断（上升/下降/持平）以这两列为依据；'
               '只有单期数据时就只陈述本期水平。'
+              '数据里若另有「建单延迟」（建单时间 − 事件发生时间）：说明分档、P50/P90、'
+              '负值与时间缺失、超过 1 天的单量及按部门分布，说清建单是否及时、'
+              '集中在哪一档、对统计可信度的影响。'
               '数据里若另有「影响时长」（详情口径）：说明**业务影响的持续时间**分布'
               '（多数单影响多久、最长多久、各级别差异），与验收时长**分开陈述、不混用、'
               '不换算**；两者高低不一致本身是信息（如验收慢但影响短）。'
@@ -540,6 +598,22 @@ _BRIEFS: dict[str, str] = {
                 '各周比率的分母是当周有效单量、各周不可相加；重复率按整月聚类后逐周占比。'
                 '大小关系只引用数据事实原句，不做减法。',
   # ---- 年度专属视角 ----
+  'structure': '工单多维结构分布（按 5.1 {level_label}分布 / 5.2 专业结构分布 / '
+               '5.3 园区与分部结构分布 的顺序写，要点不必带小节号但顺序要与三小节对应）：'
+               '5.1 各级数量与占比、各级{level_duration_label}分位、1-2 级 vs 3-4 级的差异；'
+               '**高等级单的{level_duration_label}是否更长**（级别数字越小等级越高）；'
+               '若同时出现影响时长与验收时长，两者**分开陈述、不混用、不换算**。'
+               '5.2 各专业数量与占比、同比去年变化（**只能引用给好的「单量变化（本年−去年）」'
+               '「占比变化（百分点，本年−去年）」，不要自己相减**）；「各专业总量」就是'
+               '园区 × 专业堆叠图的列合计。'
+               '5.3 各园区数量、占比、同比增减与各园区级别构成：**体量不同的园区不互比绝对单量**'
+               '（单量低不等于有问题、更不等于漏报），只比占比结构、级别构成与各自同比；'
+               '有「部门分布」时改按**部门维度**讲，不要写成园区之间的比较，'
+               'P50 样本少于 3 单的部门不下结论。'
+               '「结构占比变化」给出各维度本年 vs 去年的占比迁移：说清哪些类目占比上升、哪些'
+               '下降（百分点），区分「占比上升」与「单量也增加了」；**只引用给好的占比变化与'
+               '单量变化**，没有去年数据的类目不给差值、不推测。'
+               '**数据支持时才指出异常，否则如实写分布形态，不要预设有问题，也不给处置能力评级**。',
   'month_trend': '年度规模与节奏：全年总量与**同比去年**的增减、12 个月单量走势'
                  '（峰值月/低谷月/无单月）、各月关键率值（看全年质量是否稳定、哪个月掉链子）、'
                  '季度汇总。说清全年规模是扩大还是收缩、年内节奏（旺季/淡季）、'
@@ -654,8 +728,14 @@ def _trim_stats(stats: dict) -> dict:
                                               'max', 'readable', 'bins', 'counts'))
   el = stats.get('entry_lag')
   if el:
-    out['录入及时性'] = _pick(el, ('valid', 'invalid_n', 'missing_n', 'p50', 'p90',
-                                  'mean', 'max', 'readable', 'bins', 'counts'))
+    if el.get('over_1d_n') is not None:
+      # 事件单：建单延迟（与问题单的录入滞后同一 helper，措辞不同）
+      out['建单延迟'] = _pick(el, ('valid', 'invalid_n', 'missing_n', 'p50', 'p90',
+                                  'mean', 'max', 'readable', 'bins', 'counts',
+                                  'over_1d_n', 'over_1d_rate', 'over_1d_by_dc'))
+    else:
+      out['录入及时性'] = _pick(el, ('valid', 'invalid_n', 'missing_n', 'p50', 'p90',
+                                   'mean', 'max', 'readable', 'bins', 'counts'))
   ob = stats.get('problem_objects')
   if ob:
     out['问题对象'] = {'Top': ob.get('rows'), '覆盖单数': ob.get('covered_n'),
@@ -1004,6 +1084,10 @@ def _section_payload(stats: dict, details: dict, spec, role: str) -> dict:
            extras.get('最慢部门'), ('P50分钟', 'P90分钟')),
          '最长单': _minute_rows_readable(
            extras.get('最长验收单') or extras.get('最长处理单'), ('分钟',))}
+    el = stats.get('entry_lag')
+    if el:
+      # 事件单：建单延迟（建单时间 − 事件发生时间）；问题单走 entry_lag role
+      d['建单延迟（建单时间 − 事件发生时间）'] = el
     # 超时工单（故障单）：阈值/单数/占比 + 最严重 Top5 + 经常超时接单人 + 进展归纳。
     # **不下发全量清单**（`overdue.all` 只进附录），避免撑爆上下文。
     od = stats.get('overdue') or {}
@@ -1209,6 +1293,41 @@ def _section_payload(stats: dict, details: dict, spec, role: str) -> dict:
     yearly = (stats.get('window') or {}).get('period') == 'yearly'
     d = {'对比口径': '本年 vs 去年' if yearly else '本期 vs 上一期',
          '结构占比变化': stats.get('mix_shift') or {}}
+  elif role == 'structure':
+    # 年度事件报告「工单多维结构分布」（合并原 级别/专业/园区/结构占比变化 四章）
+    yearly = (stats.get('window') or {}).get('period') == 'yearly'
+    d = {'总量': stats.get('total'), '上一期总量': stats.get('prev_total'),
+         '级别分布': stats.get('level'),
+         '各园区级别构成': extras.get('各园区级别构成'),
+         '园区分布': _compare_rows(stats.get('park'), 'name'),
+         '专业分布': _compare_rows(stats.get('specialty')),
+         '各专业总量': _compare_rows(stats.get('specialty')),
+         '空间环比变动最大': (extras.get('园区环比变动最大')
+                           or extras.get('部门环比变动最大')),
+         '对比口径': '本年 vs 去年' if yearly else '本期 vs 上一期',
+         '结构占比变化': stats.get('mix_shift') or {},
+         '横向对比口径': {
+           '说明': '各园区设备规模/机房数量不同，绝对单量不可横向比高低',
+           '可比维度': '占比结构、级别构成、各自同比变化',
+           '禁止': '不得因单量低推断漏报/监测粒度粗/上报偏保守'}}
+    bl = impact_level(stats, details)
+    if bl:
+      d['级别影响时长（详情口径，与验收时长不可换算）'] = {
+        '按级别': bl.get('stats') or [],
+        '分档（单数）': dict(zip(bl.get('bins') or [],
+                              [sum(col) for col in zip(*bl.get('matrix'))])),
+      }
+    dept = stats.get('dept') or {}
+    if dept.get('rows'):
+      rows = dept['rows'][:DEPT_TABLE_LIMIT]
+      d['部门分布'] = _compare_rows(rows, 'name')
+      if any('p50' in r for r in rows):
+        d['部门效率'] = _dept_duration_rows(rows, dept.get('min_n', 3))
+      else:
+        d['部门效率'] = [{'部门': r['name'], '单数': r['count'],
+                          '审批P50': _human_minutes(r.get('approve_p50')),
+                          '实施P50': _human_minutes(r.get('exec_p50'))}
+                         for r in rows]
   elif role == 'week_trend':
     d = {'月内周次与率值': stats.get('week_metrics') or {}}
   elif role == 'month_trend':
@@ -1351,24 +1470,41 @@ def _loads(raw: str) -> dict:
   return json.loads(text[start:end + 1])
 
 
-def _validate(data: dict, max_actions: int = _MAX_ACTIONS) -> dict:
-  """只保留契约里的字段与类型（摘要 + 总体评价 + 综合结论 + 行动计划）。"""
+def _validate(data: dict, caps: dict | None = None, yearly: bool = False) -> dict:
+  """只保留契约里的字段与类型（摘要 + 总体评价 + 综合结论 + 流程改进 + 内容改进）。"""
+  caps = caps or _ACTION_CAPS['monthly']
   summary = [str(x) for x in (data.get('执行摘要') or []) if str(x).strip()][:_MAX_SUMMARY]
   overall = str(data.get('总体评价') or '').strip()
   conclusion = str(data.get('综合结论') or '').strip()
-  actions = []
-  for row in (data.get('行动计划') or [])[:max_actions]:
-    if not isinstance(row, dict):
-      continue
-    m = re.search(r'P[0-9]', str(row.get('优先级', '') or ''))
-    pri = m.group(0) if m else ''
-    if pri not in _PRIORITIES:
-      continue          # 越界值直接丢（实测模型会自己造 P3，而渲染只认三档）
-    actions.append({'优先级': pri,
-                    **{k: str(row.get(k, '')) for k in (
-                      '行动项', '责任维度', '时限', '改进方向', '预期收益')}})
+
+  def _clean(key: str, cap: int) -> list[dict]:
+    items, overall_n = [], 0
+    for row in (data.get(key) or [])[:cap]:
+      if not isinstance(row, dict):
+        continue
+      m = re.search(r'P[0-9]', str(row.get('优先级', '') or ''))
+      pri = m.group(0) if m else ''
+      if pri not in _PRIORITIES:
+        continue          # 越界值直接丢（实测模型会自己造 P3，而渲染只认三档）
+      item = {'优先级': pri,
+              **{k: str(row.get(k, '')) for k in (
+                '行动项', '责任维度', '时限', '改进方向', '预期收益')}}
+      if yearly:
+        lvl = '总体' if str(row.get('层级', '') or '').strip() == '总体' else '细化'
+        if lvl == '总体':
+          if overall_n >= _MAX_YEARLY_OVERALL:
+            lvl = '细化'
+            logger.warning('%s「总体」超过 %d 条，多出的降级为「细化」：%s',
+                           key, _MAX_YEARLY_OVERALL, item.get('改进方向', ''))
+          else:
+            overall_n += 1
+        item['层级'] = lvl
+      items.append(item)
+    return items
+
   return {'执行摘要': summary, '总体评价': overall, '综合结论': conclusion,
-          '行动计划': actions}
+          '流程改进': _clean('流程改进', int(caps.get('流程', 0))),
+          '内容改进': _clean('内容改进', int(caps.get('内容', 0)))}
 
 
 async def _call(system: str, payload: dict, *, retries: int, label: str,
@@ -1404,21 +1540,34 @@ async def _call(system: str, payload: dict, *, retries: int, label: str,
 
 
 async def _call_validated(system: str, payload: dict, *, retries: int, label: str, pick,
-                          max_actions: int = _MAX_ACTIONS) -> list:
+                          caps: dict | None = None, yearly: bool = False) -> list:
   """重复调用，直到 `pick(_validate(响应))` 非空。
 
   与 `_call` 的分工：`_call` 只兜「解析失败」；本函数**还兜「解析成功但校验后为空」**
-  —— 行动计划的 `优先级` 不在 P0/P1/P2 时 `_validate` 会把整行丢掉，可能出现"响应合法、
-  结果 0 条"（实测两份报告各约 1/10~1/20 概率空章）。两种情况都算本次没用，整轮重试。
-  `pick` 从校验后的 dict 取目标字段（如 `lambda d: d['行动计划']`）。
+  —— 优先级不在 P0/P1/P2 时 `_validate` 会把整行丢掉，可能出现"响应合法、结果 0 条"
+  （实测两份报告各约 1/10~1/20 概率空章）。两种情况都算本次没用，整轮重试。
+  `pick` 从校验后的 dict 取目标字段（如 `lambda d: d['执行摘要']`）。
   """
   for attempt in range(retries + 1):
     val = pick(_validate(await _call(system, payload, retries=0, label=f'{label}#{attempt + 1}'),
-                         max_actions=max_actions))
+                         caps=caps, yearly=yearly))
     if val:
       return val
     logger.warning('报告解读 %s 第 %d 次无有效内容（解析失败或字段全被丢弃）', label, attempt + 1)
   return []
+
+
+def _gate_content_items(act_val: dict, has_evidence: bool) -> dict:
+  """确定性闸：载荷里没有任何内容详情证据时，`内容改进` 必须为空（不重试、不猜）。
+
+  月报只取代表单详情、或数据里根本没有影响时长/成因等时，模型可能仍按统计编出
+  「内容类」建议 → 清空并记日志，`流程改进` 保留。
+  """
+  if act_val.get('内容改进') and not has_evidence:
+    logger.warning('内容改进缺少内容证据（无详情/成因/质量/影响时长），已清空 %d 条',
+                   len(act_val['内容改进']))
+    act_val['内容改进'] = []
+  return act_val
 
 
 def _validate_section(data: dict, chart_keys: list[str], allowed: set,
@@ -1427,7 +1576,8 @@ def _validate_section(data: dict, chart_keys: list[str], allowed: set,
                       allowed_numbers: set | None = None,
                       deltas: set | None = None,
                       allow_data_suspicion: bool = True,
-                      allowed_orgs: set | None = None) -> tuple[dict, int]:
+                      allowed_orgs: set | None = None,
+                      yearly: bool = False) -> tuple[dict, int]:
   """单章输出规范化 + 四道**数值类**闸；返回 `(结果, 丢弃条数)`。
 
   契约：要点与图说明的每一条都是 `{"文本": "…", "依据": ["F3"]}`，`依据` 只能取自
@@ -1503,7 +1653,7 @@ def _validate_section(data: dict, chart_keys: list[str], allowed: set,
           logger.warning('报告解读：点名了载荷外机构名（仅记录，不丢句）（%s）：%s',
                          '、'.join(invented), text[:80])
       # 术语归一必须在 `digest` 之前（摘要/行动计划吃各章要点原文，一处英文被复述三次）
-      out.append(_normalize_terms(text))
+      out.append(_normalize_terms(text, yearly=yearly))
     return out
 
   points = _keep(data.get('要点'))[:6]
@@ -1519,7 +1669,8 @@ def _validate_section(data: dict, chart_keys: list[str], allowed: set,
 
 async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict:
   """写解读：**分章调用**。任何一章失败只让该章缺文字，绝不把报告整体判失败。"""
-  out: dict = {'执行摘要': [], '总体评价': '', '综合结论': '', '章节': {}, '行动计划': []}
+  out: dict = {'执行摘要': [], '总体评价': '', '综合结论': '', '章节': {},
+               '流程改进': [], '内容改进': []}
   count = len(spec.sections)
   weekly = is_weekly(stats)
   yearly = ((stats.get('window') or {}).get('period') == 'yearly'
@@ -1591,9 +1742,10 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
                 '不得用单量比较长短不一的周；变化最大项直接引用数据事实，不做减法或换算。')
     yearly = yearly or (stats.get('window') or {}).get('period') == 'yearly'
     if yearly:
-      # 年度报告：载荷里的「本期/上期」语义是「本年/去年」，措辞按周期切换（不改键名）
-      brief += ('\n本期是**年度报告**：本章数据里的「本期」即本年、「上一期/上期」即去年，'
-                '涉及跨期比较一律写「同比去年」，不要写「环比 / 上期」。')
+      # 年度报告：载荷键名与措辞按年度口径给出（本年 / 去年 / 同比）——写目标用词
+      brief += ('\n本章是**年度报告**：本章数据一律按年度口径给出 ——「本年」为统计年、'
+                '「去年」为同比基准年，跨期比较一律写「同比去年」，全篇使用年度措辞'
+                '（本年 / 去年 / 同比）。')
     if yearly and role == 'repeat' and stats.get('year_repeat'):
       brief += ('\n本章另附「长期反复」表（跨月出现且全年 ≥3 次的重复类目：名称/次数/'
                 '涉及月数/园区数/首次与末次）与集中度（Top10 占比、长尾类数）：'
@@ -1606,6 +1758,8 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
       brief += ('\n本期样本过少，本章不提供图表：不要输出「图说明」字段，'
                 '只写有数据支撑的要点。')
     data = _section_payload(stats, details, spec, role)
+    if yearly:
+      data = _yearly_obj(data)
     facts = data.get('数据事实') or []
     # 可引用的依据 = 本章「数据事实」编号 ∪ 本章数据键名（`统计范围` 只是范围说明、不算依据）
     allowed = ({f['编号'] for f in facts} | (set(data) - {'统计范围', '数据事实'}))
@@ -1619,9 +1773,13 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
         for c in charts],
       '本章数据': data,
     }
-    got = await _call(_SECTION_SYSTEM.format(
-        brief=brief, ticket_meaning=_ticket_meaning(getattr(spec, 'ticket', ''))),
-        sec_payload, retries=retries, label=f'第 {no} 章')
+    if yearly:
+      sec_payload = _yearly_obj(sec_payload)
+    sec_system = _SECTION_SYSTEM.format(
+        brief=brief, ticket_meaning=_ticket_meaning(getattr(spec, 'ticket', '')))
+    if yearly:
+      sec_system = _period_text('yearly', sec_system)
+    got = await _call(sec_system, sec_payload, retries=retries, label=f'第 {no} 章')
     sec, dropped = _validate_section(
       got, [c.key for c in charts], allowed,
       require_evidence=bool(facts),
@@ -1629,7 +1787,8 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
       allowed_numbers=_allowed_numbers(sec_payload),
       deltas=_delta_numbers(sec_payload),
       allow_data_suspicion=allow_suspicion,
-      allowed_orgs=name_guard.allowed_from_payload(sec_payload))
+      allowed_orgs=name_guard.allowed_from_payload(sec_payload),
+      yearly=yearly)
     dropped_total += dropped
     if dropped:
       logger.info('第 %d 章（%s）：丢弃 %d 条（趋势矛盾/比较数字越界/可靠性猜测/自我否定）',
@@ -1659,6 +1818,20 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
   quality = _quality_view(details)
   if quality:                       # 让"依据填报规范"这类建议能落到具体单数上
     act_payload['详情质量（确定性规则）'] = quality
+  # 内容详情类证据（供 `内容改进` 引用）：影响时长视图 + 长尾单 + 重复类目；缺则不加键
+  imp_view = _impact_view(details)
+  if imp_view:
+    act_payload['影响时长'] = imp_view
+    imp = (details or {}).get('impact') or {}
+    if imp.get('available') and imp.get('long_tail'):
+      act_payload['影响时长最长单'] = {
+        '覆盖': imp_view.get('覆盖'), 'P50': imp_view.get('P50'),
+        'P90': imp_view.get('P90'), '最长': imp_view.get('最长'),
+        '影响不足1小时占比': imp_view.get('影响不足1小时占比'),
+        '单列表（处置过程/结果已截断）': imp['long_tail']}
+  repeat_rows = stats.get('repeat') or []
+  if repeat_rows:
+    act_payload['重复类目'] = repeat_rows[:10]
   # 风险分析：改进项由它驱动（只喂达到阈值的行，空表不喂 —— 免得模型对着空数组编风险）
   risk = (details or {}).get('risk_analysis') or {}
   if risk.get('rows'):
@@ -1669,29 +1842,36 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
     act_payload['本期运行亮点'] = highlights['rows']
   if highlights.get('summary'):
     act_payload['本期整体表现'] = highlights['summary']
+  if yearly:
+    act_payload = _yearly_obj(act_payload)
   # 不走 `_call_validated`：改进项**允许为 0 条**，按"空即重试"会把正常结果重跑三次
   period = 'yearly' if yearly else ('weekly' if weekly else 'monthly')
   act_val = _validate(await _call(_action_system(period, getattr(spec, 'ticket', '')),
                                   act_payload, retries=retries,
                                   label='行动计划'),
-                      max_actions=5 if yearly else _MAX_ACTIONS)
+                      caps=_ACTION_CAPS[period], yearly=yearly)
+  # 内容证据闸（确定性）：载荷里没有任何内容详情证据时，`内容改进` 必须为空（不重试、不猜）
+  content_evidence = bool(causes or quality or _trim_details(details, weekly)
+                          or (details or {}).get('impact'))
+  act_val = _gate_content_items(act_val, content_evidence)
   # 白名单只用于**日志审计**：命中也不删条目（同 `_validate_section` 的口径，
   # 撤闸原因见 docs/problems/report/report-invented-org-names.md「十」）
   act_orgs = name_guard.allowed_from_payload(act_payload)
-  # 综合评价与行动计划吃各章要点原文，同样在这里做术语归一
-  out['总体评价'] = _normalize_terms(act_val['总体评价'])
-  out['综合结论'] = _normalize_terms(act_val['综合结论'])
-  kept_items, invented_items = [], []
-  for a in act_val['行动计划']:
-    item = {k: _normalize_terms(v) for k, v in a.items()}
-    text = ' '.join(str(v) for v in item.values())
-    invented = name_guard.violations(text, act_orgs)
-    if invented:
-      invented_items.append((text[:60], '、'.join(invented)))
-    kept_items.append(item)
-  if invented_items:
-    logger.warning('行动计划点名了载荷外机构名（仅记录，不丢条目）：%s', invented_items[:3])
-  out['行动计划'] = kept_items
+  # 综合评价与改进方向吃各章要点原文，同样在这里做术语归一
+  out['总体评价'] = _normalize_terms(act_val['总体评价'], yearly=yearly)
+  out['综合结论'] = _normalize_terms(act_val['综合结论'], yearly=yearly)
+  for key in ('流程改进', '内容改进'):
+    kept_items, invented_items = [], []
+    for a in act_val[key]:
+      item = {k: _normalize_terms(v, yearly=yearly) for k, v in a.items()}
+      text = ' '.join(str(v) for v in item.values())
+      invented = name_guard.violations(text, act_orgs)
+      if invented:
+        invented_items.append((text[:60], '、'.join(invented)))
+      kept_items.append(item)
+    if invented_items:
+      logger.warning('%s点名了载荷外机构名（仅记录，不丢条目）：%s', key, invented_items[:3])
+    out[key] = kept_items
   # 总评与综合结论也可能把"下降"写成"漏报"：与摘要同一道猜测闸（无依据的整段丢弃）
   for field in ('总体评价', '综合结论'):
     if not out[field]:
@@ -1710,21 +1890,20 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
         logger.warning('%s点名了载荷外机构名（仅记录，不置空）（%s）：%s',
                        field, '、'.join(invented), out[field][:60])
   # 建议类文本只记日志、不删（它可能复述多章事实，误删代价大于一句措辞不准）
-  act_texts = [' '.join(str(v) for v in a.values()) for a in out['行动计划']]
+  act_texts = [' '.join(str(v) for v in a.values())
+               for key in ('流程改进', '内容改进') for a in out[key]]
   _, act_bad = trend_guard.filter_texts(act_texts, trend_index)
   if act_bad:
-    logger.warning('行动计划里有与趋势数据矛盾的表述（保留）：%s', act_bad[:3])
+    logger.warning('改进方向里有与趋势数据矛盾的表述（保留）：%s', act_bad[:3])
   _, act_claims = compare_guard.filter_texts(act_texts, _allowed_numbers(act_payload),
                                              _delta_numbers(act_payload))
   if act_claims:
-    logger.warning('行动计划里有跨期比较数字无出处的表述（保留）：%s', act_claims[:3])
+    logger.warning('改进方向里有跨期比较数字无出处的表述（保留）：%s', act_claims[:3])
   _, act_guess = speculation_guard.filter_texts(act_texts, allow_suspicion)
   if act_guess:
-    logger.warning('行动计划里有把单量下降当数据问题的表述（保留）：%s',
+    logger.warning('改进方向里有把单量下降当数据问题的表述（保留）：%s',
                    [t[:40] for t, _ in act_guess[:3]])
-  act_text = ' '.join([out['总体评价'], out['综合结论']]
-                      + [' '.join(str(v) for v in a.values())
-                         for a in out['行动计划']])
+  act_text = ' '.join([out['总体评价'], out['综合结论']] + act_texts)
   _audit_numbers(act_text, _trim_stats(stats), _trim_extras(stats),
                  _trim_details(details, weekly), causes)
   _audit_latin(act_text)
@@ -1733,7 +1912,8 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
   # 顺序很关键：最早实现里摘要是**最先**跑的（那时各章还没生成），手上只有总量统计，
   # 于是只能复述指标卡片（用户实测反馈"只是把卡片信息复述了一遍"）。这是结构问题，不是措辞问题。
   sum_payload = {'报告名': spec.title, '各章要点': digest,
-                 '行动计划': out['行动计划'], '统计': _trim_stats(stats)}
+                 '流程改进': out['流程改进'], '内容改进': out['内容改进'],
+                 '统计': _trim_stats(stats)}
   if risk.get('rows'):
     sum_payload['风险分析'] = risk
   if highlights.get('rows'):
@@ -1741,7 +1921,12 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
   if focus:
     sum_payload['报告类型'] = spec.title
     sum_payload['本报告关注维度'] = focus
-  summary = await _call_validated(_summary_system(getattr(spec, 'ticket', '')), sum_payload,
+  if yearly:
+    sum_payload = _yearly_obj(sum_payload)
+  sum_system = _summary_system(getattr(spec, 'ticket', ''), period)
+  if yearly:
+    sum_system = _period_text('yearly', sum_system)
+  summary = await _call_validated(sum_system, sum_payload,
                                   retries=retries, label='执行摘要',
                                   pick=lambda d: d['执行摘要'])
   # 摘要可能把某章错误的比较"再复述一遍"（它在章内已被丢弃就不会，但这里兜一道）
@@ -1757,14 +1942,16 @@ async def narrate(stats: dict, details: dict, spec, *, retries: int = 2) -> dict
   if sum_guess:
     logger.warning('执行摘要丢弃无依据的数据可靠性猜测：%s',
                    [t[:40] for t, _ in sum_guess[:3]])
-  out['执行摘要'] = [_normalize_terms(t) for t in out['执行摘要']]
+  out['执行摘要'] = [_normalize_terms(t, yearly=yearly) for t in out['执行摘要']]
   _audit_numbers(' '.join(out['执行摘要']), sum_payload)
   _audit_latin(' '.join(out['执行摘要']))
   _audit_template(' '.join(out['执行摘要']), label='执行摘要')
 
-  logger.info('报告解读完成：章节 %d/%d（图说明 %d 张）、行动计划 %d 条、摘要 %d 条、'
-              '丢弃（各道闸）%d 条',
+  logger.info('报告解读完成：章节 %d/%d（图说明 %d 张）、改进项 %d 条（流程 %d / 内容 %d）、'
+              '摘要 %d 条、丢弃（各道闸）%d 条',
               len(out['章节']), sum(1 for r in spec.roles if r in _BRIEFS),
               sum(len(v['图说明']) for v in out['章节'].values()),
-              len(out['行动计划']), len(out['执行摘要']), dropped_total)
+              len(out['流程改进']) + len(out['内容改进']),
+              len(out['流程改进']), len(out['内容改进']),
+              len(out['执行摘要']), dropped_total)
   return out

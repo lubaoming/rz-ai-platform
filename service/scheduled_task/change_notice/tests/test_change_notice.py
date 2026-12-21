@@ -744,6 +744,65 @@ def test_card_body_rebuild():
   assert_equal(parsed[0]['title'], '消防给水及消火栓系统年度维护', '变更名称来自 user_dsl')
 
 
+def test_card_tables():
+  """卡片里的三张表（影响范围 / 变更设备 / 屏蔽设备）：markdown 表格与 `tag:'table'` 组件
+  都还原成可解析文本，落到 scope / devices / shield_devices，并随明细列输出（无换行）。"""
+  from service.scheduled_task.change_notice import workflow
+
+  T = int(datetime(2026, 12, 8, 10, 0, tzinfo=_TZ).timestamp())
+  md = (
+    '变更单号：RZKJ-LF-A1-ZL-BG-20261208-1\n'
+    '变更名称：冷塔季度维护\n'
+    '变更等级：中风险\n'
+    '计划开始时间：2026-12-08 08:30\n'
+    '计划结束时间：2026-12-08 18:30\n'
+    '### 影响范围\n'
+    '| 位置 | 范围 |\n'
+    '| --- | --- |\n'
+    '| M3模组 | 制冷系统 |\n'
+    '### 屏蔽设备\n'
+    '| 设备名称 | 位置 |\n'
+    '| --- | --- |\n'
+    '| 3#冷塔 | M3模组 |\n')
+  table_node = {
+    'tag': 'table',
+    'columns': [{'display_name': '设备名称'}, {'display_name': '位置'}],
+    'rows': [{'cells': [{'text': '4#冷塔'}, {'text': 'M3模组'}]}],
+  }
+  inner = {
+    'header': {'title': {'tag': 'plain_text',
+                         'content': '【廊坊A1】-变更通知-变更进展开始'}},
+    'body': {'elements': [
+      {'tag': 'markdown', 'content': md},
+      {'tag': 'markdown', 'content': '### 变更设备'},
+      table_node,
+    ]},
+    'config': {}, 'schema': '2.0',
+  }
+  body = {'title': '【廊坊A1】-变更通知-变更进展开始', 'elements': [],
+          'user_dsl': json.dumps(inner, ensure_ascii=False)}
+  raw = {'msg_type': 'interactive', 'body': json.dumps(body, ensure_ascii=False)}
+
+  rebuilt = workflow._card_text(raw)
+  assert '| 设备名称 | 位置 |' in rebuilt, '_card_text 保留表格表头'
+  assert '| 4#冷塔 | M3模组 |' in rebuilt, '_card_text 保留 table 组件数据行'
+
+  ev = parse.parse_message(rebuilt, T, park='廊坊')
+  assert ev is not None and ev['fmt'] == 'card'
+  assert_equal(ev['ticket_no'], 'RZKJ-LF-A1-ZL-BG-20261208-1', '常规字段照常解析')
+  assert_equal(ev['scope'], 'M3模组：制冷系统', '影响范围表数据行落入 scope')
+  assert_equal(ev['devices'], '4#冷塔：M3模组', '变更设备表（table 组件）落入 devices')
+  assert_equal(ev['shield_devices'], '3#冷塔：M3模组', '屏蔽设备表落入 shield_devices')
+  for key in ('scope', 'devices', 'shield_devices'):
+    assert '---' not in ev[key] and '位置' not in ev[key], f'{key} 不含表头/分隔行'
+
+  rows = build.to_rows(build.build_events([ev]))
+  assert_equal(rows[0]['变更设备'], '4#冷塔：M3模组', '明细输出变更设备')
+  assert_equal(rows[0]['屏蔽设备'], '3#冷塔：M3模组', '明细输出屏蔽设备')
+  assert_equal(rows[0]['影响范围'], 'M3模组：制冷系统', '明细输出影响范围')
+  assert '\n' not in rows[0]['变更设备'], '明细单元格无换行'
+
+
 def test_history_keeps_text():
   """2026-12-08 之前的历史日仍按旧口径：纯文本报文照常计入，口径切换不回头改写历史。"""
   from service.scheduled_task.change_notice import config, source, workflow
@@ -927,7 +986,10 @@ def test_contact_level():
   assert_equal(people.decode_level('无'), '', '无 → 空')
   assert_equal(people.decode_level(''), '', '空 → 空')
 
-  assert_equal(len(build.COLUMNS), 14, '明细 14 列')
+  assert_equal(len(build.COLUMNS), 17, '明细 17 列')
+  assert_equal(build.COLUMNS[build.COLUMNS.index('维护事项') + 1:
+                            build.COLUMNS.index('维护事项') + 4],
+               ('影响范围', '变更设备', '屏蔽设备'), '三列紧跟维护事项')
   assert_equal(build.COLUMNS.index('变更操作人等级'),
                build.COLUMNS.index('变更操作人') + 1, '等级紧跟变更操作人')
 
@@ -1056,7 +1118,7 @@ def test_multi_column():
 
 
 def test_xlsx_export():
-  """页面导出：多一列等级匹配 + 重点列底色；默认路径仍 14 列无底色。"""
+  """页面导出：多两列等级匹配/多人作业 + 重点列底色；默认路径仍 17 列无底色。"""
   import io
 
   from openpyxl import load_workbook
@@ -1074,7 +1136,7 @@ def test_xlsx_export():
 
   ws = load_workbook(io.BytesIO(xlsx.to_bytes(rows, groups, page=True)))[xlsx.DETAIL_SHEET]
   header = [c.value for c in ws[1]]
-  assert_equal(len(header), len(build.COLUMNS) + 2, '页面导出 16 列')
+  assert_equal(len(header), len(build.COLUMNS) + 2, '页面导出多两列')
   assert_equal(header.index(xlsx.MATCH_COLUMN),
                header.index('变更操作人等级') + 1, '等级匹配紧跟变更操作人等级')
   assert_equal(header.index(xlsx.MULTI_COLUMN),
@@ -1105,7 +1167,7 @@ def test_xlsx_export():
 
   ws = load_workbook(io.BytesIO(xlsx.to_bytes(rows, groups)))[xlsx.DETAIL_SHEET]
   plain = [c.value for c in ws[1]]
-  assert_equal(len(plain), len(build.COLUMNS), '默认路径仍 14 列')
+  assert_equal(len(plain), len(build.COLUMNS), '默认路径仍与 COLUMNS 同宽')
   assert xlsx.MATCH_COLUMN not in plain, '默认路径不含等级匹配'
   assert ws.cell(row=2, column=plain.index('变更类型') + 1).fill.patternType is None, \
     '默认路径无底色'
@@ -1202,6 +1264,7 @@ def main():
   test_plain_format()
   test_only_interactive_counted()
   test_card_body_rebuild()
+  test_card_tables()
   test_ph_format()
   test_ph_pairing()
   test_pairing()

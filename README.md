@@ -46,7 +46,7 @@ cd deploy && docker compose up -d
 | 类别 | 开关 |
 |------|------|
 | Agent | `AGENT_ENABLED`（对话入口）· `AGENT_ANALYSIS_ENABLED`（数据分析沙箱）· `VIDEO_AGENT_ENABLED`（讲解视频） |
-| 平台工具 | `MGMT_ENABLED`（综合管理 59 条）· `DCIM_ENABLED`（动环监控 9 条）· `SECURITY_ENABLED`（占位）· `WEB_ENABLED`（联网检索/抓取） |
+| 平台工具 | `MGMT_ENABLED`（综合管理 59 条）· `DCIM_ENABLED`（动环监控 11 条）· `SECURITY_ENABLED`（占位）· `WEB_ENABLED`（联网检索/抓取） |
 | 页面截图 | `BROWSER_ENABLED`（按配方截图）· `BROWSER_EXPLORE_ENABLED`（交互浏览：打开/点击/读文本/录像） |
 | 定时与检查 | `SCHEDULED_TASKS_ENABLED`（定时任务 + 分析报告预设）· `COMPLIANCE_ENABLED`（告警不合规检查）· `DOC_UPDATE_CHECK_ENABLED`（文档更新检查）· `INFRARED_QUALITY_ENABLED`（红外图片质检）· `INCIDENT_STATS_ENABLED`（事件统计表）· `CHANGE_NOTICE_ENABLED`（日常变更统计）· `DRILL_AUDIT_ENABLED`（应急演练审查）· `DRILL_AUDIT_WEEKLY_ENABLED`（演练审查每周扫描） |
 | 数据接入 | `DCIM_KAFKA_ENABLED`（Kafka worker 总开关，另有实时/告警/工单三个独立开关）· `LARK_ENABLED`（飞书机器人）· `FEISHU_GROUP_INGEST_ENABLED`（园区群消息入库）· `WECHAT_ENABLED`（微信机器人） |
@@ -145,7 +145,7 @@ deploy/      →  Docker Compose 部署 + browser 旁路容器 + 运维脚本
   → 结果流回前端 → <chart> 标签本地渲染图表、<file> 标签下载产物（.html 看板走右侧 ArtifactPanel iframe 预览）
 ```
 
-- **平台能力注册**：`service/query/bootstrap.py` 按 `<PLATFORM>_ENABLED` 注册 mgmt（59 条）/ dcim_meta（9 条）/ security（占位）/ web（联网 2 条）/ browser（按配方截图，独立 Playwright 旁路容器）等平台 + skills 技能平台（无开关常驻，`skills/` 目录自动发现）。每平台 `capabilities.py`（能力声明）+ `endpoints.py`（EndpointSpec 接口）+ `client.py`（通用调用器）三件套；browser 平台用 `recipes.py` 声明式配方替代 endpoints。
+- **平台能力注册**：`service/query/bootstrap.py` 按 `<PLATFORM>_ENABLED` 注册 mgmt（59 条）/ dcim_meta（11 条）/ security（占位）/ web（联网 2 条）/ browser（按配方截图，独立 Playwright 旁路容器）等平台 + skills 技能平台（无开关常驻，`skills/` 目录自动发现）。每平台 `capabilities.py`（能力声明）+ `endpoints.py`（EndpointSpec 接口）+ `client.py`（通用调用器）三件套；browser 平台用 `recipes.py` 声明式配方替代 endpoints。
 - **promote 机制**：海量工具 schema 默认隐藏（`DeferredToolFilterMiddleware`），仅按意图预 promote 相关工具组；未命中时 LLM 用 `tool_search` 语义检索按需加载。
 - **数据分析沙箱**：`analysis_load` 分页拉全量数据落盘（原始记录不进上下文）→ `analysis_exec` 在受限子进程跑 pandas（`python -I` + 内存/CPU 限制 + 禁网络/禁子进程 + 外部超时）→ `result` 变量产出 `chart_data`、文件产出 `artifacts`。
 - **图表渲染**：LLM 输出 `<chart type="...">JSON</chart>`，前端 `ChartRenderer.tsx` 用 @ant-design/plots + @ant-design/graphs **本地渲染 26 种图表**，数据不出内网。

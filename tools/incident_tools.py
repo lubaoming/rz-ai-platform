@@ -66,10 +66,9 @@ def _split_parks(value: str) -> list[str]:
 def _visible_rows(rows: list[dict]) -> list[dict]:
   """本窗口有效的列（丢全空列，核心列除外）+ date 转字符串。
 
-  22 列里事件等级/专业/是否完成/应急超15min违规/实时跟踪人员/经手人恒空（业务等级表
-  未接入），直接给模型或交互表格只会干扰阅读；但 `_CORE_COLUMNS` 里那几列即使全空也留着
-  —— 否则「速报时间/首报时间」整列消失，模型只能写「缺首报」而给不出时刻。
-  `date` 必须转字符串，否则 json.dumps 抛错。
+  全空列（如某窗口没匹配到工单的事件原因/进展/结果）直接给模型或交互表格只会干扰阅读；
+  但 `_CORE_COLUMNS` 里那几列即使全空也留着 —— 否则「速报时间/首报时间」整列消失，
+  模型只能写「缺首报」而给不出时刻。`date` 必须转字符串，否则 json.dumps 抛错。
 
   inline 交付的文本表由 `_markdown_table` 用这里的行**服务端渲染**：模型只复制，
   不再自己挑列（2026-11-06 实测它会把速报/首报等列删掉）。
@@ -450,7 +449,7 @@ async def incident_report(
     end: 结束时间，格式精度与 start 一致（都带秒才精确到秒）。留空 = start 起 7 个自然日。
     parks: 园区名，逗号分隔（如「廊坊」或「廊坊,平湖」）。留空 = 所有已配置园区群。
     sync: 是否先从飞书群补拉该窗口的通报（默认 true，需要机器人已在群里）。
-    export_excel: 是否产出 22 列 xlsx（默认 false）。仅用户明确要 Excel/文件/导出时置 true。
+    export_excel: 是否产出 14 列 xlsx（默认 false）。仅用户明确要 Excel/文件/导出时置 true。
   """
   try:
     start_s, end_s, window_label = _window(start, end, shift, date)

@@ -28,7 +28,8 @@ from core.sandbox.report_style import RZ_CSS
 from service.scheduled_task.report.common import _bar_offsets, _bar_width
 from service.scheduled_task.report.render import build_html
 from service.scheduled_task.report.spec import (
-  EVENT_SPEC, _SPECS, TERM_GLOSSARY, get_report_spec,
+  EVENT_MONTHLY_SPEC, EVENT_SPEC, EVENT_YEARLY_SPEC, _SPECS, TERM_GLOSSARY,
+  get_report_spec,
 )
 from tools.analysis_tools import _DETAIL_FIELDS
 
@@ -380,11 +381,15 @@ def test_action_chapter_leads_with_positive_summary():
                       'prev': ['2026-10-12', '2026-10-18']}}
   sentences = ['单量 3 起，与上一期持平，规模可控', '驳回率 4%，处置规范']
   details = {'highlights': {'sentences': sentences, 'summary': '。'.join(sentences) + '。'}}
+  flow_item = {'优先级': 'P0', '改进方向': '验收时效', '行动项': '建立验收超时专项治理机制。',
+               '预期收益': '压缩验收长尾耗时。', '责任维度': '流程与标准建设', '时限': '即刻'}
+  content_item = {'优先级': 'P1', '改进方向': '高频告警集中', '行动项': '点名「A 告警」反复出现。',
+                  '预期收益': '收敛重复告警。', '责任维度': '内容与详情', '时限': '本周'}
   narr = {
     '总体评价': '整体平稳，处置规范。',
     '综合结论': '本期处置规范、规模小幅扩大，最优先事项是保持验收时效。',
-    '行动计划': [{'优先级': 'P0', '改进方向': '验收时效', '行动项': '建立验收超时专项治理机制。',
-                  '预期收益': '压缩验收长尾耗时。', '责任维度': '流程与标准建设', '时限': '即刻'}],
+    '流程改进': [flow_item],
+    '内容改进': [content_item],
   }
   html = build_html(stats, details, narr, spec, set())
   # 整章加 eval 类：深蓝标题带 + 浅蓝章底，与其他章节区分开
@@ -408,19 +413,65 @@ def test_action_chapter_leads_with_positive_summary():
   assert '<td class="dir">验收时效<span class="meta">流程与标准建设</span></td>' in html
   assert '建立验收超时专项治理机制。' in html and '压缩验收长尾耗时。' in html
   assert 'P0｜立即执行' in html, '时限列应带 P0 标签'
-  # 趋势参考：确定性小表（单量 + scorecard 各维），仅在有解读时输出
+  # 两类分开：两块子标题 + 两张表（流程类在前，内容类在后）
+  assert html.count('class="act-table improve"') == 2, html.count('class="act-table improve"')
+  sub_flow = html.index('<p class="act-sub">一、运维流程与机制</p>')
+  sub_content = html.index('<p class="act-sub">二、事件内容与详情</p>')
+  assert sub_flow < sub_content, (sub_flow, sub_content)
+  assert '高频告警集中' in html and '点名「A 告警」反复出现。' in html
+  # 只有一类非空时只出那一块
+  html_flow = build_html(stats, details, {'流程改进': [flow_item], '内容改进': []}, spec, set())
+  assert '一、运维流程与机制' in html_flow and '二、事件内容与详情' not in html_flow
+  html_content = build_html(stats, details, {'流程改进': [], '内容改进': [content_item]}, spec, set())
+  assert '二、事件内容与详情' in html_content and '一、运维流程与机制' not in html_content
+  # 年度：两类改进项合并为一张六列表（类别 | 层级 | 改进方向 | 具体建议 | 预期收益 | 时限）
+  stats_y = {**stats, 'window': {**stats['window'], 'period': 'yearly'}}
+  flow_item2 = {**flow_item, '优先级': 'P1', '改进方向': '驳回原因复盘', '层级': '细化'}
+  narr_y = {'流程改进': [{**flow_item, '层级': '总体'}, flow_item2],
+            '内容改进': [{**content_item, '层级': '总体'}]}
+  html_y = build_html(stats_y, {}, narr_y, spec, set())
+  assert html_y.count('class="act-table improve"') == 1, html_y.count('class="act-table improve"')
+  assert 'class="act-sub"' not in html_y, '年度合并单表，不再分两块子标题'
+  for h in ('>类别<', '>层级<', '>改进方向<', '>具体建议<', '>预期收益<', '>时限<'):
+    assert h in html_y, h
+  assert '<td>运维流程与机制</td><td><span class="lvl">总体</span></td>' in html_y
+  assert '<td>事件内容与详情</td><td><span class="lvl">总体</span></td>' in html_y, html_y[-1500:]
+  assert '<td>运维流程与机制</td><td>细化</td>' in html_y
+  assert html_y.count('class="lvl"') == 2 and 'lvl">细化' not in html_y
+  # 先按优先级、同优先级流程类在前：P0 流程 → P1 流程 → P1 内容
+  assert html_y.index('验收时效') < html_y.index('驳回原因复盘')
+  assert html_y.index('驳回原因复盘') < html_y.index('高频告警集中')
+  assert 'class="lvl"' not in html
+  # legacy（只有单个 行动计划）：单块、无子标题
+  html_legacy = build_html(stats, details, {'行动计划': [flow_item]}, spec, set())
+  assert 'class="act-sub"' not in html_legacy and 'class="act-table improve"' in html_legacy
+  assert '<td class="dir">验收时效<span class="meta">流程与标准建设</span></td>' in html_legacy
+  # 趋势参考：真实指标 + 评分（进度条 + 上一期刻度线 + 变化箭头），仅在有解读时输出
   trend = html[html.index('基于历史数据的趋势参考'):html.index('综合结论</p>')]
   assert '单量（起）' in trend and '规模控制' in trend, trend
-  assert '+1（+50%）' in trend and '-20' in trend, trend
+  for h in ('上一期数据', '本期数据', '评分（上一期 → 本期）', '评分变化'):
+    assert h in trend, (h, trend)
+  assert '+1（+50%）' in trend, trend
+  # 评分条：填充到本期 80%、刻度线在上期 100% 位置
+  assert '<span class="trk"><span class="fl" style="width:80%">' in trend, trend
+  assert 'style="left:100%"></span>' in trend, trend
+  assert '100 → 80' in trend, trend
+  assert '↓ 20' in trend, trend
+  # fixture 行无真实数据键 → 数据列回退「—」
+  assert '<td>规模控制</td><td>—</td><td>—</td>' in trend, trend
   assert '未做外推' in trend
   # 综合结论
   assert '<div class="sum-panel"><p>本期处置规范、规模小幅扩大，最优先事项是保持验收时效。</p></div>' in html
   # 旧亮点表已撤掉
   assert '本期运行亮点' not in html
-  # 先有改进项为空时保留原提示
-  html_none = build_html(stats, details, {'总体评价': '整体平稳。', '行动计划': []}, spec, set())
+  # 先有改进项为空时保留原提示（新 schema 两类都空；legacy 也照旧）
+  html_none = build_html(stats, details,
+                         {'总体评价': '整体平稳。', '流程改进': [], '内容改进': []}, spec, set())
   assert '本期各维度未发现需要专项干预的项' in html_none
   assert html_none.index('核心优势') < html_none.index('本期各维度未发现')
+  html_none_legacy = build_html(stats, details, {'总体评价': '整体平稳。', '行动计划': []},
+                                spec, set())
+  assert '本期各维度未发现需要专项干预的项' in html_none_legacy
   # 无 LLM（narr 为空）也照出核心优势；趋势参考仅在有解读时输出
   html0 = build_html(stats, details, {}, spec, set())
   for s in sentences:
@@ -532,6 +583,71 @@ def test_event_acceptance_charts_belong_to_duration_chapter():
   assert dur == 6, dur
 
 
+def test_event_entry_lag_chart_belongs_to_duration_chapter():
+  """事件三套 spec 的建单延迟图都归各自「处理时效分析」章（周 6 / 月 9 / 年 6）。"""
+  expected = {EVENT_SPEC: 6, EVENT_MONTHLY_SPEC: 9, EVENT_YEARLY_SPEC: 6}
+  for sp, want in expected.items():
+    dur = sp.sections.index('处理时效分析') + 1
+    charts = {c.key: c.section for c in sp.charts if c.key == 'entry_lag_hist'}
+    assert charts == {'entry_lag_hist': dur}, (sp.ticket, charts, dur)
+    assert dur == want, (sp.ticket, dur, want)
+    # 环形图限宽（同雷达/变更环形图），否则默认拉满 100%
+    assert all(c.width == '62%' for c in sp.charts if c.key == 'entry_lag_hist'), sp.ticket
+
+
+def test_trend_table_raw_and_yearly():
+  """趋势参考表：每行并列真实指标；年度换成 去年/本年/同比 表头；正向变化出 ↑。"""
+  spec = dataclasses.replace(
+    EVENT_SPEC, sections=('执行摘要', '综合评价与改进方向', '数据说明'),
+    roles=('summary', 'action', 'notes'), charts=(), kpi=())
+  rows = [{'维度': '规模控制', '含义': '口径', '本期': 80, '上一期': 100,
+           '本期数据': '3 起', '上一期数据': '2 起'},
+          {'维度': '响应时效', '含义': '口径', '本期': 90, '上一期': 70,
+           '本期数据': '验收超时率 10%', '上一期数据': '验收超时率 30%'}]
+  stats = {'total': 3, 'prev_total': 2, 'mom': {'delta': 1, 'pct': 50},
+           'scorecard': {'rows': rows},
+           'window': {'period': 'weekly', 'cur': ['2026-10-19', '2026-10-25'],
+                      'prev': ['2026-10-12', '2026-10-18']}}
+  narr = {'总体评价': '整体平稳。', '综合结论': '结论。'}
+  html = build_html(stats, {}, narr, spec, set())
+  trend = html[html.index('基于历史数据的趋势参考'):html.index('综合结论</p>')]
+  assert '<td>规模控制</td><td>2 起</td><td>3 起</td>' in trend, trend
+  assert '<td>响应时效</td><td>验收超时率 30%</td><td>验收超时率 10%</td>' in trend, trend
+  assert '↑ 20' in trend and '↓ 20' in trend, trend
+  assert '持平' not in trend, trend
+  # 年度：表头年度化
+  stats_y = {**stats, 'window': {**stats['window'], 'period': 'yearly'}}
+  html_y = build_html(stats_y, {}, narr, spec, set())
+  trend_y = html_y[html_y.index('基于历史数据的趋势参考'):html_y.index('综合结论</p>')]
+  for h in ('去年数据', '本年数据', '评分（去年 → 本年）', '同比变化'):
+    assert h in trend_y, (h, trend_y)
+  for h in ('上一期数据', '本期数据', '环比'):
+    assert h not in trend_y, (h, trend_y)
+
+
+def test_entry_lag_render_has_no_band_table():
+  """事件建单延迟小节：环形图取代直方图 + 不出下方档位表（指标表/按部门表保留）。"""
+  from service.scheduled_task.report import render
+  spec = dataclasses.replace(
+    EVENT_SPEC, sections=('处理时效分析',), roles=('duration',), charts=(), kpi=())
+  stats = {'total': 4, 'accept': {'timeout_rate': 25.0, 'valid_n': 4},
+           'entry_lag': {
+             'bins': ['≤1时', '1-24时', '1-3天', '3-7天', '>7天'],
+             'counts': [1, 2, 1, 0, 0], 'valid': 4, 'invalid_n': 0, 'missing_n': 0,
+             'p50': 120.0, 'p90': 1500.0,
+             'readable': {'p50': '2 小时', 'p90': '1 天', 'mean': '3 小时',
+                          'max': '1 天'},
+             'over_1d_n': 1, 'over_1d_rate': 25.0,
+             'over_1d_by_dc': [{'dc': 'A1分部', 'n': 1, 'rate': 25.0}],
+           },
+           'window': {'period': 'weekly'}}
+  _ctx = render._Ctx(stats, {}, {}, spec, set(), {})
+  html = render._r_entry_lag_sub(_ctx)
+  assert '建单延迟' in html, html
+  assert '建单延迟档位' not in html, html
+  assert '<table' in html, '指标/按部门表应保留'
+
+
 def test_period_specs_resolve_and_are_complete():
   from service.scheduled_task.report import render
   from service.scheduled_task.report.narrate import _BRIEFS
@@ -547,7 +663,8 @@ def test_period_specs_resolve_and_are_complete():
       assert 1 <= c.section <= len(sp.sections), (ticket, period, c.key, c.section)
     unknown = [g for g in sp.glossary if g not in TERM_GLOSSARY]
     assert not unknown, (ticket, period, unknown)
-    scored = [c for c in sp.charts if c.key == 'scorecard' and c.section == 2]
+    kpi_no = sp.roles.index('kpi') + 1
+    scored = [c for c in sp.charts if c.key == 'scorecard' and c.section == kpi_no]
     assert scored and scored[0].width, (ticket, period, 'scorecard')
     notes = '\n'.join(sp.data_notes)
     assert '综合评分' in notes and '100' in notes, (ticket, period)
@@ -556,8 +673,12 @@ def test_period_specs_resolve_and_are_complete():
     for role in ('mom_decomp', 'mix_shift', 'week_trend'):
       assert role in m.roles and role in _BRIEFS, (ticket, role)
     y = get_report_spec(f'{ticket}__nationwide__yearly')
-    for role in ('month_trend', 'mix_shift'):
-      assert role in y.roles and role in _BRIEFS, (ticket, role)
+    want = 'structure' if ticket == 'event' else 'mix_shift'
+    assert want in y.roles and want in _BRIEFS, (ticket, want)
+    assert 'month_trend' in y.roles and 'month_trend' in _BRIEFS, ticket
+    # 只有年度事件报告带导读 + 数据说明改挂附录
+    assert (y.notes_appendix, 'guide' in y.roles) == (ticket == 'event', ticket == 'event'), \
+      (ticket, y.notes_appendix, y.roles)
     keys = {c.key for c in y.charts}
     for banned in ('duration_trend', 'yoy_contrib', 'quarter',
                    'long_term_repeat', 'month_rhythm'):
@@ -565,6 +686,83 @@ def test_period_specs_resolve_and_are_complete():
   for ticket in ('event', 'breakdown', 'change', 'question', 'threshold'):
     w = get_report_spec(f'{ticket}__nationwide__weekly')
     assert w is _SPECS[ticket] and w.period == 'weekly', ticket
+
+
+def test_yearly_spec_text_has_no_period_words():
+  """年度 spec 的对外文字（章节/口径/不可得/KPI/图标题）不得再出现周/月措辞。"""
+  bad = re.compile(r'本期|上一期|上期|环比|本周期')
+  for ticket in ('event', 'breakdown', 'question', 'threshold'):
+    s = get_report_spec(f'{ticket}__nationwide__yearly')
+    texts = [s.title, s.level_label, s.duration_label, s.repeat_title]
+    texts += list(s.sections) + list(s.data_notes) + list(s.unavailable)
+    texts += [c.title for c in s.charts]
+    texts += [k.label for k in s.kpi]
+    hits = [x for x in texts if bad.search(str(x or ''))]
+    assert not hits, (ticket, hits)
+
+
+def test_event_yearly_spec_restructured():
+  """年度事件报告结构（2026-12-18 重构）：10 章 + 附录，导读/结构合并/风险前置。"""
+  from service.scheduled_task.report.narrate import _BRIEFS
+  sp = EVENT_YEARLY_SPEC
+  assert sp.roles == ('guide', 'summary', 'kpi', 'month_trend', 'structure', 'duration',
+                      'risk_analysis', 'repeat', 'root_cause', 'action'), sp.roles
+  assert len(sp.sections) == 10, sp.sections
+  assert 'notes' not in sp.roles and sp.notes_appendix is True
+  assert sp.sections[4] == '工单多维结构分布' and sp.sections[6] == '风险识别与质量评估'
+  assert 'structure' in _BRIEFS and 'guide' not in _BRIEFS
+  # 章节重映射：评分卡归 kpi 章、趋势 4、结构 5（含热力图）、时效 6
+  sec = {c.key: c.section for c in sp.charts}
+  assert sec['scorecard'] == 3 and sec['month_trend'] == 4 and sec['month_rates'] == 4
+  assert {k for k, v in sec.items() if v == 5} == {
+    'mix_shift', 'level', 'level_duration', 'park', 'park_specialty', 'dc_level'}, sec
+  assert {k for k, v in sec.items() if v == 6} == {
+    'accept_hist', 'accept_box', 'entry_lag_hist'}, sec
+  # 其余周期 spec 不受影响
+  for key in ('breakdown', 'question', 'threshold'):
+    y = get_report_spec(f'{key}__nationwide__yearly')
+    assert y.notes_appendix is False and 'guide' not in y.roles, key
+  assert EVENT_MONTHLY_SPEC.notes_appendix is False
+  assert 'mix_shift' in EVENT_MONTHLY_SPEC.roles, EVENT_MONTHLY_SPEC.roles
+
+  stats = {'total': 3, 'window': {'period': 'yearly', 'scope': '全国各园区',
+                                  'cur': ['2026-01-01', '2026-12-31'],
+                                  'prev': ['2025-01-01', '2025-12-31']},
+           'accept': {}, 'kpi': {},
+           'level': [{'label': '3级', 'count': 3, 'pct': 100.0}]}
+  details = {'risk_analysis': {'overall': '中', 'rows': [
+    {'风险项': '验收超时率', '本期表现': '30%', '口径': '口径', '等级': '中',
+     '判据': '判据', '建议排查方向': '方向'}]}}
+  html = build_html(stats, details, {}, sp, set())
+  # 目录 10 条编号 + 附录（末条无编号）
+  assert html.count('href="#sec-1"') == 1
+  assert html.count('href="#sec-') == 11, html.count('href="#sec-')
+  assert 'href="#sec-notes-appendix"' in html
+  assert html.index('href="#sec-10"') < html.index('href="#sec-notes-appendix"')
+  # 附录排在全部章节之后
+  assert html.index('id="sec-notes-appendix"') > html.index('id="sec-10"')
+  # 第 1 章导读两小节 + 不调 LLM 也要有内容
+  ch1 = html[html.index('id="sec-1"'):html.index('id="sec-2"')]
+  assert '1.1 报告范围与统计周期' in ch1 and '1.2 关键术语快速释义' in ch1, ch1
+  assert '全国各园区' in ch1 and '2026-01-01 ~ 2026-12-31' in ch1
+  assert 'P50' in ch1 and '同比' in ch1
+  # 第 5 章三小节（含热力图在 5.3，不在时效章）
+  ch5 = html[html.index('id="sec-5"'):html.index('id="sec-6"')]
+  for h in ('5.1 事件级别分布', '5.2 专业结构分布', '5.3 园区与分部结构分布'):
+    assert h in ch5, (h, ch5[:400])
+  # 5.1 级别环形图：与其它环形图同宽（62%），下方不再出「等级 / 工单量 / 占比」表
+  width_by_key = {c.key: c.width for c in sp.charts}
+  assert width_by_key['level'] == '62%' == width_by_key['entry_lag_hist'], width_by_key
+  assert '<th>事件级别</th><th>工单量</th>' not in ch5, ch5[:800]
+  ch6 = html[html.index('id="sec-6"'):html.index('id="sec-7"')]
+  assert '机房 × 事件级别' not in ch6, '热力图应移出处理时效章'
+  assert '单个园区' in ch5, '无园区数据时给单园区说明'
+  # 第 7 章「第 10 章的改进项据此展开」按 roles 动态生成
+  ch7 = html[html.index('id="sec-7"'):html.index('id="sec-8"')]
+  assert '第 10 章的改进项据此展开' in ch7, ch7[:400]
+  # 附录不再重复术语说明
+  app = html[html.index('id="sec-notes-appendix"'):]
+  assert '术语说明' not in app
 
 
 def main() -> int:

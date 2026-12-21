@@ -303,6 +303,111 @@ CREATE TABLE IF NOT EXISTS dcim_alarm_orders_history (
 CREATE INDEX IF NOT EXISTS idx_dcim_alarm_orders_history_guid
   ON dcim_alarm_orders_history (cluster, guid, ingested_at);
 
+-- ============ 变更计划（2026-12-17，`ems-alter-plan`） ============
+-- 每次推送是全量快照，Kafka key == planId；同一 planId 可反复启停 → upsert 当前态一行。
+-- 时间窗取 parentPlan.startTime/endTime（叶子 plan 恒为 0）；shieldList/scopeList 只存 payload。
+CREATE TABLE IF NOT EXISTS dcim_alter_plans (
+  cluster               TEXT NOT NULL,
+  guid                  TEXT NOT NULL,      -- = 报文 planId（叶子计划）
+  plan_name             TEXT,
+  plan_desc             TEXT,
+  addr_id               TEXT,               -- → dcim_spaces.guid
+  parent_plan_id        TEXT,               -- = parentPlan.alterationPlanId
+  parent_plan_name      TEXT,
+  start_time            BIGINT,             -- = parentPlan.startTime（秒级 epoch）
+  end_time              BIGINT,
+  stop                  INTEGER,            -- 0-开始推送 / 1-结束推送
+  is_enable             INTEGER,
+  is_execute            INTEGER,
+  is_alarm              INTEGER,
+  execute_start_time    BIGINT,
+  execute_end_time      BIGINT,
+  create_time           BIGINT,
+  create_user_id        TEXT,
+  execute_start_user_id TEXT,
+  execute_end_user_id   TEXT,
+  operator_id           TEXT,               -- = 报文顶层 userId
+  operator_time         BIGINT,             -- = 报文顶层 time
+  payload               JSONB,
+  is_deleted            BOOLEAN NOT NULL DEFAULT FALSE,
+  deleted_at            TIMESTAMPTZ,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (cluster, guid)
+);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plans_parent
+  ON dcim_alter_plans (cluster, parent_plan_id);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plans_addr
+  ON dcim_alter_plans (cluster, addr_id);
+
+CREATE TABLE IF NOT EXISTS dcim_alter_plan_history (
+  id          BIGSERIAL PRIMARY KEY,
+  cluster     TEXT NOT NULL,
+  guid        TEXT NOT NULL,
+  op          TEXT NOT NULL,
+  payload     JSONB,
+  valid_from  TIMESTAMPTZ,
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  kafka_topic TEXT,
+  partition   INTEGER,
+  "offset"    BIGINT,
+  UNIQUE (cluster, kafka_topic, partition, "offset")
+);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_history_guid
+  ON dcim_alter_plan_history (cluster, guid, ingested_at);
+
+-- ============ 变更计划范围内告警（2026-12-17，`ems-alter-plan-alarm`） ============
+-- 同一 eventLogId 按多个计划各推一次 → guid 存复合键 `eventLogId:alterationPlanId`；
+-- event_log_id 可回查 dcim_alarms.guid 补 status/alarm_level/alarm_type/shield_alarm。
+CREATE TABLE IF NOT EXISTS dcim_alter_plan_alarms (
+  cluster                TEXT NOT NULL,
+  guid                   TEXT NOT NULL,     -- = 复合键 `eventLogId:alterationPlanId`
+  event_log_id           TEXT,              -- → dcim_alarms.guid
+  alteration_plan_id     TEXT,              -- → dcim_alter_plans.guid
+  addr_id                TEXT,
+  addr_name              TEXT,
+  building               TEXT,
+  mgr_obj_id             TEXT,              -- → dcim_devices.guid
+  mgr_obj_name           TEXT,
+  mgr_obj_attribute_id   TEXT,              -- → dcim_points.guid
+  mgr_obj_attribute_name TEXT,
+  standard_id            TEXT,
+  standard_type_id       TEXT,
+  content                TEXT,
+  alarm_value            DOUBLE PRECISION,
+  unit                   TEXT,
+  alarm_time             BIGINT,
+  order_no               BIGINT,
+  payload                JSONB,
+  is_deleted             BOOLEAN NOT NULL DEFAULT FALSE,
+  deleted_at             TIMESTAMPTZ,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (cluster, guid)
+);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_event
+  ON dcim_alter_plan_alarms (cluster, event_log_id);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_plan
+  ON dcim_alter_plan_alarms (cluster, alteration_plan_id);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarms_time
+  ON dcim_alter_plan_alarms (cluster, alarm_time);
+
+CREATE TABLE IF NOT EXISTS dcim_alter_plan_alarm_history (
+  id          BIGSERIAL PRIMARY KEY,
+  cluster     TEXT NOT NULL,
+  guid        TEXT NOT NULL,
+  op          TEXT NOT NULL,
+  payload     JSONB,
+  valid_from  TIMESTAMPTZ,
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  kafka_topic TEXT,
+  partition   INTEGER,
+  "offset"    BIGINT,
+  UNIQUE (cluster, kafka_topic, partition, "offset")
+);
+CREATE INDEX IF NOT EXISTS idx_dcim_alter_plan_alarm_history_guid
+  ON dcim_alter_plan_alarm_history (cluster, guid, ingested_at);
+
 -- ============ 事件统计表：飞书园区群通报原文（2026-10-20） ============
 -- 只存**输入**：群消息 + 匹配到的告警 guid。20 列统计行每次按窗口实时关联告警/工单，
 -- 不固化快照（口径可变、工单会后补）。写入方：service/scheduled_task/incident_stats/，

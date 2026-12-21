@@ -248,6 +248,31 @@ def test_question_entry_lag_facts():
   assert '≤1时 0 单' in got and '1-24时 3 单' in got, got
 
 
+def test_event_entry_lag_facts_in_duration_role():
+  """事件单：建单延迟事实进 duration 章（分档 + 分位 + 超 1 天按部门）；其余类型不出。"""
+  stats = {'entry_lag': {
+    'bins': ['≤1时', '1-24时', '1-3天'], 'counts': [1, 2, 3],
+    'valid': 6, 'invalid_n': 1, 'missing_n': 0,
+    'readable': {'p50': '2 小时', 'p90': '30 小时', 'mean': '10 小时',
+                 'max': '4.2 天'},
+    'over_1d_n': 3, 'over_1d_rate': 50,
+    'over_1d_by_dc': [{'dc': 'A分部', 'n': 2, 'rate': 33.3},
+                      {'dc': '未标注', 'n': 1, 'rate': 16.7}],
+  }}
+  got = _facts(stats, 'duration', EVENT_SPEC)
+  assert '建单延迟分布（共 3 档）' in got, got
+  assert '≤1时 1 单' in got and '1-3天 3 单' in got, got
+  assert any('建单延迟 P50 2 小时、P90 30 小时' in g for g in got), got
+  assert ('建单延迟超过 1 天的工单 3 单（占可统计单 50%），'
+          '按部门：A分部 2 单、未标注 1 单') in got, got
+  # 问题/故障单的 duration 章不出这一块
+  for sp in (QUESTION_SPEC, BREAKDOWN_SPEC):
+    assert all('建单延迟' not in g for g in _facts(stats, 'duration', sp)), sp
+  # 无 bins 时不出行（键缺失不猜）
+  assert all('建单延迟' not in g for g in _facts(
+    {'entry_lag': {'p90': 1}}, 'duration', EVENT_SPEC))
+
+
 def test_threshold_lead_and_execution_facts():
   """阈值单：计划提前期直方与开始偏差分档 → 逐档一句，互不串章。"""
   stats = {'lead': {'hist': {'labels': ['≤1天', '1-3天'], 'counts': [2, 1]}},

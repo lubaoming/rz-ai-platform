@@ -165,6 +165,19 @@ def test_question_lag_mid_level():
   assert rows['录入滞后 P90']['判据'] == '≥24 小时 高 / 8–24 小时 中 / <8 小时 不列'
 
 
+def test_event_entry_lag_row():
+  """事件单：建单延迟 P90 与问题单录入滞后同阈值（≥24 高 / 8–24 中 / <8 不列）。"""
+  for p90, level in ((30, '高'), (24, '高'), (10, '中'), (8, '中')):
+    rows = _by_name(R.evaluate({'entry_lag': {'p90': p90}}, EVENT_SPEC)['rows'])
+    row = rows['建单延迟 P90']
+    assert row['本期表现'] == f'P90 {R._t(p90)} 小时', row
+    assert row['等级'] == level, row
+    assert row['判据'] == '≥24 小时 高 / 8–24 小时 中 / <8 小时 不列', row
+  for bad in ({'entry_lag': {'p90': 7.9}}, {}, {'entry_lag': {}}):
+    rows = _by_name(R.evaluate(bad, EVENT_SPEC)['rows'])
+    assert '建单延迟 P90' not in rows, (bad, rows)
+
+
 def test_threshold_rows_and_overall():
   got = R.evaluate(_THRESHOLD_STATS, THRESHOLD_SPEC)
   rows = _by_name(got['rows'])

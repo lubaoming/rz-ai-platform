@@ -944,7 +944,8 @@ class DcimRepository:
     接受四种写法：`active`/`在跑的`（= `status <> '3'`）、`recovered`/`已恢复`（= `status = '3'`）、
     `all`/`全部`（不加状态过滤，用于「所有告警」，含已恢复）、
     或具体的 `1`/`2`/`3`（`触发`/`刷新`/`恢复` 同义 —— 结果里 status 已解码成中文，
-    模型照着回填很自然）。**默认由调用方给 `active`**。
+    模型照着回填很自然）。未传时由 client 层给 `all`（本方法/`find_alarms` 的默认参数
+    `'active'` 只是库层兜底）。
     """
     s = str(status).strip().lower()
     if s in ('all', '全部', '所有'):
@@ -1315,3 +1316,196 @@ class DcimRepository:
       cur.execute(sql, args)
       row = cur.fetchone()
       return int(row['n']) if row else 0
+
+  # ── 变更计划（`ems-alter-plan` / `ems-alter-plan-alarm`）──────────────────
+  # 变更计划：全量快照，同 planId 最后一条覆盖；`start_time/end_time` 已由 parse 取
+  # `parentPlan` 的时间窗（叶子 plan 的恒 0 → NULL）。`stop` 0 进行中 / 1 已结束，
+  # `is_enable` 1 启用 / 2 停用，`is_execute`/`is_alarm` 为上游原值。
+  _ALTER_PLAN_COLS = (
+    'p.cluster, p.guid, p.plan_name, p.plan_desc, p.addr_id, s.name AS space_name,'
+    ' p.parent_plan_id, p.parent_plan_name, p.start_time, p.end_time,'
+    ' p.stop, p.is_enable, p.is_execute, p.is_alarm,'
+    ' p.execute_start_time, p.execute_end_time, p.create_time,'
+    ' p.create_user_id, p.execute_start_user_id, p.execute_end_user_id,'
+    ' p.operator_id, p.operator_time'
+  )
+  # 变更计划告警报文本身**没有** status/alarm_level/alarm_type/shieldAlarm →
+  # 从同库告警当前态（`dcim_alarms`，按 `guid = event_log_id`）补齐。
+  _ALTER_PLAN_ALARM_COLS = (
+    'pa.cluster, pa.guid, pa.event_log_id, pa.alteration_plan_id, pa.addr_id,'
+    ' s.name AS space_name, pa.addr_name, pa.building,'
+    ' pa.mgr_obj_id, pa.mgr_obj_name, pa.mgr_obj_attribute_id, pa.mgr_obj_attribute_name,'
+    ' pa.standard_id, pa.standard_type_id, pa.content, pa.alarm_value, pa.unit,'
+    ' pa.alarm_time, pa.order_no,'
+    ' a.status AS status, a.alarm_level, a.alarm_type, a.shield_alarm, a.remove_time'
+  )
+
+  def _alter_plans_sql(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    keyword: str | None = None, parent_plan_id: str | None = None,
+    stop: int | None = None, is_enable: int | None = None,
+    is_execute: int | None = None, is_alarm: int | None = None,
+    start_s: int | None = None, end_s: int | None = None,
+    count: bool = False,
+  ) -> tuple[str, list]:
+    """变更计划查询 SQL。`start_s`/`end_s` 按**计划时间窗交集**过滤（列是秒级 epoch）。"""
+    cte = join = ''
+    args: list = []
+    if space_guid:
+      cte, args = self._subtree_cte(cluster, space_guid)
+      join = ' JOIN sub ON p.cluster = sub.cluster AND p.addr_id = sub.guid'
+    join += ' LEFT JOIN dcim_spaces s ON s.cluster = p.cluster AND s.guid = p.addr_id'
+    conds, extra = self._cluster_clause('p.cluster', cluster)
+    args += extra
+    conds.append('NOT p.is_deleted')
+    if parent_plan_id:
+      conds.append('p.parent_plan_id = %s')
+      args.append(parent_plan_id)
+    for col, val in (('p.stop', stop), ('p.is_enable', is_enable),
+                     ('p.is_execute', is_execute), ('p.is_alarm', is_alarm)):
+      if val is not None:
+        conds.append(f'{col} = %s')
+        args.append(int(val))
+    if keyword:
+      frags, kargs = _kw_any(
+        keyword, 'p.guid', 'p.plan_name', 'p.plan_desc', 'p.parent_plan_name', 's.name',
+      )
+      conds.append(f'({frags})')
+      args += kargs
+    if start_s:
+      conds.append('p.end_time >= %s')
+      args.append(start_s)
+    if end_s:
+      conds.append('p.start_time <= %s')
+      args.append(end_s)
+    sel = 'count(*) AS n' if count else self._ALTER_PLAN_COLS
+    return (
+      f'{cte}SELECT {sel} FROM dcim_alter_plans p{join}'
+      f' WHERE {" AND ".join(conds)}'
+    ), args
+
+  def find_alter_plans(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    keyword: str | None = None, parent_plan_id: str | None = None,
+    stop: int | None = None, is_enable: int | None = None,
+    is_execute: int | None = None, is_alarm: int | None = None,
+    start_s: int | None = None, end_s: int | None = None,
+    limit: int = 100, offset: int = 0,
+  ) -> list[dict]:
+    """列变更计划（按计划开始时间倒序）。"""
+    sql, args = self._alter_plans_sql(
+      cluster, space_guid=space_guid, keyword=keyword, parent_plan_id=parent_plan_id,
+      stop=stop, is_enable=is_enable, is_execute=is_execute, is_alarm=is_alarm,
+      start_s=start_s, end_s=end_s,
+    )
+    with self.conn.cursor() as cur:
+      cur.execute(
+        f'{sql} ORDER BY p.start_time DESC NULLS LAST, p.guid LIMIT %s OFFSET %s',
+        [*args, limit, offset],
+      )
+      return list(cur.fetchall())
+
+  def count_alter_plans(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    keyword: str | None = None, parent_plan_id: str | None = None,
+    stop: int | None = None, is_enable: int | None = None,
+    is_execute: int | None = None, is_alarm: int | None = None,
+    start_s: int | None = None, end_s: int | None = None,
+  ) -> int:
+    sql, args = self._alter_plans_sql(
+      cluster, space_guid=space_guid, keyword=keyword, parent_plan_id=parent_plan_id,
+      stop=stop, is_enable=is_enable, is_execute=is_execute, is_alarm=is_alarm,
+      start_s=start_s, end_s=end_s, count=True,
+    )
+    return self._scalar(sql, args)
+
+  def _alter_plan_alarms_sql(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    alteration_plan_id: str | None = None, event_log_id: str | None = None,
+    mgr_obj_id: str | None = None, keyword: str | None = None,
+    level: str | None = None, status: str | None = 'all',
+    start_s: int | None = None, end_s: int | None = None,
+    count: bool = False,
+  ) -> tuple[str, list]:
+    """变更计划范围内告警查询 SQL。真实 `guid = eventLogId:alterationPlanId`
+    —— 同一告警可挂在多个计划下 → 多行（每行一个计划）。`start_s`/`end_s` 按告警时间过滤。"""
+    cte = join = ''
+    args: list = []
+    if space_guid:
+      cte, args = self._subtree_cte(cluster, space_guid)
+      join = ' JOIN sub ON pa.cluster = sub.cluster AND pa.addr_id = sub.guid'
+    join += ' LEFT JOIN dcim_alarms a ON a.cluster = pa.cluster AND a.guid = pa.event_log_id'
+    join += ' LEFT JOIN dcim_spaces s ON s.cluster = pa.cluster AND s.guid = pa.addr_id'
+    conds, extra = self._cluster_clause('pa.cluster', cluster)
+    args += extra
+    conds.append('NOT pa.is_deleted')
+    if alteration_plan_id:
+      conds.append('pa.alteration_plan_id = %s')
+      args.append(alteration_plan_id)
+    if event_log_id:
+      conds.append('pa.event_log_id = %s')
+      args.append(event_log_id)
+    if mgr_obj_id:
+      conds.append('pa.mgr_obj_id = %s')
+      args.append(mgr_obj_id)
+    if status:
+      frag, st_args = self._alarm_status_filter(status)
+      conds.append(frag)
+      args += st_args
+    if level:
+      lv = self._ALARM_LEVELS.get(str(level).strip().lower()) or self._ALARM_LEVELS.get(str(level).strip())
+      if lv:
+        conds.append('a.alarm_level >= %s')     # 「该档及以上」
+        args.append(lv)
+    if keyword:
+      frags, kargs = _kw_any(
+        keyword, 'pa.addr_name', 'pa.mgr_obj_name', 'pa.mgr_obj_attribute_name',
+        'pa.content', 'pa.event_log_id', 's.name',
+      )
+      conds.append(f'({frags})')
+      args += kargs
+    if start_s:
+      conds.append('pa.alarm_time >= %s')
+      args.append(start_s)
+    if end_s:
+      conds.append('pa.alarm_time <= %s')
+      args.append(end_s)
+    sel = 'count(*) AS n' if count else self._ALTER_PLAN_ALARM_COLS
+    return (
+      f'{cte}SELECT {sel} FROM dcim_alter_plan_alarms pa{join}'
+      f' WHERE {" AND ".join(conds)}'
+    ), args
+
+  def find_alter_plan_alarms(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    alteration_plan_id: str | None = None, event_log_id: str | None = None,
+    mgr_obj_id: str | None = None, keyword: str | None = None,
+    level: str | None = None, status: str | None = 'all',
+    start_s: int | None = None, end_s: int | None = None,
+    limit: int = 100, offset: int = 0,
+  ) -> list[dict]:
+    sql, args = self._alter_plan_alarms_sql(
+      cluster, space_guid=space_guid, alteration_plan_id=alteration_plan_id,
+      event_log_id=event_log_id, mgr_obj_id=mgr_obj_id, keyword=keyword,
+      level=level, status=status, start_s=start_s, end_s=end_s,
+    )
+    with self.conn.cursor() as cur:
+      cur.execute(
+        f'{sql} ORDER BY pa.alarm_time DESC NULLS LAST, pa.guid LIMIT %s OFFSET %s',
+        [*args, limit, offset],
+      )
+      return list(cur.fetchall())
+
+  def count_alter_plan_alarms(
+    self, cluster: str | list[str] | None, *, space_guid: str | None = None,
+    alteration_plan_id: str | None = None, event_log_id: str | None = None,
+    mgr_obj_id: str | None = None, keyword: str | None = None,
+    level: str | None = None, status: str | None = 'all',
+    start_s: int | None = None, end_s: int | None = None,
+  ) -> int:
+    sql, args = self._alter_plan_alarms_sql(
+      cluster, space_guid=space_guid, alteration_plan_id=alteration_plan_id,
+      event_log_id=event_log_id, mgr_obj_id=mgr_obj_id, keyword=keyword,
+      level=level, status=status, start_s=start_s, end_s=end_s, count=True,
+    )
+    return self._scalar(sql, args)

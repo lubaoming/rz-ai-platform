@@ -1,4 +1,4 @@
-"""通报配对 → 事件行 → 20 列。
+"""通报配对 → 事件行 → 14 列。
 
 一行 = 一次已通报事件：同一园区的速报 + 首报合成一行，锚点是匹配到的告警；
 匹配不到告警**也出行**（用报文自身的发生时间/事件概述填左侧列），不丢数据。
@@ -19,9 +19,9 @@ _WINDOW_PAD_SECONDS = 86400          # 拉通报时前后各放宽 1 天（跨�
 _SOS_FIRST_MERGE_SECONDS = 900       # 无告警时，速报就近吸附到首报的时间窗
 
 COLUMNS: tuple[str, ...] = (
-  '序号', '日期', '发生时间', '速报时间', '首报时间', '地点', '事件等级', '事件类型',
-  '事件名称', '专业', '事件原因', '事件进展', '是否完成', '完成时间', '处理结果',
-  '处理时长', '过程有无违规', '应急超15min违规', '实时跟踪人员', '经手人',
+  '序号', '日期', '发生时间', '速报时间', '首报时间', '地点', '事件类型',
+  '事件名称', '事件原因', '事件进展', '完成时间', '处理结果',
+  '处理时长', '过程有无违规',
 )
 
 
@@ -433,15 +433,12 @@ def _compose(group: dict, alarm: dict | None, buildings: dict, index: int,
     '速报时间': rules.fmt_event_time(sos_s),
     '首报时间': rules.fmt_event_time(first_s),
     '地点': place,
-    '事件等级': '',
     # 匹配到告警时事件类型就是告警名称；无告警用报文【事件类型】/ 规则分类兜底
     '事件类型': alarm_name or _report_field_latest(reports, ('事件类型',))
                 or rules.event_type(ewatch.get('监控项') or event_name),
     '事件名称': event_name,
-    '专业': '',
     '事件原因': (alarm.get('process') or '').strip() if alarm else '',
     '事件进展': card_progress or progress,
-    '是否完成': '',
     '完成时间': rules.fmt_event_time(end_s),
     '处理结果': progress,
     '处理时长': rules.duration_text(start_s, end_s),
@@ -451,9 +448,6 @@ def _compose(group: dict, alarm: dict | None, buildings: dict, index: int,
       int(settings.INCIDENT_SOS_LIMIT_SECONDS),
       int(settings.INCIDENT_FIRST_LIMIT_SECONDS),
     ),
-    '应急超15min违规': '',
-    '实时跟踪人员': '',
-    '经手人': '',
   }
 
 

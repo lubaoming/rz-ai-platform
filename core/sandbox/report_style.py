@@ -167,6 +167,13 @@ td.nw { white-space: nowrap; }
 .act-table .meta { display: block; font-size: 8.5pt; color: #6b7a8d; font-weight: 400;
                    margin-top: 2px; }
 .act-table td.eta { white-space: nowrap; }
+/* 重点改进方向两类子标题（流程类 / 内容类）与年度「总体」层级徽标（2026-12-18） */
+.section.eval .act-sub { font-size: 10pt; font-weight: 700; color: #b3701f; margin: 10px 0 2px 0; }
+.act-table .lvl { display: inline-block; font-size: 8pt; font-weight: 700; color: #b3701f; background: #fdf3e6; border-radius: 3px; padding: 0 5px; margin-right: 5px; }
+/* 趋势参考表的评分进度条 + 上一期刻度线（静态 CSS，2026-12-18） */
+.act-table.trend .trk { display: inline-block; position: relative; width: 64px; height: 6px; background: #e8eef5; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+.act-table.trend .trk .fl { display: inline-block; height: 6px; background: #3579b5; border-radius: 3px; }
+.act-table.trend .trk .mk { position: absolute; top: -2px; width: 2px; height: 10px; background: rgba(0, 0, 0, .25); }
 
 /* 「综合评价与改进方向」的行动计划：按优先级分档；P0 用橙黄标记（左侧色条 + 极淡底），一眼看出轻重 */
 .act-group { margin: 4px 0 12px 0; border-radius: 4px; }

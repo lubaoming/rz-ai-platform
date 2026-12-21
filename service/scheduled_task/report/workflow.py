@@ -157,7 +157,9 @@ async def _notify_outcome(task, run, status, no_tickets: bool,
     title = '预设报告执行失败'
     body = f'「{task.name}」{(final_text or error).strip()[:120]}'
   else:
-    title = (f'定时任务「{task.name}」本期无工单' if no_tickets else
+    yearly = str(getattr(task, 'template_id', '')).endswith('__yearly')
+    title = (f'定时任务「{task.name}」'
+             f'{"本年无工单" if yearly else "本期无工单"}' if no_tickets else
              f"定时任务「{task.name}」执行{'成功' if status == RunStatus.SUCCESS else '失败'}")
     body = (final_text or error).strip()[:80]
 
@@ -214,7 +216,8 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
       # 报告必须基于全量数据：月报/年度触顶即失败（页面 + 告警可查），不出基于部分样本的报告；
       # 周报维持原「只记 warning」行为，不变。
       raise RuntimeError(
-        f'本期取数达到上限（{spec.max_rows} 行），无法基于全量数据生成报告')
+        f'{"本年度" if period == "yearly" else "本期"}取数达到上限'
+        f'（{spec.max_rows} 行），无法基于全量数据生成报告')
     prev_recs, _, _ = await _with_retry(
       '上一期取数', lambda: _fetch_window(spec.capability, scope, prev_win[0], prev_win[1],
                                           user_id, spec.max_rows))
@@ -365,7 +368,8 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
       build_html(stats, details, narr, spec, existing,
                  generated_at=datetime.now().strftime('%Y-%m-%d %H:%M'),
                  scope_label=scope_label,
-                 period_label=PERIODS[period]['label']),
+                 period_label=(f'{cur_win[0].year} 年度' if period == 'yearly'
+                               else PERIODS[period]['label'])),
       encoding='utf-8')
 
     pdf_name = f'{spec.filename}-{cur_win[0]}_{cur_win[1]}.pdf'
@@ -378,10 +382,11 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
   except _NoTickets:
     # 本期 0 单不是失败：留一条成功记录说明「检查过、没有工单」，页面上有据可查
     no_tickets = True
-    final_text = (f'本期无工单，未生成报告。\n'
+    nt = '本年无工单' if str(getattr(task, 'template_id', '')).endswith('__yearly') else '本期无工单'
+    final_text = (f'{nt}，未生成报告。\n'
                   f'{spec.title}｜{cur_win[0]} ~ {cur_win[1]}')
-    logger.info('本期无工单，跳过报告生成 task_id=%s window=%s~%s',
-                task.task_id, cur_win[0], cur_win[1])
+    logger.info('%s，跳过报告生成 task_id=%s window=%s~%s',
+                nt, task.task_id, cur_win[0], cur_win[1])
   except Exception as e:
     logger.exception('报告工作流失败 task_id=%s', task.task_id)
     error = f'{type(e).__name__}: {str(e)[:400]}'

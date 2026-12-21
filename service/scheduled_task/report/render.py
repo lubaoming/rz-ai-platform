@@ -14,7 +14,8 @@ from pathlib import Path
 from config.settings import settings
 from core.sandbox.runner import run_python
 from service.scheduled_task.report.common import (
-  DEPT_TABLE_LIMIT, _delta_text, _human_minutes, _pct_text, _trim0,
+  DEPT_TABLE_LIMIT, _delta_text, _human_minutes, _month_key_points, _pct_text,
+  _period_text, _trim0,
 )
 from service.scheduled_task.report.facts import impact_level, is_weekly
 from service.scheduled_task.report.spec import NATIONWIDE_SCOPE_LABEL, TERM_GLOSSARY
@@ -48,6 +49,10 @@ _OVERDUE_PROGRESS_TITLE = f'附录　{_OVERDUE_PROGRESS_SHORT}'
 
 # 月度专属术语：对应内容只在月报出现（节奏图 `monthly_only`），周报第 13 章不列
 _MONTHLY_ONLY_TERMS = frozenset({'周内节奏'})
+
+# 年度术语覆盖：共享 TERM_GLOSSARY 的 '同比' 文案含「本期」，年度报告改用专属表述
+# （只覆盖年度渲染，不动共享词表 → 周报/月报输出逐字不变）
+_YEARLY_TERM_OVERRIDE = {'同比': '本年与去年（上一个完整自然年）对比。'}
 
 
 def _clip(value, limit: int) -> str:
@@ -263,12 +268,12 @@ def _r_kpi(ctx: _Ctx, no: int) -> str:
   if 'notice_tickets' in kpi:
     # 两个「数量」口径不同：本卡按工单号去重、数的是本周报文里出现过的单；
     # 「变更总量」走工单侧、按计划实施窗口归属且一单一行（跨窗口的单一算在归属那一侧）。
-    out += ('<p class="note">「通报涉及变更单」按工单号去重，统计的是本期变更通知报文中'
+    out += _yt(ctx, '<p class="note">「通报涉及变更单」按工单号去重，统计的是本期变更通知报文中'
             '出现过的实际变更单数；「变更总量」取自变更工单、按计划实施窗口归属统计期，'
             '一单一计。二者口径不同，数值不必相等。</p>')
   if ctx.stats.get('charts_suppressed'):
     # 样本过少时不出图：一张只有 1~2 个柱子的图读不出分布，还会给出 0.0/0.2 这类无意义刻度
-    out += (f'<p class="note">本期仅 {ctx.stats.get("total", 0)} 条工单，样本过少，'
+    out += _yt(ctx, f'<p class="note">本期仅 {ctx.stats.get("total", 0)} 条工单，样本过少，'
             '图表不足以呈现分布，相关章节已省略图示，直接以表格列出明细。</p>')
     return out
   # 关键指标综合评分（仅声明了 scorecard 的报告）：雷达图 + 分值表，确定性产出、无 LLM
@@ -284,15 +289,20 @@ def _r_kpi(ctx: _Ctx, no: int) -> str:
                     else ('+' if delta > 0 else '') + _score_text(delta))
       body.append([row['维度'], _score_text(cur_val), _score_text(prev_val),
                    delta_text])
-    out += _table(('评分维度', '本期', '上一期', '变化'), body)
+    out += _table(('评分维度', '本年', '去年', '同比变化') if _is_yearly_report(ctx)
+                  else ('评分维度', '本期', '上一期', '变化'), body)
     meanings = [(r.get('维度', ''), r.get('含义', '')) for r in rows
                 if r.get('含义')]
     if meanings:
       out += ('<div class="dim-meanings"><p class="note"><b>评分维度含义</b></p><ul>'
               + ''.join(f'<li><b>{_e(d)}</b>：{_e(m)}</li>' for d, m in meanings)
               + '</ul></div>')
-    out += ('<p class="note">每项 0–100 分，越高越好；'
-            f'评分规则见第 {len(ctx.spec.sections)} 章「数据说明」。</p>')
+    if getattr(ctx.spec, 'notes_appendix', False):
+      out += ('<p class="note">每项 0–100 分，越高越好；'
+              '评分规则见附录「原始数据口径与补充说明」。</p>')
+    else:
+      out += ('<p class="note">每项 0–100 分，越高越好；'
+              f'评分规则见第 {len(ctx.spec.sections)} 章「数据说明」。</p>')
   return out
 
 
@@ -338,7 +348,7 @@ def _r_trend(ctx: _Ctx, no: int) -> str:
   out = ctx.chart(no, 'trend')
   prev_days = t.get('prev_days') or []
   inflight = t.get('inflight') or []          # 合并版专用：当天变更统计涉及的不同变更工单数
-  headers = ['日期', '本期工单量', '上一期同日']
+  headers = [_yt(ctx, h) for h in ('日期', '本期工单量', '上一期同日')]
   if inflight:
     headers.append('当日进行中')
   rows = []
@@ -352,14 +362,14 @@ def _r_trend(ctx: _Ctx, no: int) -> str:
     rows.append(row)
   out += _table(headers, rows)
   if inflight:
-    out += ('<p class="note">「当日进行中」＝该自然日「变更统计」的变更条数，与变更统计页'
+    out += _yt(ctx, '<p class="note">「当日进行中」＝该自然日「变更统计」的变更条数，与变更统计页'
             '同日总数一致（同一取数口径）；与「本期工单量」（按计划开始日新开的单）口径不同。</p>')
   total, prev_total, mom = ctx.stats['total'], ctx.stats['prev_total'], ctx.stats['mom']
-  out += f'<p>本周期共 <b>{total}</b> {_e(unit)}，上一期 <b>{prev_total}</b> {_e(unit)}，'
+  out += _yt(ctx, f'<p>本周期共 <b>{total}</b> {_e(unit)}，上一期 <b>{prev_total}</b> {_e(unit)}，')
   if int(mom['delta'] or 0) == 0:
-    out += '环比持平'
+    out += _yt(ctx, '环比持平')
   else:
-    out += f'环比 <b>{_delta_text(mom["delta"])}</b> {_e(unit)}'
+    out += _yt(ctx, f'环比 <b>{_delta_text(mom["delta"])}</b> {_e(unit)}')
     if mom['pct'] is not None:
       out += f'（{_pct_text(mom["pct"], signed=True)}）'
   cur_vals = [int(v) for v in (t.get('cur') or [])]
@@ -417,30 +427,44 @@ def _r_mom_decomp(ctx: _Ctx, no: int) -> str:
   return out + ctx.end(no)
 
 
+def _mix_shift_block(ctx: _Ctx, dim: str) -> str:
+  """单个维度（等级/园区/专业）的占比迁移表；无数据返回空串。"""
+  rows = ((ctx.stats.get('mix_shift') or {}).get('dims') or {}).get(dim) or []
+  if not rows:
+    return ''
+  yearly = _is_yearly_report(ctx)
+  cur_w, prev_w = ('本年', '去年') if yearly else ('本期', '上一期')
+  out = f'<h3>{_e(dim)}结构占比变化（{cur_w} vs {prev_w}）</h3>'
+  body = []
+  for r in rows:
+    body.append([
+        r['项目'], r['本期'],
+        '—' if r.get('上期') is None else r['上期'],
+        _pct_text(r.get('本期占比')), _pct_text(r.get('上期占比')),
+        _pp_text(r.get('占比变化')),
+        '—' if r.get('增减') is None else _delta_text(r['增减'])])
+  out += _table(['项目', cur_w, prev_w, f'{cur_w}占比', f'{prev_w}占比',
+                 '占比变化（百分点）', '增减'], body, nowrap_from=1)
+  return out
+
+
+def _mix_shift_note(ctx: _Ctx) -> str:
+  yearly = _is_yearly_report(ctx)
+  cur_w, prev_w = ('本年', '去年') if yearly else ('本期', '上一期')
+  return (f'<p class="note">占比变化＝{cur_w}占比 − {prev_w}占比（百分点）；'
+          f'{prev_w}无数据时不给差值。</p>')
+
+
 def _r_mix_shift(ctx: _Ctx, no: int) -> str:
   """结构占比迁移：月报（vs 上月）/ 年度（vs 去年）。"""
   ms = ctx.stats.get('mix_shift') or {}
   dims = ms.get('dims') or {}
   if not dims:
     return ''
-  yearly = (ctx.stats.get('window') or {}).get('period') == 'yearly'
-  cur_w, prev_w = ('本年', '去年') if yearly else ('本期', '上一期')
   out = ctx.charts(no)
-  for dim, rows in dims.items():
-    if not rows:
-      continue
-    out += f'<h3>{_e(dim)}结构占比变化（{cur_w} vs {prev_w}）</h3>'
-    body = []
-    for r in rows:
-      body.append([
-          r['项目'], r['本期'],
-          '—' if r.get('上期') is None else r['上期'],
-          _pct_text(r.get('本期占比')), _pct_text(r.get('上期占比')),
-          _pp_text(r.get('占比变化')),
-          '—' if r.get('增减') is None else _delta_text(r['增减'])])
-    out += _table(['项目', cur_w, prev_w, f'{cur_w}占比', f'{prev_w}占比',
-                   '占比变化（百分点）', '增减'], body, nowrap_from=1)
-  out += f'<p class="note">占比变化＝{cur_w}占比 − {prev_w}占比（百分点）；{prev_w}无数据时不给差值。</p>'
+  for dim in dims:
+    out += _mix_shift_block(ctx, dim)
+  out += _mix_shift_note(ctx)
   return out + ctx.end(no)
 
 
@@ -489,6 +513,62 @@ def _r_week_trend(ctx: _Ctx, no: int) -> str:
   return out + ctx.end(no)
 
 
+def _mon_label(label) -> str:
+  """'12月' → '12 月'（图注里的月份写法带空格）。"""
+  text = str(label)
+  return f'{text[:-1]} 月' if text.endswith('月') else text
+
+
+def _month_chart_captions(ctx: _Ctx, ms: dict, labels: list) -> dict:
+  """年度事件报告：趋势图 / 指标图下方的确定性图注（无 LLM）。"""
+  out = {'trend': '', 'rates': ''}
+  win = ctx.stats.get('window') or {}
+  year = str((win.get('cur') or [''])[0])[:4]
+  n_trend = ctx.fig_no.get('month_trend')
+  if n_trend and not ctx.stats.get('charts_suppressed'):
+    kp = _month_key_points(ms)
+    parts = []
+    if kp['peak']:
+      peaks = '、'.join(_mon_label(labels[i]) for i in kp['peak'] if i < len(labels))
+      if peaks:
+        parts.append(f'{peaks}为本年峰值')
+    declines = [i for i in kp['declines'] if i < len(labels)]
+    if len(declines) == 1:
+      parts.append(f'{_mon_label(labels[declines[0]])}为全年唯一同比回落月份')
+    elif declines:
+      joined = '、'.join(_mon_label(labels[i]) for i in declines)
+      parts.append(f'{joined}同比下降')
+    else:
+      parts.append('本年无同比下降月份')
+    text = f'图 {n_trend} 各月工单单量走势，统计周期 {year}.1–12；蓝色为本年，灰色为去年'
+    if parts:
+      text += '；' + '，'.join(parts)
+    out['trend'] = f'<p class="note">{_e(text)}。</p>'
+  n_rates = ctx.fig_no.get('month_rates')
+  rates = ms.get('rates') or {}
+  if n_rates and not ctx.stats.get('charts_suppressed'):
+    segs = []
+    for name, vals in rates.items():
+      pts = [(i, v) for i, v in enumerate(vals or [])
+             if v is not None and i < len(labels)]
+      if len(pts) < 2:
+        continue
+      hi = max(v for _, v in pts)
+      lo = min(v for _, v in pts)
+      if hi == lo:
+        segs.append(f'{name}各月持平（{_pct_text(hi)}）')
+        continue
+      hi_i = next(i for i, v in pts if v == hi)
+      lo_i = next(i for i, v in pts if v == lo)
+      segs.append(f'{name}最高 {_mon_label(labels[hi_i])}（{_pct_text(hi)}）、'
+                  f'最低 {_mon_label(labels[lo_i])}（{_pct_text(lo)}）')
+    if segs:
+      text = (f'图 {n_rates} 各月关键率值。不同颜色为各率值，背景分块为 Q1–Q4；'
+              + '；'.join(segs))
+      out['rates'] = f'<p class="note">{_e(text)}。</p>'
+  return out
+
+
 def _r_month_trend(ctx: _Ctx, no: int) -> str:
   """年度专属：全年同比 + 12 月单量/各月关键率值 + 峰谷月 + 季度汇总表。"""
   ms = ctx.stats.get('month_series') or {}
@@ -501,7 +581,12 @@ def _r_month_trend(ctx: _Ctx, no: int) -> str:
   cur_total = int(ms.get('cur_total') or sum(cur))
   prev_total = int(ms.get('prev_total') or sum(prev))
   has_prev = prev_total > 0
-  out = ctx.charts(no)
+  if _is_yearly_report(ctx) and ctx.spec.ticket == 'event':
+    caps = _month_chart_captions(ctx, ms, labels)
+    out = ctx.chart(no, 'month_trend') + caps['trend']
+    out += ctx.chart(no, 'month_rates') + caps['rates']
+  else:
+    out = ctx.charts(no)
   out += f'<p>本年共 <b>{cur_total}</b> {unit}'
   if has_prev:
     delta = cur_total - prev_total
@@ -574,36 +659,55 @@ def _r_month_trend(ctx: _Ctx, no: int) -> str:
   return out + ctx.end(no)
 
 
+def _level_dist_table(ctx: _Ctx) -> str:
+  return _table([ctx.spec.level_label, '工单量', '占比'],
+                [[r['label'], r['count'], f'{r["pct"]}%'] for r in ctx.stats['level']])
+
+
+def _level_impact_note(ctx: _Ctx) -> str:
+  """级别 × 影响时长的口径说明（周报·详情口径）；不适用时返回空串。"""
+  if not _impact_level(ctx):
+    return ''
+  # 章号按 roles 算：插章/并章后「第 N 章」写死必错（事件并掉专业章后时长章前移一位）
+  dur_no = ctx.spec.roles.index('duration') + 1 if 'duration' in ctx.spec.roles else None
+  where = f'第 {dur_no} 章的' if dur_no else '「处理时效」章里的'
+  return ('<p class="note">级别数字越小等级越高（0 级最高），「级别 × 影响时长构成」图为'
+          f'各级的影响时长档位构成。影响时长取自工单详情，与{where}验收时长是两个口径，'
+          '不能互相换算。</p>')
+
+
+def _level_duration_table(ctx: _Ctx, heading: str = '<h2>级别 × 验收时长</h2>') -> str:
+  """级别 × 验收时长分位表；影响时长口径或无数据时返回空串。"""
+  if _impact_level(ctx):
+    return ''
+  rows = (ctx.stats.get('level_duration') or {}).get('by_level') or []
+  if not rows:
+    return ''
+  out = heading
+  out += ('<p class="note">级别数字越小等级越高（0 级最高）。表内是各级的验收时长分位与'
+          '验收超时率，用于看高等级单是否处置更慢；时长档位构成见上图。</p>')
+  out += _table([ctx.spec.level_label, '单数', '占比', 'P50', 'P90', '超时单数', '超时率'],
+                [[r['级别'], r['单数'], f'{r["占比"]}%',
+                  _human_minutes(r['P50分钟']), _human_minutes(r['P90分钟']),
+                  r['超时单数'],
+                  f'{r["超时率"]}%' if r['超时率'] is not None else '—']
+                 for r in rows])
+  return out
+
+
 def _r_level(ctx: _Ctx, no: int) -> str:
   out = ctx.charts(no)
-  out += _table([ctx.spec.level_label, '工单量', '占比'],
-                [[r['label'], r['count'], f'{r["pct"]}%'] for r in ctx.stats['level']])
+  out += _level_dist_table(ctx)
   # 级别 × 影响时长（周报·详情口径）：用户 2026-10-28 明确要求联合分析看**业务影响时长**，
   # 不是验收时长。只陈述数据，不下"处置能力好/差"的结论（等级判据不由平台硬写）。
   # 2026-10-29 用户要求**删掉各级 P50/P90/最长表**：档位构成在图上已能读出，分位表重复且
   # 挡在章末要点之前；只留一句读图与口径说明。分位数据仍下发给解读层（`facts.impact_level`）。
-  if _impact_level(ctx):
-    # 章号按 roles 算：插章/并章后「第 N 章」写死必错（事件并掉专业章后时长章前移一位）
-    dur_no = ctx.spec.roles.index('duration') + 1 if 'duration' in ctx.spec.roles else None
-    where = f'第 {dur_no} 章的' if dur_no else '「处理时效」章里的'
-    out += ('<p class="note">级别数字越小等级越高（0 级最高），「级别 × 影响时长构成」图为'
-            f'各级的影响时长档位构成。影响时长取自工单详情，与{where}验收时长是两个口径，'
-            '不能互相换算。</p>')
-    return out + ctx.end(no)
+  note = _level_impact_note(ctx)
+  if note:
+    return out + note + ctx.end(no)
   # 月报（只取代表单详情）回退验收口径：单看级别分布看不出"高等级单是否处置更慢"，
   # 联合表按级别给分位与超时率。
-  ld = ctx.stats.get('level_duration') or {}
-  rows = ld.get('by_level') or []
-  if rows:
-    out += '<h2>级别 × 验收时长</h2>'
-    out += ('<p class="note">级别数字越小等级越高（0 级最高）。表内是各级的验收时长分位与'
-            '验收超时率，用于看高等级单是否处置更慢；时长档位构成见上图。</p>')
-    out += _table([ctx.spec.level_label, '单数', '占比', 'P50', 'P90', '超时单数', '超时率'],
-                  [[r['级别'], r['单数'], f'{r["占比"]}%',
-                    _human_minutes(r['P50分钟']), _human_minutes(r['P90分钟']),
-                    r['超时单数'],
-                    f'{r["超时率"]}%' if r['超时率'] is not None else '—']
-                   for r in rows])
+  out += _level_duration_table(ctx)
   return out + ctx.end(no)
 
 
@@ -619,14 +723,20 @@ def _r_park(ctx: _Ctx, no: int) -> str:
     out += _dept_compare_block(ctx)
     return out + _park_specialty_block(ctx) + ctx.end(no)
   out = ctx.charts(no)
+  out += _park_table_block(ctx)
+  return out + _park_specialty_block(ctx) + ctx.end(no)
+
+
+def _park_table_block(ctx: _Ctx) -> str:
   rows = []
-  for p in ctx.stats['park']:
+  for p in ctx.stats.get('park') or []:
     delta = p['count'] - p['prev']
     pct = ('持平' if not delta else
            _pct_text(delta / p['prev'] * 100, signed=True) if p['prev'] else '—')
     rows.append([p['name'], p['count'], p['prev'], _delta_text(delta), pct, f'{p["pct"]}%'])
-  out += _table(['园区', '本期', '上一期', '环比', '环比幅度', '占比'], rows)
-  return out + _park_specialty_block(ctx) + ctx.end(no)
+  if not rows:
+    return ''
+  return _table([_yt(ctx, h) for h in ('园区', '本期', '上一期', '环比', '环比幅度', '占比')], rows)
 
 
 def _dept_compare_block(ctx: _Ctx) -> str:
@@ -639,7 +749,8 @@ def _dept_compare_block(ctx: _Ctx) -> str:
            _human_minutes(r.get('approve_p50')), _human_minutes(r.get('exec_p50'))]
           for r in rows]
   return ('<p class="sum-head">部门效率对比</p>'
-          + _table(['部门', '本期', '上一期', '环比', '占比', '审批 P50', '实施 P50'], body)
+          + _table([_yt(ctx, h) for h in
+                    ('部门', '本期', '上一期', '环比', '占比', '审批 P50', '实施 P50')], body)
           + f'<p class="note">部门取自变更单的「变更机房」字段（按工单量降序，'
             f'最多 {DEPT_TABLE_LIMIT} 行）；P50 样本少于 3 单时显示「—」。</p>')
 
@@ -656,7 +767,7 @@ def _park_specialty_block(ctx: _Ctx) -> str:
 
 
 def _specialty_table(ctx: _Ctx) -> str:
-  return _table(['专业', '本期', '上一期', '占比'],
+  return _table([_yt(ctx, h) for h in ('专业', '本期', '上一期', '占比')],
                 [[r['label'], r['count'], r['prev'] if r.get('prev') is not None else '—',
                   f'{r["pct"]}%'] for r in ctx.stats['specialty']])
 
@@ -709,11 +820,12 @@ def _r_dept(ctx: _Ctx, no: int) -> str:
   out = ctx.charts(no)
   if rows:
     out += _table(
-      ['部门', '本期单量', '上期单量', '环比增减', '本期 P50', '本期 P90', '上期 P50'],
+      [_yt(ctx, h) for h in
+       ['部门', '本期单量', '上期单量', '环比增减', '本期 P50', '本期 P90', '上期 P50']],
       [[r['name'], r['count'], r.get('prev', 0), _delta_text(r['delta']),
         _human_minutes(r.get('p50')), _human_minutes(r.get('p90')),
         _human_minutes(r.get('prev_p50'))] for r in rows])
-    out += ('<p class="note">P50 / P90 为故障处理时长（故障发生→处理完成）；'
+    out += _yt(ctx, '<p class="note">P50 / P90 为故障处理时长（故障发生→处理完成）；'
             '单期有效样本少于 3 单的时长显示「—」，上期无同期数据也显示「—」，'
             '此时不给趋势判断。</p>')
   return out + ctx.end(no)
@@ -751,12 +863,13 @@ def _r_impact(ctx: _Ctx) -> str:
     return ''
   period = (ctx.stats.get('window') or {}).get('period')
   if period != 'weekly':
-    return ('<p class="note">影响时长需要逐单详情，月报只取代表单详情，'
-            '故本期不做影响时长分布分析（见同期周报）。</p>')
+    return _yt(ctx, f'<p class="note">影响时长需要逐单详情，'
+                    f'{"年度" if period == "yearly" else "月报"}只取代表单详情，'
+                    '故本期不做影响时长分布分析（见同期周报）。</p>')
   if not imp.get('available'):
-    return f'<p class="note">{_e(imp.get("reason") or "影响时长数据不足")}，本期不做分布分析。</p>'
+    return _yt(ctx, f'<p class="note">{_e(imp.get("reason") or "影响时长数据不足")}，本期不做分布分析。</p>')
   out = '<h2>影响时长（业务影响口径）</h2>'
-  out += (f'<p class="note">影响时长取自工单详情的「影响时长」字段，衡量业务受影响的持续时间；'
+  out += _yt(ctx, f'<p class="note">影响时长取自工单详情的「影响时长」字段，衡量业务受影响的持续时间；'
           f'与上面的{_e(ctx.spec.duration_label)}是两个口径，不能互相换算。'
           f'本期详情 {imp["n"]} 单中 {imp["valid"]} 单有可解析的影响时长'
           + (f'，{imp["missing"]} 单未填。' if imp['missing'] else '。') + '</p>')
@@ -934,7 +1047,7 @@ def _r_overdue(ctx: _Ctx) -> str:
     return ''
   threshold = od.get('threshold_min') or 360
   out = f'<h2>超时工单（处理时长 &gt; {_e(_human_minutes(threshold))}）</h2>'
-  out += (f'<p class="note">处理时长超过 {_e(_human_minutes(threshold))}（{threshold} 分钟）'
+  out += _yt(ctx, f'<p class="note">处理时长超过 {_e(_human_minutes(threshold))}（{threshold} 分钟）'
           f'判定为超时。本期处理时长可得的 {od.get("base")} 单中，超时 {n} 单'
           f'（{od.get("rate")}%）。</p>')
 
@@ -958,7 +1071,7 @@ def _r_overdue(ctx: _Ctx) -> str:
     else:
       out += _table(['接单人', '超时单数'],
                     [[r['handler'], r['overdue_n']] for r in handlers['rows']])
-      out += (f'<p class="note">本期详情覆盖率仅 '
+      out += _yt(ctx, f'<p class="note">本期详情覆盖率仅 '
               f'{round((handlers.get("coverage") or 0) * 100)}%，不足以给出承办总数与超时率，'
               '仅列超时单数。</p>')
   else:
@@ -970,7 +1083,7 @@ def _r_overdue(ctx: _Ctx) -> str:
         roster[h] = roster.get(h, 0) + 1
     if roster:
       names = '、'.join(h for h, _ in sorted(roster.items(), key=lambda kv: (-kv[1], kv[0])))
-      out += (f'<h3>超时工单接单人</h3><p>本期超时单分属 {len(roster)} 位接单人'
+      out += _yt(ctx, f'<h3>超时工单接单人</h3><p>本期超时单分属 {len(roster)} 位接单人'
               f'（各 1 单）：{_e(names)}。</p>')
     elif handler_of:
       out += ('<h3>超时工单接单人</h3><p class="note">详情未提供受理人，'
@@ -1018,11 +1131,47 @@ def _r_overdue(ctx: _Ctx) -> str:
             f'完整清单见 <a href="#sec-overdue-appendix">'
             f'附录「{_e(_OVERDUE_APPENDIX_SHORT)}」</a>。</p>')
   elif not summary:
-    out += (f'<p class="note">可归集的超时单详情样本过少，本期未做故障进展归纳。'
+    out += _yt(ctx, f'<p class="note">可归集的超时单详情样本过少，本期未做故障进展归纳。'
             f'全部 {n} 条超时工单见文末附录「{_e(_OVERDUE_APPENDIX_SHORT)}」。</p>')
   else:
     out += (f'<p class="note">全部 {n} 条超时工单清单见文末'
             f'<a href="#sec-overdue-appendix">附录「{_e(_OVERDUE_APPENDIX_SHORT)}」</a>。</p>')
+  return out
+
+
+def _r_entry_lag_sub(ctx: _Ctx) -> str:
+  """事件报告「处理时效分析」章内的建单延迟小节（建单时间 − 事件发生时间）。
+
+  与问题单的「录入及时性」同一计算口径（`common._entry_lag_block`），措辞不同；
+  只在事件报告出现（`ctx.spec.ticket == 'event'`），其它工单类型输出不变。
+  """
+  el = ctx.stats.get('entry_lag') or {}
+  if ctx.spec.ticket != 'event' or not el.get('bins'):
+    return ''
+  rd = el.get('readable') or {}
+  rows = [
+    ['可统计建单延迟的单量', f'{el.get("valid", 0)} 单'],
+    ['负值（补录或脏数据）', f'{el.get("invalid_n", 0)} 单（已剔除）'],
+    ['时间缺失', f'{el.get("missing_n", 0)} 单'],
+    ['建单延迟 P50', rd.get('p50', '—')],
+    ['建单延迟 P90', rd.get('p90', '—')],
+    ['平均建单延迟', rd.get('mean', '—')],
+    ['最长建单延迟', rd.get('max', '—')],
+  ]
+  if el.get('over_1d_n') is not None:
+    rows.append(['超过 1 天的单量', f'{el["over_1d_n"]} 单'])
+  if el.get('over_1d_rate') is not None:
+    rows.append(['超过 1 天占比', f'{el["over_1d_rate"]}%'])
+  out = '<p class="sum-head">建单延迟（建单时间 − 事件发生时间）</p>'
+  out += _table(['指标', '数值'], rows)
+  out += ('<p class="note">建单延迟＝建单时间 − 事件发生时间（同一单从发生到建单的等待）；'
+          '负值属于补录或脏数据，已剔除并单独计数；超过 1 天计为建单延迟。</p>')
+  by_dc = el.get('over_1d_by_dc') or []
+  if by_dc:
+    out += '<p class="sum-head">建单延迟超过 1 天 · 按部门</p>'
+    out += _table(['部门', '单量', '占可统计单'],
+                  [[r['dc'], r['n'], f'{r["rate"]}%' if r.get('rate') is not None else '—']
+                   for r in by_dc])
   return out
 
 
@@ -1034,8 +1183,9 @@ def _r_duration(ctx: _Ctx, no: int) -> str:
                   [[label, _duration_value(token, a)]
                    for token, label in ctx.spec.duration_rows])
   else:
-    out += (f'<div class="callout">本周期没有可用的{_e(ctx.spec.duration_label)}记录，'
+    out += _yt(ctx, f'<div class="callout">本周期没有可用的{_e(ctx.spec.duration_label)}记录，'
             f'该口径数据不可得。</div>')
+  out += _r_entry_lag_sub(ctx)
   return out + _r_impact(ctx) + _r_overdue(ctx) + ctx.end(no)
 
 
@@ -1047,6 +1197,11 @@ def _is_nationwide(stats: dict) -> bool:
 def _is_yearly_report(ctx: _Ctx) -> bool:
   return (getattr(ctx.spec, 'period', '') == 'yearly'
           or (ctx.stats.get('window') or {}).get('period') == 'yearly')
+
+
+def _yt(ctx: _Ctx, text: str) -> str:
+  """按周期替换措辞（年度：本期→本年、上一期→去年、环比→同比）；非年度原样返回。"""
+  return _period_text('yearly' if _is_yearly_report(ctx) else '', text)
 
 
 def _repeat_table(spec, rows: list[dict]) -> str:
@@ -1098,13 +1253,14 @@ def _r_repeat(ctx: _Ctx, no: int) -> str:
   if yr:
     out += _year_repeat_html(ctx.spec, yr, rep)
   if not rep:               # 空表只剩表头，读者会以为数据丢了
-    note = '' if yr else '<p class="note">本期没有识别到重复问题。</p>'
+    note = '' if yr else _yt(ctx, '<p class="note">本期没有识别到重复问题。</p>')
     return out + note + ctx.end(no)
   link = ctx.details.get('alarm_links') or {}
   if _is_nationwide(ctx.stats) and len(rep) > _REPEAT_TOP_N:
     top = rep[:_REPEAT_TOP_N]
     out += _repeat_table(ctx.spec, top)
-    out += _alarm_link_block(link, only={r['name'] for r in top})
+    out += _alarm_link_block(link, only={r['name'] for r in top},
+                             yearly=_is_yearly_report(ctx))
     if _is_yearly_report(ctx):
       # 年度报告不带附录：正文只出 top N，不出附录、不出链接
       out += (f'<p class="note">共 {len(rep)} 类重复问题，'
@@ -1112,14 +1268,16 @@ def _r_repeat(ctx: _Ctx, no: int) -> str:
     else:
       # 全国周报/月报：正文前 N 类 + 醒目附录链接，完整清单进附录
       ctx.appendix.append(('sec-repeat-appendix', _REPEAT_APPENDIX_TITLE,
-                           _repeat_table(ctx.spec, rep) + _alarm_link_block(link)))
+                           _repeat_table(ctx.spec, rep)
+                           + _alarm_link_block(link, yearly=_is_yearly_report(ctx))))
       out += (f'<div class="callout"><p>共 {len(rep)} 类重复问题，正文展示次数最多的前 '
               f'{len(top)} 类；完整清单与全部关联告警见 '
               f'<a class="appendix-link" href="#sec-repeat-appendix">'
               f'附录「{_e(_REPEAT_APPENDIX_SHORT)}」</a>。</p></div>')
   else:
     # 园区级（或全国 ≤ N 类）：全量直接放正文，不建附录
-    out += _repeat_table(ctx.spec, rep) + _alarm_link_block(link)
+    out += _repeat_table(ctx.spec, rep) + _alarm_link_block(
+        link, yearly=_is_yearly_report(ctx))
   return out + ctx.end(no)
 
 
@@ -1138,7 +1296,8 @@ def _reason_distribution(clusters: list[dict]) -> str:
                   for r, n in sorted(reasons.items(), key=lambda kv: -kv[1]))
 
 
-def _alarm_link_block(link: dict, only: set[str] | None = None) -> str:
+def _alarm_link_block(link: dict, only: set[str] | None = None,
+                      yearly: bool = False) -> str:
   """重复类目下挂关联告警子表（事件单专属，数据来自 `details['alarm_links']`）。
 
   **全部关联上的类目都印**（不截断）；未关联的类目按逐次发生的判定原因分组计数，
@@ -1166,8 +1325,9 @@ def _alarm_link_block(link: dict, only: set[str] | None = None) -> str:
       return ''
     dist = _reason_distribution(unlinked)
     if dist:
-      return (f'<p class="note">本期 {len(unlinked)} 类重复问题均未关联到 DCIM 告警'
-              f'（{dist}）。</p>')
+      return _period_text('yearly' if yearly else '',
+                          f'<p class="note">本期 {len(unlinked)} 类重复问题均未关联到 DCIM 告警'
+                          f'（{dist}）。</p>')
     reason = link.get('reason') or ''
     return f'<p class="note">未关联到 DCIM 告警（{_e(reason)}）。</p>'
   linked.sort(key=lambda c: int(c.get('count') or 0), reverse=True)
@@ -1194,8 +1354,10 @@ def _alarm_link_block(link: dict, only: set[str] | None = None) -> str:
       # 次数与上面的「（N 次）」保持同一口径（按工单行数）；检索时同单号同时刻会去重，
       # 但展示上不引入第二个数字，避免同一页出现 6 和 5 两种说法。
       count = int(cluster.get('count') or 0) or total
-      note = (f'本期该类共 {count} 次发生，均关联到 DCIM 告警。' if matched_n >= count
-              else f'本期该类共 {count} 次发生，其中 {matched_n} 次关联到 DCIM 告警。')
+      note = _period_text(
+          'yearly' if yearly else '',
+          (f'本期该类共 {count} 次发生，均关联到 DCIM 告警。' if matched_n >= count
+           else f'本期该类共 {count} 次发生，其中 {matched_n} 次关联到 DCIM 告警。'))
       out += f'<p class="note">{note}</p>'
   if unlinked and not scoped:
     # 未关联类目不再静默消失：按逐次发生的判定原因分组计数（一行 = 一次发生）
@@ -1325,10 +1487,11 @@ def _r_root_cause(ctx: _Ctx, no: int) -> str:
       note += f'；{failed} 条未取到详情'
     # 周报是全量逐单列表（实测 178 行）：留在正文会把本章的质检/成因/要点挤到最后，
     # 统一移到文末附录，正文只留一句指路
-    ctx.appendix.append(('sec-appendix', _APPENDIX_TITLE,
+    atitle = _yt(ctx, _APPENDIX_TITLE)
+    ctx.appendix.append(('sec-appendix', atitle,
                          table + f'<p class="note">{note}。</p>'))
     out += (f'<p class="note">逐单详情（共 {len(items)} 条）'
-            f'见文末附录「{_APPENDIX_TITLE}」。</p>')
+            f'见文末附录「{atitle}」。</p>')
   else:
     out += table
   return out + _impact_detail_block(ctx) + ctx.end(no)
@@ -1369,7 +1532,7 @@ def _r_change_type(ctx: _Ctx, no: int) -> str:
            _delta_text(r['count'] - r.get('prev', 0)), f'{r["pct"]}%']
           for r in ct.get('rows') or []]
   if rows:
-    out += _table(['变更类型', '本期', '上一期', '环比增减', '占比'], rows)
+    out += _table([_yt(ctx, h) for h in ['变更类型', '本期', '上一期', '环比增减', '占比']], rows)
   bl = ct.get('by_level') or []
   if bl:
     out += '<p class="sum-head">类型 × 变更等级</p>'
@@ -1468,8 +1631,8 @@ def _r_schedule(ctx: _Ctx, no: int) -> str:
             f'<b>{sc.get("on_time_rate")}%</b>；延迟 <b>{sc.get("late_n")}</b> 单'
             f'（{sc.get("late_rate")}%），提前完成 {sc.get("early_n")} 单。</p>')
   else:
-    out += ('<div class="callout">本周期计划结束或实施结束时间未回填，'
-            '没有可计算按时完成率的变更单。</div>')
+    out += _yt(ctx, '<div class="callout">本周期计划结束或实施结束时间未回填，'
+                    '没有可计算按时完成率的变更单。</div>')
 
   # 「完成时间偏差分档」表已删（用户 2026-11-27：两列多行的分布由其横轴图 `08_delay_hist`
   # 直接呈现，再列一张表只是重复；该类数据一律以图表达，不再出同源表）。
@@ -1506,7 +1669,7 @@ def _r_level_stage(ctx: _Ctx, no: int) -> str:
                   [[r['级别']] + [r.get(s, 0) for s in stages] + [r['合计']]
                    for r in rows])
   else:
-    out += '<p class="note">本周期没有问题单，无级别与阶段分布。</p>'
+    out += _yt(ctx, '<p class="note">本周期没有问题单，无级别与阶段分布。</p>')
   return out + ctx.end(no)
 
 
@@ -1561,7 +1724,8 @@ def _r_park_specialty(ctx: _Ctx, no: int) -> str:
       pct = ('持平' if not delta else
              _pct_text(delta / p['prev'] * 100, signed=True) if p['prev'] else '—')
       rows.append([p['name'], p['count'], p['prev'], _delta_text(delta), pct, f'{p["pct"]}%'])
-    out += _table(['园区', '本期', '上一期', '环比', '环比幅度', '占比'], rows)
+    out += _table([_yt(ctx, h) for h in ('园区', '本期', '上一期', '环比', '环比幅度', '占比')],
+                  rows)
   else:
     out += '<p class="note">本次统计范围为单个园区，无跨园区对比数据。</p>'
   sp = ctx.stats.get('specialty') or []
@@ -1584,7 +1748,7 @@ def _r_problem_objects(ctx: _Ctx, no: int) -> str:
             f'{ob.get("blank_n", 0)} 单未填写。同一张单的多个对象分别计数，'
             f'合计可大于问题单量。</p>')
   else:
-    out += '<p class="note">本周期问题单均未填写「涉及设备/系统」，无该维度数据。</p>'
+    out += _yt(ctx, '<p class="note">本周期问题单均未填写「涉及设备/系统」，无该维度数据。</p>')
   return out + ctx.end(no)
 
 
@@ -1618,7 +1782,7 @@ def _r_threshold_intent(ctx: _Ctx, no: int) -> str:
   rows = it.get('rows') or []
   out = ctx.charts(no)
   if rows:
-    out += _table(['调整意图', '本期', '上一期', '占比'],
+    out += _table([_yt(ctx, h) for h in ('调整意图', '本期', '上一期', '占比')],
                   [[r['label'], r['count'], r.get('prev', 0), f'{r["pct"]}%']
                    for r in rows])
   ip = ctx.stats.get('intent_park') or {}
@@ -1722,8 +1886,8 @@ def _r_execution(ctx: _Ctx, no: int) -> str:
             f'<b>{ex.get("on_time_base")}</b> 单，按时率 '
             f'<b>{ex.get("on_time_rate")}%</b>（实施结束不晚于计划结束）。</p>')
   else:
-    out += ('<div class="callout">本周期计划结束或实施结束时间未回填，'
-            '没有可计算按时执行率的阈值单。</div>')
+    out += _yt(ctx, '<div class="callout">本周期计划结束或实施结束时间未回填，'
+                    '没有可计算按时执行率的阈值单。</div>')
 
   sd = ex.get('start_delay') or {}
   if sd.get('late_rate') is not None:
@@ -1781,10 +1945,11 @@ def _r_threshold_flow(ctx: _Ctx, no: int) -> str:
 
 
 def _action_trend_table(ctx: _Ctx) -> str:
-  """「基于历史数据的趋势参考」：上一期 → 本期（纯 stats 确定性，0 LLM）。
+  """「基于历史数据的趋势参考」：真实指标 + 评分（纯 stats 确定性，0 LLM）。
 
   **只在有解读时输出**（`ctx.narr` 非空）—— e2e 快照在无 narr 时保持原输出逐字不变。
-  只陈述已发生的变化，不做外推（口径与报告定位一致）。
+  每维并列真实数据与评分（进度条 + 上一期刻度线 + 变化箭头），只陈述已发生的变化、
+  不做外推（口径与报告定位一致）。e2e 数据集的 scorecard 行不带原始数据键时显示 `—`。
   """
   stats = ctx.stats or {}
   rows = []
@@ -1796,38 +1961,67 @@ def _action_trend_table(ctx: _Ctx) -> str:
     change = _delta_text(delta) if delta is not None else '—'
     if delta is not None and pct is not None:
       change += f'（{_pct_text(pct, signed=True)}）'
-    rows.append([f'单量（{unit}）', prev_total, total, change])
+    rows.append('<td>' + _e(f'单量（{unit}）') + '</td>'
+                + f'<td>{_e(f"{prev_total} {unit}")}</td>'
+                + f'<td>{_e(f"{total} {unit}")}</td>'
+                + '<td>—</td>'
+                + f'<td>{_e(change)}</td>')
   for row in (stats.get('scorecard') or {}).get('rows') or []:
     try:
       cur_val, prev_val = float(row['本期']), float(row['上一期'])
     except (KeyError, TypeError, ValueError):
       continue
     delta = cur_val - prev_val
-    delta_text = ('持平' if abs(delta) < 1e-9
-                  else ('+' if delta > 0 else '') + _score_text(delta))
-    rows.append([row.get('维度', ''), _score_text(prev_val), _score_text(cur_val),
-                 delta_text])
+    cur_s, prev_s = _score_text(cur_val), _score_text(prev_val)
+    cur_p = max(0.0, min(100.0, cur_val))
+    prev_p = max(0.0, min(100.0, prev_val))
+    bar = (f'<span class="trk"><span class="fl" style="width:{_trim0(cur_p)}%">'
+           f'</span><span class="mk" style="left:{_trim0(prev_p)}%"></span></span>'
+           f'{_e(prev_s)} → {_e(cur_s)}')
+    if abs(delta) < 1e-9:
+      change_html = '持平'
+    elif delta > 0:
+      change_html = (f'<span style="color:#2a9d6e;font-weight:700">↑ '
+                     f'{_e(_score_text(delta))}</span>')
+    else:
+      change_html = (f'<span style="color:#cb2920;font-weight:700">↓ '
+                     f'{_e(_score_text(abs(delta)))}</span>')
+    cur_raw = row.get('本期数据') or '—'
+    prev_raw = row.get('上一期数据') or '—'
+    rows.append('<td>' + _e(row.get('维度', '')) + '</td>'
+                + f'<td>{_e(prev_raw)}</td>'
+                + f'<td>{_e(cur_raw)}</td>'
+                + f'<td>{bar}</td>'
+                + f'<td>{change_html}</td>')
   if not rows:
     return ''
-  cells = ''.join('<tr>' + ''.join(f'<td>{_e(c)}</td>' for c in row) + '</tr>'
-                  for row in rows)
+  cells = ''.join('<tr>' + ''.join(row) + '</tr>' for row in rows)
   prev = ' ~ '.join((stats.get('window') or {}).get('prev') or [])
   scope = f'（{_e(prev)}）' if prev else ''
+  y = _is_yearly_report(ctx)
+  heads = ('<th style="width:20%">维度</th>'
+           + ('<th>去年数据</th><th>本年数据</th>'
+              '<th style="width:22%">评分（去年 → 本年）</th><th>同比变化</th>' if y
+              else '<th>上一期数据</th><th>本期数据</th>'
+                   '<th style="width:22%">评分（上一期 → 本期）</th><th>评分变化</th>'))
   return ('<p class="panel-head">基于历史数据的趋势参考</p>'
           '<table class="act-table trend"><thead><tr>'
-          '<th style="width:34%">指标</th><th>上一期</th><th>本期</th><th>变化</th>'
+          f'{heads}'
           f'</tr></thead><tbody>{cells}</tbody></table>'
-          f'<p class="note">与上一期{scope}同口径对比，仅陈述已发生的变化，未做外推。</p>')
+          + _yt(ctx, f'<p class="note">与上一期{scope}同口径对比，仅陈述已发生的变化，'
+                      '未做外推。</p>'))
 
 
 def _r_action(ctx: _Ctx, no: int) -> str:
   """「综合评价与改进方向」：五段式（2026-12-17 按 DcOps 报告范式重做）——
   ① 综合总评（LLM `总体评价`，浅蓝面板）→ ② 核心优势（平台确定性 `highlights`
-  要点列表，无 LLM 也照出，绿面板）→ ③ 重点改进方向（表格：改进方向｜具体建议｜
-  预期收益｜时限）→ ④ 基于历史数据的趋势参考（上一期 vs 本期，仅在有解读时输出）→
-  ⑤ 综合结论（LLM `综合结论`，浅蓝面板）。
+  要点列表，无 LLM 也照出，绿面板）→ ③ 重点改进方向（分「运维流程与机制」
+  `流程改进` / 「事件内容与详情」`内容改进` 两块，各一张表：改进方向｜具体建议｜
+  预期收益｜时限；年度每项带「总体/细化」层级徽标）→ ④ 基于历史数据的趋势参考
+  （上一期 vs 本期，仅在有解读时输出）→ ⑤ 综合结论（LLM `综合结论`，浅蓝面板）。
 
-  空段不出；改进项为 0 条时在原位置留一句 `.note`（与旧口径一致）；全空仍是这句。
+  空段不出；某类为空不出那一块；两类都空在原位置留一句 `.note`；全空仍是这句。
+  旧 narr 只有单个 `行动计划` 数组时走 legacy 路径：单块、无子标题、逐字不变。
   """
   narr = ctx.narr or {}
   highlights = (ctx.details or {}).get('highlights') or {}
@@ -1835,9 +2029,16 @@ def _r_action(ctx: _Ctx, no: int) -> str:
   if not sentences and highlights.get('summary'):     # 兼容只给 summary 的调用方
     sentences = [s.strip() for s in str(highlights['summary']).split('。') if s.strip()]
   overall = narr.get('总体评价') or ''
-  actions = narr.get('行动计划') or []
   conclusion = narr.get('综合结论') or ''
-  note = '<p class="note">本期各维度未发现需要专项干预的项。</p>'
+  flow_items = narr.get('流程改进')
+  content_items = narr.get('内容改进')
+  legacy = flow_items is None and content_items is None
+  if legacy:
+    flow_items = narr.get('行动计划') or []
+    content_items = []
+  flow_items = list(flow_items or [])
+  content_items = list(content_items or [])
+  note = _yt(ctx, '<p class="note">本期各维度未发现需要专项干预的项。</p>')
 
   parts = []
   # ① 综合总评（先说积极方向，再写需关注方向）
@@ -1849,38 +2050,97 @@ def _r_action(ctx: _Ctx, no: int) -> str:
     lis = ''.join(f'<li>{_md(s)}。</li>' for s in sentences)
     parts.append('<p class="panel-head ph-green">核心优势</p>'
                  f'<div class="sum-panel green"><ul>{lis}</ul></div>')
-  # ③ 重点改进方向：表格（改进方向 | 具体建议 | 预期收益 | 时限）
+  # ③ 重点改进方向：流程类 / 内容类各一张表（改进方向 | 具体建议 | 预期收益 | 时限）
+  yearly = _is_yearly_report(ctx)
   if is_weekly(ctx.stats):
     timeboxes = (('P0', '立即执行'), ('P1', '本周完成'), ('P2', '下周完成'))
-  elif _is_yearly_report(ctx):
+  elif yearly:
     timeboxes = (('P0', '立即执行'), ('P1', '本季度完成'), ('P2', '下一年度规划'))
   else:
     timeboxes = (('P0', '立即执行'), ('P1', '本月完成'), ('P2', '下季度完成'))
   labels = dict(timeboxes)
-  rows = []
-  for pri, _ in timeboxes:
-    for a in actions:
-      if a.get('优先级') != pri:
-        continue
-      resp = a.get('责任维度', '') or ''
-      direction = a.get('改进方向') or resp or '—'
-      dir_html = _e(direction) + (
-        f'<span class="meta">{_e(resp)}</span>' if resp and resp != direction else '')
-      eta = f'{pri}｜{labels[pri]}'
-      if a.get('时限'):
-        eta += f'<br><span class="meta">{_e(a["时限"])}</span>'
-      rows.append(f'<tr><td class="dir">{dir_html}</td>'
-                  f'<td>{_md(a.get("行动项", ""))}</td>'
-                  f'<td>{_md(a.get("预期收益", "")) or "—"}</td>'
-                  f'<td class="eta">{eta}</td></tr>')
-  if rows:
-    parts.append('<p class="panel-head ph-orange">重点改进方向</p>'
-                 '<table class="act-table improve"><thead><tr>'
-                 '<th style="width:16%">改进方向</th><th style="width:46%">具体建议</th>'
-                 '<th style="width:24%">预期收益</th><th style="width:14%">时限</th>'
-                 '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table>')
+
+  def _rows(items) -> list[str]:
+    out = []
+    for pri, _ in timeboxes:
+      for a in items:
+        if a.get('优先级') != pri:
+          continue
+        resp = a.get('责任维度', '') or ''
+        direction = a.get('改进方向') or resp or '—'
+        badge = ('<span class="lvl">总体</span>'
+                 if yearly and not legacy and a.get('层级') == '总体' else '')
+        dir_html = badge + _e(direction) + (
+          f'<span class="meta">{_e(resp)}</span>' if resp and resp != direction else '')
+        eta = f'{pri}｜{labels[pri]}'
+        if a.get('时限'):
+          eta += f'<br><span class="meta">{_e(a["时限"])}</span>'
+        out.append(f'<tr><td class="dir">{dir_html}</td>'
+                   f'<td>{_md(a.get("行动项", ""))}</td>'
+                   f'<td>{_md(a.get("预期收益", "")) or "—"}</td>'
+                   f'<td class="eta">{eta}</td></tr>')
+    return out
+
+  def _table(rows: list[str]) -> str:
+    return ('<table class="act-table improve"><thead><tr>'
+            '<th style="width:16%">改进方向</th><th style="width:46%">具体建议</th>'
+            '<th style="width:24%">预期收益</th><th style="width:14%">时限</th>'
+            '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table>')
+
+  # 年度：两类改进项合并为一张六列表（类别区分），先按优先级、再按类别排序
+  def _merged_row(a: dict, cat: str, pri: str) -> str:
+    resp = a.get('责任维度', '') or ''
+    direction = a.get('改进方向') or resp or '—'
+    lvl = a.get('层级') or ''
+    lvl_html = '<span class="lvl">总体</span>' if lvl == '总体' else (_e(lvl) or '—')
+    dir_html = _e(direction) + (
+      f'<span class="meta">{_e(resp)}</span>' if resp and resp != direction else '')
+    eta = f'{pri}｜{labels[pri]}'
+    if a.get('时限'):
+      eta += f'<br><span class="meta">{_e(a["时限"])}</span>'
+    return (f'<tr><td>{_e(cat)}</td><td>{lvl_html}</td><td class="dir">{dir_html}</td>'
+            f'<td>{_md(a.get("行动项", ""))}</td>'
+            f'<td>{_md(a.get("预期收益", "")) or "—"}</td>'
+            f'<td class="eta">{eta}</td></tr>')
+
+  def _merged_table(rows: list[str]) -> str:
+    return ('<table class="act-table improve"><thead><tr>'
+            '<th style="width:10%">类别</th><th style="width:7%">层级</th>'
+            '<th style="width:16%">改进方向</th><th style="width:35%">具体建议</th>'
+            '<th style="width:20%">预期收益</th><th style="width:12%">时限</th>'
+            '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table>')
+
+  if legacy:
+    legacy_rows = _rows(flow_items)
+    if legacy_rows:
+      parts.append('<p class="panel-head ph-orange">重点改进方向</p>'
+                   + _table(legacy_rows))
+    else:
+      parts.append(note)
+  elif yearly:
+    merged: list[str] = []
+    for pri, _ in timeboxes:
+      for cat, items in (('运维流程与机制', flow_items), ('事件内容与详情', content_items)):
+        for a in items:
+          if a.get('优先级') == pri:
+            merged.append(_merged_row(a, cat, pri))
+    if merged:
+      parts.append('<p class="panel-head ph-orange">重点改进方向</p>'
+                   + _merged_table(merged))
+    else:
+      parts.append(note)
   else:
-    parts.append(note)
+    flow_rows = _rows(flow_items)
+    content_rows = _rows(content_items)
+    if flow_rows or content_rows:
+      block = '<p class="panel-head ph-orange">重点改进方向</p>'
+      if flow_rows:
+        block += '<p class="act-sub">一、运维流程与机制</p>' + _table(flow_rows)
+      if content_rows:
+        block += '<p class="act-sub">二、事件内容与详情</p>' + _table(content_rows)
+      parts.append(block)
+    else:
+      parts.append(note)
   # ④ 基于历史数据的趋势参考（仅在有解读时输出，保 e2e 无 narr 快照）
   if ctx.narr:
     trend_html = _action_trend_table(ctx)
@@ -1904,13 +2164,15 @@ def _r_risk_analysis(ctx: _Ctx, no: int) -> str:
   risk = (ctx.details or {}).get('risk_analysis') or {}
   rows = risk.get('rows') or []
   if not rows:
-    return ('<p class="note">本期各项指标均未达到中风险阈值，'
-            '未发现需要专项排查的风险项。</p>')
-  out = ('<p class="note"><b>本期风险等级：'
-         f'{_e(risk.get("overall") or "—")}</b>。等级由平台按表中判据确定性计算'
-         '（取自本期统计；未达中风险阈值的项等级记「—」，指标值照常给出）；'
-         f'每项给出建议排查方向，第 {no + 1} 章的改进项据此展开。</p>')
-  head = ''.join(f'<th>{_e(h)}</th>'
+    return _yt(ctx, '<p class="note">本期各项指标均未达到中风险阈值，'
+                    '未发现需要专项排查的风险项。</p>')
+  action_no = (ctx.spec.roles.index('action') + 1
+               if 'action' in ctx.spec.roles else no + 1)
+  out = _yt(ctx, '<p class="note"><b>本期风险等级：'
+                 f'{_e(risk.get("overall") or "—")}</b>。等级由平台按表中判据确定性计算'
+                 '（取自本期统计；未达中风险阈值的项等级记「—」，指标值照常给出）；'
+                 f'每项给出建议排查方向，第 {action_no} 章的改进项据此展开。</p>')
+  head = ''.join(f'<th>{_e(_yt(ctx, h))}</th>'
                  for h in ('指标', '本期表现', '口径', '等级', '判据', '建议排查方向'))
   body = ''.join(
     '<tr>'
@@ -2072,17 +2334,67 @@ def _r_notice_compliance(ctx: _Ctx, no: int) -> str:
   return out + ctx.end(no)
 
 
-def _r_notes(ctx: _Ctx, no: int) -> str:
+def _r_guide(ctx: _Ctx, no: int) -> str:
+  """「报告导读」：1.1 报告范围与统计周期 / 1.2 关键术语快速释义（确定性，0 次 LLM）。"""
+  spec = ctx.spec
+  win = ctx.stats.get('window') or {}
+  cur_win = ' ~ '.join(win.get('cur') or [])
+  prev_win = ' ~ '.join(win.get('prev') or [])
+  out = f'<h3>{no}.1 报告范围与统计周期</h3>'
+  out += _table(['项目', '值'], [
+    ['统计范围', win.get('scope') or '—'],
+    ['统计窗口', cur_win],
+    ['同比基准窗口', prev_win],
+    ['参与统计的记录数', f'{ctx.stats["total"]} 条'],
+    ['数据来源', spec.data_source],
+  ])
+  out += f'<h3>{no}.2 关键术语快速释义</h3>'
+  terms = [(t, _YEARLY_TERM_OVERRIDE.get(t) or _period_text('yearly', TERM_GLOSSARY[t]))
+           for t in spec.glossary if t in TERM_GLOSSARY]
+  if terms:
+    out += _table(['术语', '释义'], [[t, d] for t, d in terms])
+  if spec.unavailable:
+    out += f'<p class="note">{_md(spec.unavailable[0])}</p>'
+  return out
+
+
+def _r_structure(ctx: _Ctx, no: int) -> str:
+  """「工单多维结构分布」（年度合并章）：5.1 事件级别 / 5.2 专业 / 5.3 园区与分部。"""
+  out = ctx.chart(no, 'mix_shift')
+  out += f'<h3>{no}.1 事件级别分布</h3>'
+  out += _mix_shift_block(ctx, '等级')
+  out += ctx.chart(no, 'level')
+  out += ctx.chart(no, 'level_duration')
+  out += _level_duration_table(ctx, heading='<p class="sum-head">级别 × 验收时长</p>')
+  out += f'<h3>{no}.2 专业结构分布</h3>'
+  out += _mix_shift_block(ctx, '专业')
+  if ctx.stats.get('specialty'):
+    out += '<p class="sum-head">各专业总量</p>' + _specialty_table(ctx)
+  out += f'<h3>{no}.3 园区与分部结构分布</h3>'
+  if ctx.stats.get('park'):
+    out += _mix_shift_block(ctx, '园区')
+    out += ctx.chart(no, 'park')
+    out += _park_table_block(ctx)
+    out += ctx.chart(no, 'park_specialty')
+  else:
+    out += '<p class="note">本次统计范围为单个园区，无跨园区对比数据。</p>'
+  out += ctx.chart(no, 'dc_level')
+  out += '<p class="note">热力图取事件量靠前的机房（最多 12 个），未列出的组合为 0 单。</p>'
+  return out + ctx.end(no)
+
+
+def _notes_body(ctx: _Ctx) -> str:
   spec = ctx.spec
   win = ctx.stats.get('window') or {}
   cur_win = ' ~ '.join(win.get('cur') or [])
   prev_win = ' ~ '.join(win.get('prev') or [])
   scope = win.get('scope') or ''
+  yearly = _is_yearly_report(ctx)
   out = _table(['项目', '值'], [
     ['数据来源', spec.data_source],
     ['统计范围', scope or '—'],
-    ['本期窗口', cur_win],
-    ['环比基准窗口', prev_win],
+    ['统计窗口' if yearly else '本期窗口', cur_win],
+    ['同比基准窗口' if yearly else '环比基准窗口', prev_win],
     ['参与统计的记录数', f'{ctx.stats["total"]} 条'],
   ])
   sf = ctx.stats.get('scope_filter')
@@ -2102,7 +2414,12 @@ def _r_notes(ctx: _Ctx, no: int) -> str:
   monthly = (ctx.stats.get('window') or {}).get('period') == 'monthly'
   terms = [(t, TERM_GLOSSARY[t]) for t in spec.glossary
            if t in TERM_GLOSSARY and (monthly or t not in _MONTHLY_ONLY_TERMS)]
-  if terms:
+  if yearly:
+    # 年度措辞只看报告口径：不写「本期」，'同比' 词条换成年度专属文案（不动共享词表）
+    terms = [(t, _YEARLY_TERM_OVERRIDE.get(t) or _period_text('yearly', d))
+             for t, d in terms]
+  if terms and not getattr(spec, 'notes_appendix', False):
+    # 年度术语已放进第 1 章「报告导读」1.2，附录不再重复
     out += '<div class="callout"><p><b>术语说明</b></p><ul>' + ''.join(
       f'<li><b>{_e(t)}</b>：{_e(d)}</li>' for t, d in terms) + '</ul></div>'
   out += '<div class="callout"><p><b>本报告不提供的项</b></p><ul>' + ''.join(
@@ -2110,11 +2427,17 @@ def _r_notes(ctx: _Ctx, no: int) -> str:
   return out
 
 
+def _r_notes(ctx: _Ctx, no: int) -> str:
+  return _notes_body(ctx) + ctx.end(no)
+
+
 _SECTION_RENDERERS: dict[str, object] = {
   'summary': _r_summary, 'kpi': _r_kpi, 'trend': _r_trend, 'level': _r_level,
   # 周期专属视角：月报环比归因/结构迁移/周内递进，年度规模与节奏
   'mom_decomp': _r_mom_decomp, 'mix_shift': _r_mix_shift,
   'week_trend': _r_week_trend, 'month_trend': _r_month_trend,
+  # 年度事件报告专属：导读（确定性）/ 合并版多维结构分布
+  'guide': _r_guide, 'structure': _r_structure,
   'park': _r_park, 'specialty': _r_specialty, 'equipment_specialty': _r_equipment_specialty,
   'equipment': _r_equipment, 'dept': _r_dept,
   'duration': _r_duration, 'repeat': _r_repeat,
@@ -2164,7 +2487,8 @@ def build_html(stats: dict, details: dict, narr: dict, spec, existing: set[str],
           f'<p class="subtitle">{_e(subtitle)}</p>',
           f'<p class="meta"><span class="gen">{_e(generated_at)}</span>'
           f'　｜　报告周期：{_e(cur_win)}　｜　'
-          f'环比基准：{_e(prev_win)}　｜　共 {stats["total"]} 条记录</p>',
+          + ('同比基准：' if win.get('period') == 'yearly' else '环比基准：')
+          + f'{_e(prev_win)}　｜　共 {stats["total"]} 条记录</p>',
           '</div>']
   # 目录（封面同页，目录后强制分页）：条目即 `spec.sections` —— 加章不用改这里。
   # 章节用 `id="sec-N"` 做锚点；PDF 右侧页码由 CSS 的 `target-counter` 补，
@@ -2183,6 +2507,10 @@ def build_html(stats: dict, details: dict, narr: dict, spec, existing: set[str],
                     f'<h2>{i + 1}. {_e(title)}</h2>{inner}</div>')
   toc = [f'<li><a href="#sec-{i + 1}">{i + 1}. {_e(title)}</a></li>'
          for i, title in enumerate(spec.sections)]
+  if getattr(spec, 'notes_appendix', False):
+    # 年度：数据说明章改挂附录（排在全部正文章节之后，目录末条无编号）
+    ctx.appendix.append(('sec-notes-appendix',
+                         '附录：原始数据口径与补充说明', _notes_body(ctx)))
   for anchor, title, _ in ctx.appendix:
     toc.append(f'<li><a href="#{anchor}">{_e(title)}</a></li>')
   body.append('<nav class="toc"><p class="toc-title">目录</p><ul>'

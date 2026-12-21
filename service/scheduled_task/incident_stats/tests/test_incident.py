@@ -1,7 +1,7 @@
 """事件统计表口径自检（**不依赖测试框架**，纯 assert + 非零退出码）。
 
 覆盖：事件类型规则（示例表 40 种标签）、违规文案（示例表反证的边界）、时长文案、
-通报配对（速报/首报/无告警）、20 列结构与双 Sheet 输出。
+通报配对（速报/首报/无告警）、14 列结构与双 Sheet 输出。
 """
 
 import json
@@ -177,6 +177,37 @@ def test_classify():
   # 噪声（值班名单/天气/说明）不含变更通知头 → 仍判 other
   assert feishu.classify('A-1 11月19日 白班值班人员：供配电：…') == 'other'
   assert feishu.classify('*** 今日天气*** LF-8℃/-3℃') == 'other'
+
+  # B1-M4 / B1-M2 的事件通报（含进展卡片）：格式有问题，暂不计入事件统计
+  assert feishu.classify('【RZ-B1-M4数据中心事件通报·事件一发生】\n事件概述：…') == 'other'
+  assert feishu.classify('【RZ-B1-M4数据中心事件通报·事件一进展三】\n进展描述：…') == 'other'
+  assert feishu.classify('【RZ-LF-B1M2事件通报】\n事件概述：…') == 'other'
+  # 同园区其它楼宇（B1-M1、A1 等）不受影响
+  assert feishu.classify('【RZ-CQ-A1数据中心事件通报】\n事件概述：…') == 'first'
+  assert feishu.classify('【RZ-LF-B1-M1数据中心事件通报】\n事件概述：…') == 'first'
+
+
+def test_ignored_title_predicate():
+  """B1-M4 / B1-M2 标题判据：只看标题，覆盖写法变体，不误伤 B1-M1 / B1M24。"""
+  for title in (
+    'RZ-B1-M4数据中心事件通报·事件一发生',
+    'RZ-B1-M4数据中心事件通报·事件一进展三',
+    'RZ-LF-B1M2事件通报',
+    'RZ-LF-B1 M2事件通报',
+    'RZ-LF-B1_M2事件通报',
+    'rz-b1-m4 数据中心事件通报',
+  ):
+    assert rules.is_ignored_report_title(title), title
+  for title in (
+    'RZ-CQ-A1数据中心事件通报',
+    'RZ-LF-B1-M1事件通报',
+    'RZ-LF-B1M1事件通报',
+    'B1M24事件通报',
+    'B1M23事件通报',
+    '',
+    None,
+  ):
+    assert not rules.is_ignored_report_title(title), title
 
 
 def test_classify_by_chat():
@@ -385,7 +416,7 @@ def test_compose_without_alarm():
   assert row['处理结果'] == ''
   assert row['完成时间'] == ''
   assert row['过程有无违规'] == '缺速报'
-  assert len(row) == len(build.COLUMNS) == 20
+  assert len(row) == len(build.COLUMNS) == 14
 
 
 def _alarm(**kw):
@@ -517,7 +548,7 @@ def test_xlsx_row_height_follows_content():
     assert short_h is not None and tall_h is not None
     assert short_h < tall_h <= 112.0
     # 列宽仍按 _WIDTHS，长文本列放宽过
-    assert ws.column_dimensions['I'].width == 50      # 事件名称
+    assert ws.column_dimensions['H'].width == 50      # 事件名称（第 8 列）
 
 
 def _ts(*args):
@@ -636,7 +667,7 @@ def test_ewatch_report():
   assert entry['地点'] == '润泽信息港 A6-M2-4F-401 风冷机房'
   assert entry['事件名称'] == 'A6M24012-3FW'
   assert entry['事件类型'] == 'BranchPower'   # 监控项无中文段时取原值
-  assert len(entry) == len(build.COLUMNS) == 20
+  assert len(entry) == len(build.COLUMNS) == 14
 
 
 def test_parse_ewatch():
@@ -772,7 +803,7 @@ def test_build_rows_blank_occurred_when_unknown():
   assert row['发生时间'] == ''                  # 不写推测时刻
   assert row['速报时间'] == rules.fmt_event_time(create_s)
   assert row['过程有无违规'] == ''              # 发生时间不明 → 不判违规
-  assert len(row) == len(build.COLUMNS) == 20
+  assert len(row) == len(build.COLUMNS) == 14
 
 
 def test_card_report():
@@ -801,7 +832,7 @@ def test_card_report():
   assert entry['地点'] == '3F-B配电室'
   assert entry['首报时间'] == rules.fmt_event_time(_ts(2026, 10, 29, 3, 30, 0))
   assert entry['过程有无违规'] == '缺速报'
-  assert len(entry) == len(build.COLUMNS) == 20
+  assert len(entry) == len(build.COLUMNS) == 14
 
 
 _CARD_PROGRESS = '1.现场人员确认为UPS逆变器温度高告警'  # 只取最新一条追加描述
@@ -972,10 +1003,10 @@ def test_markup_never_leaks():
   # 捕获点落在标签中间（`**】 <font …>`）也要剥干净
   assert build._clean_value("**】 <font color='grey'>现场已处理</font>") == '现场已处理'
 
-  # 整行 20 列都不许残留标记（不只「事件进展」「处理结果」两列）
+  # 整行 14 列都不许残留标记（不只「事件进展」「处理结果」两列）
   entry = build._compose({'reports': [_report('first', _T0 + 300, text=_MARKUP_A18)]},
                          None, {}, 1)
-  assert len(entry) == len(build.COLUMNS) == 20
+  assert len(entry) == len(build.COLUMNS) == 14
   for column, value in entry.items():
     if isinstance(value, str):
       assert '**' not in value and '<font' not in value and '</' not in value, (column, value)
@@ -2273,6 +2304,46 @@ def test_workflow_collect_rows():
   assert workflow._collect_rows({}, 0, 1, fetch=fetch) == ([], [])
   # 一个园区群都没解析到必须判 FAILED，不能出健康空表
   assert '没有可用的园区群' in inspect.getsource(workflow.run_incident_task)
+
+
+def test_load_reports_filters_ignored_titles():
+  """B1-M4 / B1-M2 通报即使库里还是 kind='first'，读侧与待匹配队列都过滤掉。"""
+  from types import SimpleNamespace
+
+  rows = [
+    {'id': 1, 'kind': 'sos', 'title': 'RZ-LF-A12数据中心速报'},
+    {'id': 2, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一发生'},
+    {'id': 3, 'kind': 'first', 'title': 'RZ-B1-M4数据中心事件通报·事件一进展三'},
+    {'id': 4, 'kind': 'first', 'title': None},
+  ]
+
+  class _Cur:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, args): pass
+    def fetchall(self): return rows
+
+  class _Repo:
+    conn = SimpleNamespace(cursor=lambda: _Cur())
+    def close(self): pass
+
+  orig = source._repo
+  source._repo = lambda: _Repo()
+  try:
+    assert [r['id'] for r in source.load_reports(0, 10)] == [1, 4]
+    assert [r['id'] for r in source.pending_reports(limit=10)] == [1, 4]
+  finally:
+    source._repo = orig
+
+
+def test_hidden_columns_removed_and_marked():
+  """6 个恒空列已从生成列移除；旧产物读侧仍按 _INCIDENT_HIDDEN_COLUMNS 隐藏。"""
+  from api.v1.scheduled_tasks import _INCIDENT_HIDDEN_COLUMNS
+
+  removed = {'事件等级', '专业', '是否完成', '应急超15min违规', '实时跟踪人员', '经手人'}
+  assert removed <= set(_INCIDENT_HIDDEN_COLUMNS)
+  assert not (removed & set(build.COLUMNS))
+  assert len(build.COLUMNS) == 14
 
 
 if __name__ == '__main__':

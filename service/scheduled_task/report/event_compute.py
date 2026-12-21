@@ -21,18 +21,22 @@ import pandas as pd
 # 拼接注入到同一命名空间，这条 import 会失败并被忽略 —— 所以是 try/except 而不是普通 import。
 try:
   from service.scheduled_task.report.common import (
-    CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _bar_offsets, _bar_width,
-    _build_scorecard, _counts_by_label, _date_axis, _day_str, _delta_attribution,
+    CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _band_score, _bar_offsets,
+    _bar_width, _build_scorecard, _counts_by_label, _cur_label, _date_axis,
+    _day_str, _delta_attribution,
     _delta_text, _draw_cum_trend, _draw_mix_comp, _draw_mom_contrib,
     _draw_month_rates, _draw_month_trend, _draw_rhythm, _draw_scorecard,
-    _draw_week_metrics, _dt_series, _emit, _human_minutes, _int_ticks,
+    _donut, _draw_week_metrics, _dt_series, _emit, _entry_lag_block,
+    _human_hours, _human_minutes, _IMPACT_LADDER,
+    _int_ticks, _LAG_SCORE_BANDS,
     _legend_below, _matrix_counts, _mix_composition, _mix_shift, _month_rates,
     _month_rhythm, _month_series, _mom_attribution, _mom_top,
     _park_duration_extras, _park_level_extras, _parse_accept, _pct, _pct_text,
-    _peak_day_extras, _quarter_series, _rate_score, _repeat_concentration,
+    _peak_day_extras, _period_text, _prev_label, _quarter_series, _rate_score,
+    _repeat_concentration,
     _repeat_problems, _scale_score, _severity_colors, _stacked_barh,
     _TIME_LADDER, _timeout_tiers, _top_card, _week_rates, _week_series,
-    _window_trend, _year_repeat_block,
+    _window_trend, _num, _year_repeat_block,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入，无需 import
   pass
@@ -55,12 +59,13 @@ _LEVEL_DUR_LABELS = ['≤30分', '30分-2时', '2-8时', '8-24时', '1-3天', '>
 # 热力图最多展示的机房数（机房 17 个，全画会挤成一团）
 _HEATMAP_MAX_DC = 12
 
-# 综合评分维度（0~100）：事件单关注"量、快、准、不重复"
+# 综合评分维度（0~100）：事件单关注"量、快、准、不重复、及时建单"
 _SCORE_DIMS = (
   ('规模控制', '单量较上一期增长按增幅扣分，持平或下降满分（无上期基数不扣分）。'),
   ('响应时效', '验收未超时的事件单占比（100 − 验收超时率）。'),
   ('处置质量', '未被平台驳回的事件单占比。'),
   ('重复管控', '未落在重复问题簇中的事件单占比。'),
+  ('建单及时', '建单时间到事件发生的延迟 P90 分档给分：≤1 小时满分，越长越低。'),
 )
 
 
@@ -73,7 +78,8 @@ def _score_inputs(df: pd.DataFrame) -> dict:
   reject_n = int((df['status'] == 2).sum()) if 'status' in df.columns else 0
   repeat_n = sum(r['count'] for r in _repeat_problems(df))
   return {'total': total, 'timeout_rate': timeout_rate,
-          'reject_rate': _pct(reject_n, total), 'repeat_rate': _pct(repeat_n, total)}
+          'reject_rate': _pct(reject_n, total), 'repeat_rate': _pct(repeat_n, total),
+          'entry_lag_p90': _entry_lag_block(df).get('p90')}
 
 
 def _scores(metrics: dict, prev_total: int) -> dict:
@@ -82,6 +88,19 @@ def _scores(metrics: dict, prev_total: int) -> dict:
     '响应时效': _rate_score(metrics['timeout_rate']),
     '处置质量': 100.0 - metrics['reject_rate'],
     '重复管控': 100.0 - metrics['repeat_rate'],
+    '建单及时': _band_score(metrics.get('entry_lag_p90'), _LAG_SCORE_BANDS),
+  }
+
+
+def _score_raw(m: dict) -> dict:
+  """各维度的真实指标文案（与评分同源，趋势参考表并列展示）。"""
+  timeout, p90 = m.get('timeout_rate'), m.get('entry_lag_p90')
+  return {
+    '规模控制': f"{m['total']} 起",
+    '响应时效': f'验收超时率 {timeout}%' if timeout is not None else '—',
+    '处置质量': f"驳回率 {m['reject_rate']}%",
+    '重复管控': f"重复告警占比 {m['repeat_rate']}%",
+    '建单及时': f'建单延迟 P90 {_human_hours(p90)}' if p90 is not None else '—',
   }
 
 
@@ -417,13 +436,43 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'repeat_rate': _pct(repeat_n, total),
   }
 
+  # ---- 建单延迟（建单时间 − 事件发生时间；并入「处理时效分析」章）----
+  # 与问题单「录入滞后」同一 helper、同一 5 档口径；本块另补 >1 天指标与按部门分布
+  entry_lag = dict(_entry_lag_block(df_cur))
+  lag_counts = entry_lag.get('counts') or [0, 0, 0, 0, 0]
+  over_1d_n = int(lag_counts[2] + lag_counts[3] + lag_counts[4])
+  lag_valid = int(entry_lag.get('valid') or 0)
+  entry_lag['over_1d_n'] = over_1d_n
+  entry_lag['over_1d_rate'] = (round(over_1d_n / lag_valid * 100, 1)
+                               if lag_valid else None)
+  # 超过 1 天的单按部门聚合（前 10）：逐行算法与 `_entry_lag_block` 同口径
+  occ, cre = _num(df_cur, 'occurrenceTime'), _num(df_cur, 'createTime')
+  dc_col = df_cur['dc'] if 'dc' in df_cur.columns else None
+  over_1d_by_dc: dict[str, int] = {}
+  for i in df_cur.index:
+    o, c = occ.at[i], cre.at[i]
+    if pd.isna(o) or pd.isna(c) or o <= 0 or c <= 0:
+      continue
+    if float((c - o) / 3600000.0) <= 24:
+      continue
+    raw = dc_col.at[i] if dc_col is not None else None
+    name = ('未标注' if raw is None or pd.isna(raw) or str(raw).strip() in ('', 'nan', 'None')
+            else str(raw).strip())
+    over_1d_by_dc[name] = over_1d_by_dc.get(name, 0) + 1
+  entry_lag['over_1d_by_dc'] = [
+    {'dc': k, 'n': v, 'rate': round(v / lag_valid * 100, 1) if lag_valid else None}
+    for k, v in sorted(over_1d_by_dc.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+  ]
+
   # ---- 综合评分（雷达图）：本期与上一期同口径（规模控制按对方总量算增幅）----
+  period = (window or {}).get('period')
   cur_m, prev_m = _score_inputs(df_cur), _score_inputs(df_prev)
   cur_scores = _scores(cur_m, prev_m['total'])
   prev_scores = _scores(prev_m, cur_m['total'])
   scorecard = _build_scorecard([
-    (dim, meaning, cur_scores[dim], prev_scores[dim]) for dim, meaning in _SCORE_DIMS
-  ])
+    (dim, _period_text(period, meaning), cur_scores[dim], prev_scores[dim])
+    for dim, meaning in _SCORE_DIMS
+  ], cur_raw=_score_raw(cur_m), prev_raw=_score_raw(prev_m))
 
   # ---- 供解读用的补充聚合（**喂聚合、不喂明细**：几 KB，但足以让它写"为什么"）----
   # 只给聚合数字时，模型写不出归因，只能给笼统判断（用户反馈"每章只有一两句空话"）。
@@ -481,12 +530,12 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
 
   # ---- KPI 卡片 ----
   kpi = {
-    'total': {'value': str(total), 'sub': f'上一期 {prev_total} 起'},
+    'total': {'value': str(total), 'sub': f'{_prev_label(period)} {prev_total} 起'},
     'daily_avg': {'value': f'{round(total / max(day_count, 1), 1)}',
                   'sub': f'覆盖 {day_count} 天'},
     'mom': {'value': (_delta_text(mom["delta"]) if prev_total else '—'),
             'sub': (_pct_text(mom['pct'], signed=True)
-                    if mom['pct'] is not None else '无上期基数')},
+                    if mom['pct'] is not None else _period_text(period, '无上期基数'))},
     # ⚠️ 必须**按计数取最大**，不能用位置下标：
     # `level` / `specialty` 是按**编码**排序的（1供配电/2制冷/4智能化、1~4级），
     # 那是为了让表格显示顺序稳定。之前用 level[-1] / specialty[0] 取"最多的那个"，
@@ -502,6 +551,12 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
                        if accept.get('timeout_rate') is not None
                        else {'value': '—', 'sub': '验收字段未回填'}),
     'repeat': {'value': str(len(repeat)), 'sub': f'涉及 {repeat_n} 单（{quality["repeat_rate"]}%）'},
+    'entry_lag_p90': {
+      'value': (entry_lag.get('readable') or {}).get('p90') or '—',
+      'sub': (f'超 1 天 {over_1d_n} 单（{entry_lag["over_1d_rate"]}%）'
+              if entry_lag.get('over_1d_rate') is not None
+              else f'超 1 天 {over_1d_n} 单'),
+    },
   }
 
   out = {
@@ -511,7 +566,7 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'mom': mom, 'trend': trend, 'level': level, 'specialty': specialty,
     'park': park, 'park_specialty': park_specialty,
     'accept': accept, 'level_duration': level_duration, 'dc_level': dc_level,
-    'quality': quality,
+    'quality': quality, 'entry_lag': entry_lag,
     'repeat': repeat, 'kpi': kpi, 'extras': extras, 'scorecard': scorecard,
     # 第 10 章要取详情的代表单（工作流按它去 fetch_row_details）：事件单＝按名称聚类的重复问题
     'detail_targets': [r['ticketNo'] for r in repeat if r.get('ticketNo')],
@@ -522,7 +577,6 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
     'charts_suppressed': total < CHART_MIN_ROWS,
   }
   # 周期专属维度（周报**不写这些键**，输出逐字不变）
-  period = (window or {}).get('period')
   rate_specs = (
     _event_rate_specs(df_cur, {r['name'] for r in repeat})
     if period in ('monthly', 'yearly') else [])
@@ -577,15 +631,22 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
 
   两条贯穿始终的规范：
   1. **不给图加数据标签**（数值标注、饼图 autopct、点标注）—— 所有数字走正文与表格。
+     **年度事件报告是业务指定的例外**：关键柱合计、≥10% 堆叠段、单量趋势关键点、
+     指标图极值与环形图例（均由 `enhance/labels` 开关控制，只在 `period == 'yearly'` 打开）；
+     其它周期与其它工单类型的输出逐字不变。
   2. **克制用色**（照 DcOps 参考报告）：单序列图整张一个主色；只有"本期 vs 上一期"这类
      多序列对比才上第二/第三个颜色（绿/橙）；堆叠图按类别取色。
   """
   if stats.get('charts_suppressed'):
     return
+  period = (stats.get('window') or {}).get('period')
+  yearly = period == 'yearly'
+  cur_l, prev_l = _cur_label(period), _prev_label(period)
   colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
   n = len(colors)
   # 图 0 综合评分（雷达：本期 vs 上一期；分数见第 2 章表格）
-  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save)
+  _draw_scorecard(stats.get('scorecard'), '00_scorecard', plt, rz_save,
+                  cur_label=cur_l, prev_label=prev_l)
   # 配色照 DcOps 参考报告：**主体用主色深蓝，对比基准用绿/橙**（参考件里"本次演练"是深蓝，
   # "园区平均/全国平均"才是绿/橙）。上一轮我把本期画成绿色是反的，这里改回来。
   _MAIN, _CUR, _PREV, _ACCENT = colors[0], colors[0], colors[1], colors[3]
@@ -593,9 +654,9 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   # 图 1 日趋势（本期 vs 上一期）：**本期深蓝 / 上一期绿**（主体用主色，基准用副色）
   fig, ax = plt.subplots()
   ax.plot(range(len(stats['trend']['cur'])), stats['trend']['cur'], marker='o',
-          label='本期', color=_CUR)
+          label=cur_l, color=_CUR)
   ax.plot(range(len(stats['trend']['prev'])), stats['trend']['prev'], marker='o',
-          linestyle='--', label='上一期', color=_PREV)
+          linestyle='--', label=prev_l, color=_PREV)
   _date_axis(ax, stats['trend']['labels'])
   ax.set_xlabel('日期'), ax.set_ylabel('工单量')
   _int_ticks(ax)
@@ -616,22 +677,34 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     rows, cols, pct = _mix_comp(
       df_cur, df_prev, stats.get('level') or [], stats.get('park') or [], period)
     _draw_mix_comp(rows, cols, pct, _level_colors(cols), '03b_mix_shift',
-                   plt, rz_save)
+                   plt, rz_save, enhance=yearly)
   if stats.get('week_metrics'):
     _draw_week_metrics(stats['week_metrics'], '02c_week_metrics', plt, rz_save)
     _draw_cum_trend(stats['trend'], '02b_cum_trend', plt, rz_save, '起')
   if stats.get('month_series'):
-    _draw_month_trend(stats['month_series'], '01b_month_trend', plt, rz_save, '起')
-    _draw_month_rates(stats['month_series'], '02c_month_rates', plt, rz_save)
+    _draw_month_trend(stats['month_series'], '01b_month_trend', plt, rz_save, '起',
+                      enhance=yearly)
+    _draw_month_rates(stats['month_series'], '02c_month_rates', plt, rz_save,
+                      enhance=yearly)
 
   # 图 2 事件级别分布：**单序列统一主色**（一张图一个颜色是惯例，参考报告亦然；
-  # 逐根换色会显得花）
-  fig, ax = plt.subplots(figsize=(8.2, 4.8))
-  ax.bar([r['label'] for r in stats['level']], [r['count'] for r in stats['level']],
-         width=_bar_width(len(stats['level'])), color=_MAIN)
-  ax.set_xlabel('事件级别'), ax.set_ylabel('工单量')
-  _int_ticks(ax)
-  _emit(fig, '02_level', plt, rz_save)
+  # 逐根换色会显得花）。年度改环形图（图例带单量与占比，下方不再出表）。
+  if yearly and stats.get('level'):
+    fig, ax = plt.subplots(figsize=(4.8, 4.4))
+    level_rows = stats['level']
+    level_labels = [f"{r['label']} {r['count']} 起（{r['pct']}%）" for r in level_rows]
+    _donut(ax, level_labels, [r['count'] for r in level_rows],
+           _level_colors([r['label'] for r in level_rows]),
+           center=(f"{stats.get('total', 0)} 起", '事件总量'), ncol=2)
+    ax.set_xlim(-1.3, 1.3), ax.set_ylim(-1.3, 1.3)
+    _emit(fig, '02_level', plt, rz_save)
+  else:
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
+    ax.bar([r['label'] for r in stats['level']], [r['count'] for r in stats['level']],
+           width=_bar_width(len(stats['level'])), color=_MAIN)
+    ax.set_xlabel('事件级别'), ax.set_ylabel('工单量')
+    _int_ticks(ax)
+    _emit(fig, '02_level', plt, rz_save)
 
   # 图 2b 级别 × 验收时长（横向堆叠条）：行＝级别，段＝时长档。
   # 配色用**冷→暖的顺序色**（`_TIME_LADDER`）：原来用 `plt.cm.Blues` 同族深浅，6 档挤在一根
@@ -642,7 +715,7 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     fig, ax = plt.subplots(figsize=(8.2, 4.8))
     ladder = [_TIME_LADDER[j % len(_TIME_LADDER)] for j in range(len(ld['bins']))]
     _stacked_barh(ax, ld['levels'], ld['bins'], ld['matrix'], ladder,
-                  ncol=len(ld['bins']))
+                  ncol=len(ld['bins']), labels=yearly)
     _emit(fig, '02b_level_duration', plt, rz_save)
 
   # 图 3 各园区（本期 vs 上一期）：本期深蓝 / 上一期绿，同图 1
@@ -651,10 +724,23 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   xs = range(len(names))
   width = _bar_width(len(names), 2)
   cur_off, prev_off = _bar_offsets(len(names), 2)
-  ax.bar([x + cur_off for x in xs], [p['count'] for p in stats['park']], width=width,
-         label='本期', color=_CUR)
-  ax.bar([x + prev_off for x in xs], [p['prev'] for p in stats['park']], width=width,
-         label='上一期', color=_PREV)
+  cur_vals = [p['count'] for p in stats['park']]
+  prev_vals = [p['prev'] for p in stats['park']]
+  ax.bar([x + cur_off for x in xs], cur_vals, width=width,
+         label=cur_l, color=_CUR)
+  ax.bar([x + prev_off for x in xs], prev_vals, width=width,
+         label=prev_l, color=_PREV)
+  if yearly:
+    for x, v in zip(xs, cur_vals):
+      if v:
+        ax.annotate(str(v), (x + cur_off, v), xytext=(0, 3),
+                    textcoords='offset points', ha='center', va='bottom',
+                    fontsize=8, color='#134b70', fontweight='bold')
+    for x, v in zip(xs, prev_vals):
+      if v:
+        ax.annotate(str(v), (x + prev_off, v), xytext=(0, 3),
+                    textcoords='offset points', ha='center', va='bottom',
+                    fontsize=7.5, color='#5a6b7d')
   ax.set_xticks(list(xs)), ax.set_xticklabels(names, rotation=15)
   ax.set_ylabel('工单量')
   _int_ticks(ax)
@@ -666,11 +752,25 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   ps = stats['park_specialty']
   bottom = [0] * len(ps['parks'])
   width = _bar_width(len(ps['parks']))
+  totals = [sum(row) for row in ps['matrix']]
   for i, sp in enumerate(ps['specialties']):
     vals = [row[i] for row in ps['matrix']]
     ax.bar(ps['parks'], vals, bottom=bottom, width=width, label=sp,
            color=colors[i % n], edgecolor='white', linewidth=0.8)
+    if yearly:
+      for k, v in enumerate(vals):
+        if v and totals[k] and v / totals[k] >= 0.10:
+          ax.text(k, bottom[k] + v / 2.0, f'{int(v)}', ha='center', va='center',
+                  fontsize=8.5, color='white', fontweight='bold')
     bottom = [b + v for b, v in zip(bottom, vals)]
+  if yearly:
+    for x, total in enumerate(totals):
+      if total:
+        ax.annotate(f'{int(total)}', (x, total), xytext=(0, 3),
+                    textcoords='offset points', ha='center', va='bottom',
+                    fontsize=8.5, color='#134b70', fontweight='bold')
+    if totals and max(totals) > 0:
+      ax.set_ylim(0, max(totals) * 1.08)
   ax.set_xticklabels(ps['parks'], rotation=15)
   ax.set_ylabel('工单量')
   _int_ticks(ax)
@@ -727,6 +827,21 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     ax.set_xticks(range(1, len(groups) + 1)), ax.set_xticklabels(groups)
     ax.set_xlabel('事件级别'), ax.set_ylabel(f'验收时长（{unit}）')
     _emit(fig, '08_accept_box', plt, rz_save)
+
+  # 图 8 建单延迟分布（发生 → 建单）：环形图（环心总单量 + 超 1 天说明，图例带档位单量）
+  lag = stats.get('entry_lag') or {}
+  counts = lag.get('counts') or []
+  if lag.get('bins') and any(counts):
+    fig, ax = plt.subplots(figsize=(4.8, 4.4))
+    labels = [f'{lab} {n} 单' for lab, n in zip(lag['bins'], counts)]
+    over_rate = lag.get('over_1d_rate')
+    note = '可统计建单延迟'
+    if over_rate is not None:
+      note += f"\n超 1 天 {lag.get('over_1d_n', 0)} 单（{over_rate}%）"
+    center = (f"{lag.get('valid', 0)} 单", note)
+    _donut(ax, labels, counts, _IMPACT_LADDER, center=center, ncol=3)
+    ax.set_xlim(-1.3, 1.3), ax.set_ylim(-1.3, 1.3)
+    _emit(fig, '09_entry_lag_hist', plt, rz_save)
 
 
 def main(plt, rz_save, rz_heat=()) -> None:

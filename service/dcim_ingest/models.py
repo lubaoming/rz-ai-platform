@@ -13,6 +13,8 @@
 另有事件型数据（同样进 PG，不进 TDengine）：
 - 告警事件 `ems-alarm-data-rz`（§8）：`parse_alarm`
 - 告警工单 `ems-alarm-order-rz`（§10）：`parse_alarm_order`（实推报文比文档多带了空间/设备/测点字段，见函数注释）
+- 变更计划 `ems-alter-plan`（§11）：`parse_alter_plan`（全量快照、时间窗在 parentPlan）
+- 变更计划范围内告警 `ems-alter-plan-alarm`（§12）：`parse_alter_plan_alarm`（复合 guid 去重）
 
 `ems-real-data-rz` 里还**混着 PUE / 能耗统计报文**（没有 `device_id`、按楼宇推 18 个指标）：
 `is_pue_message` / `parse_pue_samples`，编码目录见 `pue_catalog.py`，落独立超级表 `st_pue`。
@@ -482,6 +484,24 @@ def _int_or_none(value: Any) -> int | None:
     return None
 
 
+def _float_or_none(value: Any) -> float | None:
+  """尽力转 float（告警值实测 int/float 混用）；转不了返回 None。"""
+  if isinstance(value, bool):
+    return None
+  try:
+    return float(value)
+  except (TypeError, ValueError):
+    return None
+
+
+def _text_or_none(value: Any) -> str | None:
+  """id 类字段统一转 str（对方偶发数字/字符串混用，PG TEXT 列不接 int 参数）。"""
+  if value is None:
+    return None
+  text = str(value).strip()
+  return text or None
+
+
 def _bool_or_none(value: Any) -> bool | None:
   """尽力转 bool（对方 §8 `shieldAlarm`）；缺省/认不出返回 None。
 
@@ -567,6 +587,90 @@ def parse_alarm_order(raw: dict) -> ParsedRecord:
   )
 
 
+def parse_alter_plan(raw: dict) -> ParsedRecord:
+  """变更计划（`ems-alter-plan`）—— §11。
+
+  **每次推送都是全量快照**（plan / parentPlan / shieldList / scopeList 全在一条里），
+  Kafka key == planId；`stop`（0-开始 / 1-结束）是同一消息里的字段，不是独立消息。
+  同一 planId 可反复启停（实测 0→1→0→1）→ 落库 `(cluster, planId)` upsert，
+  分区内最后一条为准（同 key 落同分区、有序）。
+
+  ⚠️ **叶子 plan 的 `startTime/endTime` 恒为 0** —— 时间窗只在 `parentPlan.startTime/endTime`，
+  所以 start_time/end_time 取 parentPlan 的。planId 是叶子计划 id；
+  `parentPlan.alterationPlanId` 是父计划 id（其 parentId 恒为哨兵 '9999'，从不单独推送）。
+  """
+  plan = raw.get('plan') if isinstance(raw.get('plan'), dict) else {}
+  parent = raw.get('parentPlan') if isinstance(raw.get('parentPlan'), dict) else {}
+  plan_id = _text_or_none(raw.get('planId')) or _text_or_none(plan.get('alterationPlanId'))
+  if not plan_id:
+    raise ValueError('变更计划缺少 planId')
+  return ParsedRecord(
+    guid=plan_id,
+    op='upsert',
+    values={
+      'plan_name': plan.get('alterationPlanName'),
+      'plan_desc': plan.get('alterationDescribe'),
+      'addr_id': _text_or_none(raw.get('addrId')) or _text_or_none(plan.get('alterationAddrId')),
+      'parent_plan_id': _text_or_none(parent.get('alterationPlanId')),
+      'parent_plan_name': parent.get('alterationPlanName'),
+      'start_time': _epoch_seconds(parent.get('startTime')),
+      'end_time': _epoch_seconds(parent.get('endTime')),
+      'stop': _int_or_none(raw.get('stop')),
+      'is_enable': _int_or_none(plan.get('isEnable')),
+      'is_execute': _int_or_none(plan.get('isExecute')),
+      'is_alarm': _int_or_none(plan.get('isAlarm')),
+      'execute_start_time': _epoch_seconds(plan.get('executeStartTime')),
+      'execute_end_time': _epoch_seconds(plan.get('executeEndTime')),
+      'create_time': _epoch_seconds(plan.get('createTime')),
+      'create_user_id': _text_or_none(plan.get('createUserId')),
+      'execute_start_user_id': _text_or_none(plan.get('executeStartUserId')),
+      'execute_end_user_id': _text_or_none(plan.get('executeEndUserId')),
+      'operator_id': _text_or_none(raw.get('userId')),
+      'operator_time': _epoch_seconds(raw.get('time')),
+    },
+    payload=raw,
+  )
+
+
+def parse_alter_plan_alarm(raw: dict) -> ParsedRecord:
+  """变更计划范围内告警（`ems-alter-plan-alarm`）—— §12。
+
+  同一 `eventLogId` 会按多个计划各推一次（实测 3648 组重复、除 alterationPlanId 外一致），
+  故 `guid` 用复合键 `eventLogId:alterationPlanId` 去重；`event_log_id` 可回查
+  `dcim_alarms.guid`（本消息缺 status/alarm_level/alarm_type/shieldAlarm，需 JOIN 补）。
+  时间字段实测是 **epoch 秒 int**（文档写字符串）；`value` int/float 混用。
+  """
+  event_log_id = _text_or_none(raw.get('eventLogId'))
+  if not event_log_id:
+    raise ValueError('变更计划告警缺少 eventLogId')
+  alteration_plan_id = _text_or_none(raw.get('alterationPlanId'))
+  if not alteration_plan_id:
+    raise ValueError('变更计划告警缺少 alterationPlanId')
+  return ParsedRecord(
+    guid=f'{event_log_id}:{alteration_plan_id}',
+    op='upsert',
+    values={
+      'event_log_id': event_log_id,
+      'alteration_plan_id': alteration_plan_id,
+      'addr_id': _text_or_none(raw.get('addrId')),
+      'addr_name': raw.get('addrName'),
+      'building': raw.get('building'),
+      'mgr_obj_id': _text_or_none(raw.get('mgrObjId')),
+      'mgr_obj_name': raw.get('mgrObjName'),
+      'mgr_obj_attribute_id': _text_or_none(raw.get('mgrObjAttributeId')),
+      'mgr_obj_attribute_name': raw.get('mgrObjAttributeName'),
+      'standard_id': _text_or_none(raw.get('standardId')),
+      'standard_type_id': _text_or_none(raw.get('standardTypeId')),
+      'content': raw.get('content'),
+      'alarm_value': _float_or_none(raw.get('value')),
+      'unit': raw.get('unit'),
+      'alarm_time': _epoch_seconds(raw.get('alarmTime')),
+      'order_no': _int_or_none(raw.get('orderNo')),
+    },
+    payload=raw,
+  )
+
+
 # 解析器与当前态表/历史表名的映射
 # 注意：`real`（实时数据）**不在这里** —— 它返回的是「点值列表」而不是单条 ParsedRecord，
 # 落库目标也是 TDengine 而不是 PG，所以走独立分支（见 consumers.py 与 realtime.py）。
@@ -576,6 +680,8 @@ PARSERS = {
   'point': parse_point,
   'alarm': parse_alarm,      # 告警事件（触发/刷新/恢复）—— 进 PG，不进 TDengine
   'alarm_order': parse_alarm_order,   # 告警工单（人工处理）—— 进 PG
+  'alter_plan': parse_alter_plan,               # 变更计划（全量快照）—— 进 PG
+  'alter_plan_alarm': parse_alter_plan_alarm,   # 变更计划范围内告警 —— 进 PG
 }
 # (当前态表, 历史表)。历史表为 None = 不记历史。
 # 配置类（空间/设备/点位）**不记历史**：上游把"变更推送"做成了**每小时全量重推**，
@@ -588,4 +694,6 @@ TABLES = {
   'point': ('dcim_points', None),
   'alarm': ('dcim_alarms', 'dcim_alarms_history'),
   'alarm_order': ('dcim_alarm_orders', 'dcim_alarm_orders_history'),
+  'alter_plan': ('dcim_alter_plans', 'dcim_alter_plan_history'),
+  'alter_plan_alarm': ('dcim_alter_plan_alarms', 'dcim_alter_plan_alarm_history'),
 }

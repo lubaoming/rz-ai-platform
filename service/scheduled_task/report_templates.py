@@ -47,15 +47,18 @@ _NATIONWIDE_HOUR, _PARK_HOUR, _STEP_MIN = 3, 4, 5
 # (hour, minute)。周报星期见 _PERSONNEL_WEEKLY_DOW（不改 PERIODS['weekly']['dow']，避免牵动工单周报）。
 # 月报仍用每月 1 日 + 同一时刻表。新增园区未登记时回退 (21, 5)，避免与全国 21:10 同一分钟。
 _PERSONNEL_CLOCK = {
-  '廊坊': (22, 30),
-  '平湖': (22, 35),
-  '惠州': (22, 40),
-  '佛山': (22, 45),
-  '重庆': (22, 50),
-  'nationwide': (22, 55),
+  '廊坊': (00, 30),
+  '平湖': (00, 35),
+  '惠州': (00, 40),
+  '佛山': (00, 45),
+  '重庆': (00, 50),
+  'nationwide': (00, 55),
 }
 # cron 星期字段：0=周日 … 6=周六（仅人员周报；工单周报仍走 PERIODS['weekly']['dow']=周一）
 _PERSONNEL_WEEKLY_DOW = 1
+# 正式快照从最早一档时刻起算，持续这么多小时。1 日正好是人员周报那天时，月报整段后移。
+_PERSONNEL_OFFICIAL_HOURS = 3
+_PERSONNEL_MONTHLY_DEFER_HOURS = 7
 _CRON_DOW_LABELS = ('日', '一', '二', '三', '四', '五', '六')
 _PARK_SLOTS = 30   # 30 × 5 = 150 分钟 → 04:00–06:25
 
@@ -239,7 +242,11 @@ def preset_frequency(key: str) -> str:
     when = f'每周{_CRON_DOW_LABELS[int(cron[4]) % 7]}'
   window = {'weekly': '上一个自然周', 'monthly': '上一个自然月',
             'yearly': '上一个自然年'}[period]
-  extra = '；1 日为周一时顺延到周二同一时刻' if _t == 'personnel' and period == 'monthly' else ''
+  extra = ''
+  if _t == 'personnel' and period == 'monthly':
+    dow_label = _CRON_DOW_LABELS[_PERSONNEL_WEEKLY_DOW % 7]
+    late_h = (hour + _PERSONNEL_MONTHLY_DEFER_HOURS) % 24
+    extra = f'；1 日为周{dow_label}时改到当天 {late_h:02d}:{minute:02d}'
   return f'{when} {hour:02d}:{minute:02d}（{window}{extra}）'
 
 

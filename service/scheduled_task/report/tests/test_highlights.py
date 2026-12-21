@@ -265,6 +265,10 @@ def test_entry_lag_sentence():
   assert _sent({'entry_lag': {'p90': 2.1}}, None, QUESTION_SPEC) == [
     '录入滞后 P90 2.1 小时，建单及时']
   assert _sent({'entry_lag': {'p90': 8}}, None, QUESTION_SPEC) == []
+  # 事件单同阈值、措辞换「建单延迟」
+  assert _sent({'entry_lag': {'p90': 2.1}}, None, EVENT_SPEC) == [
+    '建单延迟 P90 2.1 小时，建单及时']
+  assert _sent({'entry_lag': {'p90': 8}}, None, EVENT_SPEC) == []
 
 
 def test_detail_fill_sentence():
@@ -321,6 +325,7 @@ def test_thresholds_match_risks_boundary():
     (CHANGE_SPEC, {'total': 50, 'schedule': {'on_time_rate': 95}}, '按期完成'),  # 未按时 5%
     (CHANGE_SPEC, {'total': 50, 'change_type': {'emergency_rate': 10}}, '紧急变更'),
     (EVENT_SPEC, {'total': 50, 'quality': {'repeat_rate': 15}}, '重复类事件'),
+    (EVENT_SPEC, {'total': 50, 'entry_lag': {'p90': 8}}, '建单延迟'),
     (QUESTION_SPEC, {'total': 50, 'entry_lag': {'p90': 8}}, '录入滞后'),
     (THRESHOLD_SPEC, {'total': 50, 'execution': {'on_time_rate': 90}}, '按期执行'),  # 未按时 10%
     (BREAKDOWN_SPEC, {'total': 50, 'quality': {'closed_rate': 89.9}}, '关闭率'),
@@ -380,8 +385,8 @@ def test_yearly_mix_sentence():
   got = _sent(_yearly_stats(mix_shift=mix), None, EVENT_YEARLY_SPEC)
   line = [s for s in got if s.startswith('结构上')]
   assert line == [
-    '结构上，专业「供配电」占比提升最多（+10 个百分点，本期 50%／去年 40%）；'
-    '专业「制冷」占比下降最多（-10 个百分点，本期 10%／去年 20%）'], got
+    '结构上，专业「供配电」占比提升最多（+10 个百分点，本年 50%／去年 40%）；'
+    '专业「制冷」占比下降最多（-10 个百分点，本年 10%／去年 20%）'], got
   # 全是正向变化 → 只说提升那项，不硬凑「下降」
   only_up = {'movers': [mix['movers'][0]]}
   got = _sent(_yearly_stats(mix_shift=only_up), None, EVENT_YEARLY_SPEC)

@@ -38,7 +38,9 @@ services:
     # 为什么必须有：本服务是链路里唯一会把消息堆在内存里的组件 —— 消费追不上时
     # librdkafka 的接收队列一直涨。没有上限，涨到吃光内存时内核 OOM killer 挑的
     # 不一定是它，可能是 rz-backend（平台本体）。
-    # 取值 20g：**按实测峰值校准**（宿主机 153G、可长期空出约 130G，20g ≈ 13%）。
+    # 取值 32g：**按实测峰值校准**（宿主机 153G、可长期空出约 119G，32g ≈ 21%）。
+    # 2026-12-18：TDengine VM 扩到 32 核后 ingest 成为瓶颈（内存 19.67/20 GiB 顶格、
+    # CPU 6.1/12 核）+ 进程 8→12，20g 提到 32g。
     # 2026-11-13 惠州位移复位后，84 条实时线程真正全部在消费：每条缓冲按 30000 行上限
     # 满载 ≈90MB（84 × 90MB ≈ 7.5G）+ librdkafka 接收队列，10g 会被顶满 → 再次 OOM。
     # 原先的 10g 是按「惠州线程卡住、这 12 条缓冲空着」时的 7.7G 定的，属低估。
@@ -47,10 +49,10 @@ services:
     #    offset**（手动提交、at-least-once），被 kill 后按 `(子表, ts)` 覆盖重放，不丢数据。
     # 多进程（`DCIM_INGEST_PROCESSES>1`）时这些连接与内存按进程数分摊，上限仍按整个容器算。
     # 实测 6 进程 + 并发 8 的常驻内存约 6~7G（librdkafka 接收队列按园区分摊，不额外放大）。
-    mem_limit: 20g
+    mem_limit: 32g
     # 禁用 swap：swap 抖动会让整台机器变卡（比被杀掉更糟）。
-    # Docker 默认 memswap 是 mem_limit 的 2 倍，显式对齐才真的「只给 20g」。
-    memswap_limit: 20g
+    # Docker 默认 memswap 是 mem_limit 的 2 倍，显式对齐才真的「只给 32g」。
+    memswap_limit: 32g
     # 与 backend 用同一份容器配置；DCIM_KAFKA_ENABLED / DCIM_PG_DSN / KAFKA_* 都从这里注入
     env_file:
       - config/.env.production

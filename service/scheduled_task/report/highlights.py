@@ -29,7 +29,7 @@
 | 7 | 重复管控 | 事件重复占比 <15%；故障/问题重复占比 <10% |
 | 8 | 处置规范 | 驳回率 <10%；无驳回率的类型退回 `scorecard` 的「处置质量」/「闭环质量」≥80 分 |
 | 9 | 紧急变更占比 | 紧急变更 <10% |
-| 10 | 录入及时 | 问题单录入滞后 P90 <8 小时 |
+| 10 | 录入及时 | 问题单录入滞后 P90 <8 小时；事件单建单延迟 P90 <8 小时 |
 | 11 | 详情填报完整度 | 处置总结无空填且「依据具体」占比 ≥60% |
 
 **去重**：风险总句命中时**跳过全部「率值类」句子**（4 闭环 / 5 按时 / 7 重复 / 8 规范 /
@@ -73,7 +73,7 @@ _LATE_MID_THRESHOLD = 10   # 阈值未按时执行率：≥20 高 / 10–20 中
 _MAX_REPEAT_EVENT = 15     # 事件重复占比：≥30 高 / 15–30 中
 _MAX_REPEAT = 10           # 故障/问题重复占比：≥20 高 / 10–20 中
 _MAX_EMERGENCY = 10        # 紧急变更占比：≥20 高 / 10–20 中
-_MAX_ENTRY_LAG = 8         # 录入滞后 P90（小时）：≥24 高 / 8–24 中
+_MAX_ENTRY_LAG = 8         # 录入滞后 / 建单延迟 P90（小时）：≥24 高 / 8–24 中
 _MAX_HIGH_LEVEL = 20       # 1–2 级占比：**平台经验线**，risks 无对应项
 
 
@@ -360,13 +360,15 @@ def _say_emergency(stats: dict, spec) -> str:
 
 
 def _say_entry_lag(stats: dict, spec) -> str:
-  """录入及时：问题单录入滞后 P90 <8 小时。"""
-  if getattr(spec, 'ticket', '') != 'question':
+  """录入 / 建单及时：问题单录入滞后或事件单建单延迟 P90 <8 小时。"""
+  ticket = getattr(spec, 'ticket', '')
+  if ticket not in ('question', 'event'):
     return ''
   p90 = _num((stats.get('entry_lag') or {}).get('p90'))
   if p90 is None or p90 >= _MAX_ENTRY_LAG:
     return ''
-  return f'录入滞后 P90 {_t(p90)} 小时，建单及时'
+  label = '建单延迟' if ticket == 'event' else '录入滞后'
+  return f'{label} P90 {_t(p90)} 小时，建单及时'
 
 
 def _say_detail_fill(details: dict | None) -> str:
@@ -380,6 +382,20 @@ def _say_detail_fill(details: dict | None) -> str:
   if pct < _MIN_SPECIFIC_PCT:
     return ''
   return f'处置总结 {_t(n)} 单全部填写，其中带具体依据的单占 {_t(pct)}%'
+
+
+_YEARLY_WORDS = (
+  ('本周期', '本年度'), ('上一期', '去年'), ('上期', '去年'),
+  ('环比', '同比'), ('本期', '本年'),
+)
+
+
+def _ytext(text: str) -> str:
+  """年度措辞归一（与 `common._period_text` 同序）：年度报告不写「本期/上一期/环比」。"""
+  out = str(text or '')
+  for old, new in _YEARLY_WORDS:
+    out = out.replace(old, new)
+  return out
 
 
 def _is_yearly(stats: dict, spec) -> bool:
@@ -530,5 +546,10 @@ def evaluate(stats: dict, details: dict | None, spec) -> dict:
   stats = stats or {}
   rows = [r for r in (_volume(stats, spec), _impact(details), _scorecard(stats)) if r]
   sentences = _sentences(stats, details, spec)
+  if _is_yearly(stats, spec):
+    # 年度措辞只改显示文本（'本期表现' 键名不动，见 `_row`），周报/月报原样不变
+    rows = [{**r, '本期表现': _ytext(r['本期表现']), '数据依据': _ytext(r['数据依据'])}
+            for r in rows]
+    sentences = [_ytext(s) for s in sentences]
   summary = ''.join(f'{s}。' for s in sentences)
   return {'rows': rows, 'summary': summary, 'sentences': sentences}
