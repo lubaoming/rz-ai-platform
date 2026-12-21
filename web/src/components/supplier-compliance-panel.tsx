@@ -1,15 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, ClipboardList, Download, Loader2, Play } from 'lucide-react';
 import { BoardHeader } from '@/components/board-header';
 import { ComplianceMetric, ComplianceTile } from '@/components/compliance-tile';
 import { FilterSelect } from '@/components/filter-select';
 import { FullScreenOverlay } from '@/components/full-screen-overlay';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { deptLabel } from '@/components/doc-update-status';
 import { cn } from '@/lib/utils';
 import {
-  exportSupplierCompliance, getSupplierComplianceDepartments, getSupplierComplianceIssues,
-  getSupplierComplianceOverview, triggerSupplierComplianceRun, updateSupplierComplianceIssue,
+  exportSupplierCompliance, getSupplierComplianceDepartments, getSupplierComplianceFileUrl,
+  getSupplierComplianceIssues, getSupplierComplianceOverview, triggerSupplierComplianceRun,
   type SupplierComplianceBuilding, type SupplierComplianceIssue, type SupplierComplianceOverview,
   type SupplierComplianceRun,
 } from '@/api/scheduledTasks';
@@ -42,10 +42,12 @@ export function SupplierCompliancePanel() {
   const [departments, setDepartments] = useState<SupplierComplianceBuilding[]>([]);
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState(1);
+  // 重跑上一季只为收下补录的工单，日常只需核对补录带来的问题
+  const [onlyBackfill, setOnlyBackfill] = useState(false);
   const [checkDept, setCheckDept] = useState('');
   const [periods] = useState(() => finishedQuarters());
   const [checkPeriod, setCheckPeriod] = useState(() => periods[0]);
-  useEffect(() => { setPage(1); }, [runId, building]);
+  useEffect(() => { setPage(1); }, [runId, building, onlyBackfill]);
 
   const load = useCallback(async () => {
     try {
@@ -70,6 +72,8 @@ export function SupplierCompliancePanel() {
   }, []);
 
   const running = Boolean(data?.running);
+  // 未绑定综合管理平台账号的用户换不到附件地址，附件列直接不给链接
+  const canViewFiles = Boolean(data?.can_view_files);
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => void load(), POLL_INTERVAL);
@@ -90,6 +94,24 @@ export function SupplierCompliancePanel() {
 
   useEffect(() => { if (open) void loadIssues(); }, [open, loadIssues]);
 
+  // 检查跑完后重拉问题明细：上面的轮询只更新进度，不重载明细
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !running) void loadIssues();
+    wasRunning.current = running;
+  }, [running, loadIssues]);
+
+  // 附件地址由后端按当前登录用户的平台身份实时换取（平台地址 3 天过期，不能直接存下来）
+  const onOpenFile = async (ticketId: string, fileId: string) => {
+    setNotice('');
+    try {
+      const url = await getSupplierComplianceFileUrl(ticketId, fileId);
+      window.open(url, '_blank', 'noopener');
+    } catch {
+      setNotice('无法获取附件，请确认已绑定综合管理平台账号');
+    }
+  };
+
   const onRun = async () => {
     setNotice('');
     try {
@@ -100,17 +122,10 @@ export function SupplierCompliancePanel() {
       });
       if (!res.started) setNotice(res.reason || '已有检查在运行');
       else await load();
-    } catch {
-      setNotice('触发失败，请稍后重试');
-    }
-  };
-
-  const onSaveIssue = async (issue: SupplierComplianceIssue, field: 'confirmed' | 'feedback', value: string) => {
-    try {
-      await updateSupplierComplianceIssue(issue.id, { [field]: value });
-      setIssues((cur) => cur.map((i) => (i.id === issue.id ? { ...i, [field]: value } : i)));
-    } catch {
-      setNotice('保存失败，请重试');
+    } catch (error) {
+      // 后端的拒绝原因（如未绑定综合管理平台账号）要原样给用户看，否则只剩一句「触发失败」
+      const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setNotice(typeof detail === 'string' ? detail : '触发失败，请稍后重试');
     }
   };
 
@@ -126,10 +141,18 @@ export function SupplierCompliancePanel() {
 
   if (!data?.enabled) return null;
 
+  // 楼宇展示名与合规页其他模块一致（廊坊 · A1）；编码只在筛选时当值用
+  const labelOf = (code: string, fallback = '') => {
+    const row = buildings.find((b) => b.building === code);
+    return row ? deptLabel(row) : (fallback || code || '—');
+  };
+
   const latest = data.latest;
-  const totalPages = Math.max(1, Math.ceil(issues.length / PAGE_SIZE));
+  const backfillCount = issues.filter((i) => i.is_backfill).length;
+  const shown = onlyBackfill ? issues.filter((i) => i.is_backfill) : issues;
+  const totalPages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
-  const pageIssues = issues.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const pageIssues = shown.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
   const summary = running ? `正在检查${runPct(latest) === null ? '…' : ` · ${runPct(latest)}%（${latest?.progress_done ?? 0}/${latest?.progress_total ?? 0}）`}`
     : latest ? `${latest.period} 共 ${latest.total_issues} 个问题`
       : '点击「立即检查」生成季度问题清单';
@@ -139,13 +162,13 @@ export function SupplierCompliancePanel() {
       <ComplianceTile
         icon={ClipboardList}
         tone="bg-chart-4/15 text-chart-4"
-        title="供应商服务管理合规检查"
+        title="供应商平台资料检查"
         cadence="每季度"
         summary={summary}
         metrics={latest && !running ? (
           <ComplianceMetric label="问题" value={latest.total_issues} cls="bg-chart-4/15 text-chart-4" />
         ) : undefined}
-        meta="按楼宇统计问题，人工确认后导出"
+        meta="按楼宇统计问题，附件可点开核对"
         onClick={() => setOpen(true)}
       />
       {open && (
@@ -154,7 +177,7 @@ export function SupplierCompliancePanel() {
             onBack={() => setOpen(false)}
             crumbs={[
               { label: '合规检查', onClick: () => setOpen(false) },
-              { label: '供应商服务管理合规检查' },
+              { label: '供应商平台资料检查' },
               { label: data.runs.find((r) => r.id === runId)?.period || '最新' },
             ]}
             meta={<span>{running ? '正在检查…' : `共 ${issues.length} 条`}</span>}
@@ -180,7 +203,7 @@ export function SupplierCompliancePanel() {
                     { value: '', label: '全部楼宇' },
                     ...departments.filter((b) => b.dept_id).map((b) => ({
                       value: b.dept_id,
-                      label: b.building || b.dept_name,
+                      label: deptLabel(b),
                     })),
                   ]}
                   onChange={(v) => setCheckDept(String(v))}
@@ -216,16 +239,33 @@ export function SupplierCompliancePanel() {
                     ...buildings.map((b) => ({
                       value: b.building || b.dept_name,
                       // 检查失败的楼宇单独标注，避免与「真的 0 个问题」混淆
-                      label: `${b.building || b.dept_name}${b.error ? '（失败）' : ''}`,
+                      label: `${deptLabel(b)}${b.error ? '（失败）' : ''}`,
                     })),
                   ]}
                   onChange={(v) => setBuilding(String(v))}
                   className="h-8"
                 />
-                <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
-                  共 {issues.length} 条
-                </span>
-                {notice && <span className="shrink-0 text-xs text-destructive">{notice}</span>}
+                {/* 补录是重跑上一季才会有的情况，本季首轮检查不显示这个按钮 */}
+                {(backfillCount > 0 || onlyBackfill) && (
+                  <Button
+                    size="sm"
+                    variant={onlyBackfill ? 'default' : 'outline'}
+                    onClick={() => setOnlyBackfill((v) => !v)}
+                  >
+                    只看补录{backfillCount ? ` ${backfillCount}` : ''}
+                  </Button>
+                )}
+                <div className="ml-auto flex shrink-0 items-center gap-3">
+                  {!canViewFiles && (
+                    <span className="text-xs text-foreground">
+                      无综合管理平台权限，附件不可查看
+                    </span>
+                  )}
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    共 {shown.length} 条
+                  </span>
+                  {notice && <span className="text-xs text-destructive">{notice}</span>}
+                </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-auto">
@@ -234,10 +274,8 @@ export function SupplierCompliancePanel() {
                     <tr className="h-9 border-b border-border">
                       <th className="px-4 py-2 font-medium">楼宇</th>
                       <th className="px-4 py-2 font-medium">工单编号</th>
-                      <th className="px-4 py-2 font-medium">是否关单</th>
                       <th className="px-4 py-2 font-medium">问题描述</th>
-                      <th className="px-4 py-2 font-medium">问题是否属实</th>
-                      <th className="px-4 py-2 font-medium">楼内反馈</th>
+                      <th className="w-[220px] px-4 py-2 font-medium">附件</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -247,35 +285,51 @@ export function SupplierCompliancePanel() {
                           'h-10 border-b border-border/60 transition-colors last:border-0',
                           'hover:bg-muted/40',
                         )}>
-                        <td className="whitespace-nowrap px-4">{issue.building}</td>
+                        <td className="whitespace-nowrap px-4">
+                          {labelOf(issue.building, issue.dept_name)}
+                        </td>
                         <td className="whitespace-nowrap px-4 font-mono text-xs">{issue.ticket_no}</td>
-                        <td className="px-4">{issue.closed === true ? '是' : issue.closed === false ? '否' : ''}</td>
-                        <td className="px-4">{issue.description}</td>
                         <td className="px-4">
-                          <select
-                            className="h-8 rounded-md border border-border bg-background px-2 text-sm
-                              outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            value={issue.confirmed || ''}
-                            onChange={(e) => void onSaveIssue(issue, 'confirmed', e.target.value)}
-                          >
-                            <option value="">待确认</option>
-                            <option value="是">是</option>
-                            <option value="否">否</option>
-                          </select>
+                          <div className="flex items-center gap-2">
+                            {issue.is_backfill && (
+                              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5
+                                text-[10px] leading-none text-primary">补录</span>
+                            )}
+                            <span>{issue.description}</span>
+                          </div>
                         </td>
                         <td className="px-4">
-                          <Input
-                            className="h-8 min-w-40"
-                            defaultValue={issue.feedback || ''}
-                            onBlur={(e) => void onSaveIssue(issue, 'feedback', e.target.value)}
-                          />
+                          <div className="flex flex-col gap-1">
+                            {(issue.files || []).filter((f) => f.name || f.id).map((f) => (
+                              canViewFiles && f.id ? (
+                                <button
+                                  key={f.id || f.name}
+                                  type="button"
+                                  onClick={() => void onOpenFile(issue.ticket_id || '', f.id)}
+                                  title={f.name || '附件'}
+                                  className="max-w-[200px] truncate text-left text-xs text-primary underline-offset-2 hover:underline"
+                                >
+                                  {f.name || '查看附件'}
+                                </button>
+                              ) : (
+                                // 无综合管理平台权限：只给文件名，不给点不开的链接
+                                <span key={f.id || f.name} title="无综合管理平台权限，无法查看附件"
+                                  className="max-w-[200px] truncate text-xs text-muted-foreground">
+                                  {f.name || '附件'}
+                                </span>
+                              )
+                            ))}
+                            {!(issue.files || []).some((f) => f.name || f.id) && (
+                              <span className="text-xs text-muted-foreground">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
-                    {!issues.length && (
+                    {!shown.length && (
                       <tr>
                         <td className="px-4 py-16 text-center text-sm text-muted-foreground"
-                          colSpan={6}>暂无问题记录</td>
+                          colSpan={4}>{onlyBackfill ? '本轮没有补录问题' : '暂无问题记录'}</td>
                       </tr>
                     )}
                   </tbody>
@@ -305,7 +359,7 @@ export function SupplierCompliancePanel() {
                   <ChevronRight className="size-4" />
                 </button>
                 <span className="ml-auto text-xs tabular-nums text-muted-foreground/70">
-                  共 {issues.length} 条 · 每页 {PAGE_SIZE} 条
+                  共 {shown.length} 条 · 每页 {PAGE_SIZE} 条
                 </span>
               </div>
             </section>
