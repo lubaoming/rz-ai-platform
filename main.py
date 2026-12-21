@@ -151,6 +151,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
       logger.warning('供应商合规检查预设初始化失败（不影响启动）: %s', e)
 
+    # 供应商检查启动清理：进程重启会带走运行锁，把锁已消失的 running 批次标记中断
+    try:
+      from service.supplier_compliance.service import cleanup_interrupted
+      await cleanup_interrupted()
+    except Exception as e:
+      logger.warning('供应商检查启动清理失败（不影响启动）: %s', e)
+
     # 每日变更统计预设（`change_notice__`，默认关：CHANGE_NOTICE_ENABLED=false 时返回空）
     try:
       from service.scheduled_task.change_notice.presets import ensure_change_notice_presets

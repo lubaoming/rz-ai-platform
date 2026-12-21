@@ -134,12 +134,27 @@ async def _poll_once() -> None:
       await asyncio.to_thread(redis_manager.client.delete, lock_key)
 
 
+async def _cleanup_supplier() -> None:
+  """供应商检查中断自愈：崩溃重启时运行锁可能还没过期，启动清理会跳过；
+  锁过期后由这里补一刀，把仍是 running 的批次标记失败（锁在则直接返回，开销一次 exists）。
+
+  独立 try 且在 `_poll_once` 之后：供应商模块出任何问题都不能拖住通用定时任务调度。
+  """
+  try:
+    from service.supplier_compliance.service import cleanup_interrupted
+
+    await cleanup_interrupted()
+  except Exception as e:
+    logger.warning('供应商检查中断清理失败: %s', e)
+
+
 async def _loop() -> None:
   while not _stop:
     try:
       await _poll_once()
     except Exception as e:
       logger.warning('定时任务轮询异常: %s', e)
+    await _cleanup_supplier()
     await asyncio.sleep(settings.SCHEDULED_TASK_POLL_INTERVAL)
 
 

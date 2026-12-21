@@ -1105,7 +1105,7 @@ export function artifactDownloadUrl(taskId: string, runId: string, filename: str
   return `/api/v1/scheduled-tasks/${taskId}/runs/${runId}/artifacts/${filename}`;
 }
 
-// ==================== 供应商服务管理季度合规检查 ====================
+// ==================== 供应商平台资料检查 ====================
 
 export interface SupplierComplianceRun {
   id: string;
@@ -1124,6 +1124,14 @@ export interface SupplierComplianceOverview {
   running: boolean;
   runs: SupplierComplianceRun[];
   latest: SupplierComplianceRun | null;
+  /** 当前用户能否查看附件（需绑定综合管理平台账号；否则页面不给链接） */
+  can_view_files: boolean;
+}
+
+/** 问题关联的附件：id 用于后端按当前用户身份换新链接，name 直接展示 */
+export interface SupplierComplianceFile {
+  id: string;
+  name: string;
 }
 
 export interface SupplierComplianceIssue {
@@ -1133,9 +1141,13 @@ export interface SupplierComplianceIssue {
   dept_name: string;
   description: string;
   ticket_no?: string;
-  closed?: boolean | null;
-  confirmed?: string;
-  feedback?: string;
+  ticket_id?: string;
+  /** 附件类问题涉及的文件（平台地址 3 天过期，点击时实时换） */
+  files?: SupplierComplianceFile[];
+  /** 首次发现时间；重跑上一季时老问题保持不变 */
+  first_seen?: string;
+  /** 补录工单带来的问题：只有重跑上一季时才可能为真 */
+  is_backfill?: boolean;
 }
 
 export async function getSupplierComplianceOverview(): Promise<SupplierComplianceOverview> {
@@ -1147,6 +1159,14 @@ export async function getSupplierComplianceOverview(): Promise<SupplierComplianc
 export async function getSupplierComplianceDepartments(): Promise<SupplierComplianceBuilding[]> {
   const resp = await client.get('/scheduled-tasks/supplier-compliance/departments');
   return resp.data.data as SupplierComplianceBuilding[];
+}
+
+/** 换附件下载地址：后端按当前登录用户的综合管理平台身份实时换取（原地址 3 天过期）。 */
+export async function getSupplierComplianceFileUrl(ticketId: string, fileId: string): Promise<string> {
+  const resp = await client.get('/scheduled-tasks/supplier-compliance/file', {
+    params: { ticket_id: ticketId, file_id: fileId },
+  });
+  return resp.data.data.url as string;
 }
 
 export async function triggerSupplierComplianceRun(body: {
@@ -1176,14 +1196,6 @@ export async function getSupplierComplianceIssues(
   return resp.data.data as {
     issues: SupplierComplianceIssue[]; total: number; buildings: SupplierComplianceBuilding[];
   };
-}
-
-export async function updateSupplierComplianceIssue(
-  issueId: string, body: { confirmed?: string; feedback?: string },
-): Promise<void> {
-  await client.patch(
-    `/scheduled-tasks/supplier-compliance/issues/${encodeURIComponent(issueId)}`, body,
-  );
 }
 
 /** 导出批次 Excel。后端接口需要鉴权，直接打开链接不带 token 会 401，

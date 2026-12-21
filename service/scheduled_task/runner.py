@@ -73,7 +73,7 @@ async def run_task(task) -> None:
     return
 
   # 供应商服务工单季度合规检查预设（`supplier_compliance__…`）：确定性流水线，
-  # 按 SUPPLIER_COMPLIANCE_DEPTS 指定的楼宇跑上一季度，不建 agent、不调 LLM
+  # 按文档更新的园区 × 楼宇清单跑上一季（并重跑上上季），不建 agent
   if (getattr(task, 'template_id', '') or '').startswith('supplier_compliance__'):
     from service.supplier_compliance.service import run_scheduled
 
