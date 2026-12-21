@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 CATEGORIES = ('供应商服务报告', '供应商培训报告', '供应商服务保密协议', '供应商服务前安全交底书')
 
 _CACHE_COLLECTION = 'supplier_compliance_file_kind'  # 文件级缓存：包含的类别 + 签署项缺口
-_CACHE_VER = 34          # 缓存口径版本：判类别/签署项规则或补判提示词变化时升版本，旧结论重判
+_CACHE_VER = 35          # 缓存口径版本：判类别/签署项规则或补判提示词变化时升版本，旧结论重判
 _MAX_FILES = 5           # 单批文件数上限：控制单批下载与 OCR 的内存占用
 _DOWNLOAD_TIMEOUT = 60   # 单文件下载超时（秒）
 _BATCH_CONCURRENCY = 2   # 分批处理并发：每批含下载与 MinerU 解析
@@ -926,10 +926,16 @@ async def _run(pending: list[dict]) -> list[dict]:
         return key, await _llm_kind(_title_lines(texts.get(key) or ''))
 
     for key, kinds in await asyncio.gather(*(review_one(k) for k in review)):
-      if kinds:
-        verdicts[key] = {'kinds': kinds, 'missing': [], 'src': 'llm'}
-      else:
+      if not kinds:
         unreadable[key] = '无法判定类别'
+        continue
+      verdicts[key] = {'kinds': kinds, 'missing': [], 'src': 'llm'}
+      # 模型补判出类别后签署项照样要判：否则这类文档的缺填永远不会被发现，
+      # 还会带着 missing=[] 落库，之后每次重跑都直接命中缓存
+      empty = [f for f, s in _sign_status(texts.get(key) or '', kinds).items()
+               if s == 'empty']
+      if empty:
+        blanks[key] = empty
 
   # 判空的需要原文件才能看图：只补下载，不重新解析
   todo_all: dict[str, tuple[list[str], str, bytes, list[dict] | None]] = {}
@@ -1001,10 +1007,16 @@ async def _run(pending: list[dict]) -> list[dict]:
           return key, await _llm_kind(_title_lines(texts.get(key) or ''))
 
       for key, kinds in await asyncio.gather(*(review(k) for k in review_keys)):
-        if kinds:
-          got[key] = {'kinds': kinds, 'missing': [], 'src': 'llm'}
-        else:
+        if not kinds:
           unreadable[key] = '无法判定类别'
+          continue
+        got[key] = {'kinds': kinds, 'missing': [], 'src': 'llm'}
+        # 同批内的补判类别也要判签署项：blanks 在下面才用于构造 todo，
+        # 这里并入后能和规则判空的文件一起走视觉复核
+        empty = [f for f, s in _sign_status(texts.get(key) or '', kinds).items()
+                 if s == 'empty']
+        if empty:
+          blanks[key] = empty
 
     # 记下内容哈希：后续工单上传同一份文件时，直接复用这份正文
     for key, digest in hashes.items():
@@ -1049,8 +1061,10 @@ async def _run(pending: list[dict]) -> list[dict]:
 
   # 判出类别的结论全部落库，含判缺填的：缓存键是附件 id，同一份文件内容不变，
   # 补填后换的是新文件、不会命中缓存；月初要连跑两季，重跑时不必再下载和解析。
-  # 判不出类别、无法读取的不缓存，下次重跑重新识别
-  await _save_cache({k: v for k, v in verdicts.items() if v['kinds']}, texts, boxes)
+  # 判不出类别、无法读取的不缓存：判空后下载失败的 key 本身有类别，但缺填没复核完，
+  # 写进缓存会让下次重跑直接放过这份文件，所以 unreadable 里的同样排除
+  await _save_cache({k: v for k, v in verdicts.items()
+                     if v['kinds'] and k not in unreadable}, texts, boxes)
 
   issues: list[dict] = []
   seen: set[tuple] = set()
