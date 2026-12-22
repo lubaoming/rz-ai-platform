@@ -677,6 +677,131 @@ def test_action_call_tokens_by_period():
   assert others and all(t == 2000 for t in others), others
 
 
+def _event_topics_stats(prev: bool = True) -> dict:
+  g = {'name': '温度', 'count': 5, 'share': 50,
+       'prev_count': 4 if prev else None, 'delta_count': 1 if prev else None,
+       'delta_pp': 6.0 if prev else None, 'levels': {'1级': 2}, 'parks': [['A园区', 3]],
+       'dcs': [['A分部', 3]], 'top_types': [['冷通道温湿度传感器', 5]]}
+  t = {'name': '冷通道温湿度传感器', 'group': '温湿度', 'count': 5, 'share': 50,
+       'prev_count': 4 if prev else None, 'delta_count': 1 if prev else None,
+       'delta_pp': 6.0 if prev else None, 'levels': {'1级': 2},
+       'top_names': [['冷通道温度过高', 3]]}
+  return {'total': 10, 'prev_total': 8 if prev else None, 'classified': 9, 'other_n': 1,
+          'unclassified': 0, 'cov_pct': 90, 'groups': [g], 'types': [t],
+          'other_top_names': [['怪名字', 1]], 'unclassified_top_names': []}
+
+
+def _event_topics_details(available: bool = True) -> dict:
+  if not available:
+    return {'available': False, 'n_details': 0, 'failed_n': 2}
+  agg = {'items': [{'name': '环境/温湿度', 'count': 3, 'share': 75}],
+         '总数': 4, '未标注': 1, '可归类': 3, '未归类': 1, '未归类占比': 25,
+         '未归类样例': [{'text': '不明原因', 'count': 1}]}
+  return {
+    'available': True, 'n_details': 4, 'failed_n': 1,
+    'cause': agg, 'result': agg,
+    'scope_top': {'items': [{'name': 'A1机房', 'count': 2, 'share': 50}],
+                  'n_with_scope': 3, 'n_tokens': 4},
+    'desc': {'filled': 3, 'total': 4, 'fill_pct': 75, 'avg_len': 12.5},
+    'topic_text': [{
+      'name': '冷通道温湿度传感器', 'group': '温湿度', 'n': 3, 'total_count': 5,
+      'causes': [{'name': '环境/温湿度', 'count': 2, 'share': 66.7}],
+      'results': [{'name': '已恢复/解除', 'count': 2, 'share': 66.7}],
+      'causes_rest': 0, 'results_rest': 0,
+      'cause_unclassified': 1, 'cause_unclassified_pct': 33.3,
+      'result_unclassified': 1, 'result_unclassified_pct': 33.3,
+      'high_level': {'n': 1, 'pct': 33.3},
+      'parks': [{'name': 'A园区', 'count': 2, 'share': 66.7}],
+      'advice': ['主因「环境/温湿度」占 66.7%，建议核查空调与温湿度阈值'],
+      'case': {'编号': 'T-1', '事件名称': '冷通道温度过高', '级别': '1级',
+               '园区': 'A园区', '原因摘要': '温度过高', '结果摘要': '已恢复'}}],
+    'parks': [{
+      'name': 'A园区', 'n': 3, 'share': 75,
+      'type_mix': {'items': [{'name': '冷通道温湿度传感器', 'count': 2, 'share': 66.7}],
+                   'rest_n': 1},
+      'causes': [{'name': '环境/温湿度', 'count': 2, 'share': 66.7}],
+      'results': [{'name': '已恢复/解除', 'count': 2, 'share': 66.7}],
+      'high_level': {'n': 1, 'pct': 33.3},
+      'cause_unclassified_pct': 33.3, 'result_unclassified_pct': 33.3,
+      'top_diff': {'name': '冷通道温湿度传感器', 'pp': 12.5},
+      'advice': ['主导类别「冷通道温湿度传感器」占 66.7%']}],
+    'overall': {
+      'analysis': ['主类别 Top3 占比 80%'],
+      'advice': ['整体重心：优先治理温湿度类事件'],
+      'rule_advice': ['事件名称归「其他」1 条（占 10%），建议补充类别规则'],
+      'cause_unclassified_samples': [{'text': '不明原因', 'count': 1}],
+      'result_unclassified_samples': [{'text': '待观察', 'count': 1}],
+    },
+  }
+
+
+def test_event_topics_payload_and_yearly_wording():
+  """event_topics 载荷：类别构成 + 按类别对比原因/结果 + 三块建议；年度转本年/去年。"""
+  stats = {'window': {'period': 'monthly', 'scope': '全国各园区'},
+           'event_topics': _event_topics_stats(prev=True)}
+  details = {'event_topics': _event_topics_details()}
+  p = _section_payload(stats, details, EVENT_MONTHLY_SPEC, 'event_topics')
+  assert p['总量'] == 10 and p['覆盖率%'] == 90, p
+  assert '事件等级表' not in p['分类口径'] and '事件类别' in p['分类口径'], p['分类口径']
+  g = p['专业汇总'][0]
+  assert g['专业'] == '温度' and g['本期单量'] == 5 and g['本期占比%'] == 50, g
+  assert g['上期单量'] == 4 and g['单量变化（本期−上期）'] == 1, g
+  assert g['占比变化（百分点，本期−上期）'] == 6.0, g
+  t = p['事件类别 Top10'][0]
+  assert t['事件类别'] == '冷通道温湿度传感器' and t['专业'] == '温湿度', t
+  assert t['高频事件名称 Top3'] == [['冷通道温度过高', 3]], t
+  comp = p['事件专业与类别构成']
+  assert comp['专业'][0] == {'专业': '温度', '单量': 5, '占比%': 50}, comp
+  assert comp['事件类别'][0]['事件类别'] == '冷通道温湿度传感器', comp
+  lv = p['事件类别 × 级别（Top10）'][0]
+  assert lv['事件类别'] == '冷通道温湿度传感器' and lv['级别分布'] == {'1级': 2}, lv
+  # 旧的整体聚合键已不存在（统计仍在 analyze 里，只是不再下发展示）
+  for gone in ('处置文本聚合', '原因分析', '处理结果', '影响范围 Top5', '事件描述'):
+    assert gone not in p, gone
+  det = p['按事件类别处置原因与结果']
+  assert det['有效详情单数'] == 4 and det['取数失败单数'] == 1, det
+  c0 = det['类别对比'][0]
+  assert c0['事件类别'] == '冷通道温湿度传感器' and c0['详情单数'] == 3, c0
+  assert c0['全量单数'] == 5, c0
+  assert c0['原因 Top5'][0] == {'类别': '环境/温湿度', '单数': 2, '占比%': 66.7}, c0
+  assert c0['结果 Top5'][0] == {'类别': '已恢复/解除', '单数': 2, '占比%': 66.7}, c0
+  assert c0['原因未归类/未标注'] == {'单数': 1, '占比%': 33.3}, c0
+  assert c0['结果未归类/未标注'] == {'单数': 1, '占比%': 33.3}, c0
+  assert c0['典型案例']['编号'] == 'T-1', c0
+  ca = p['事件类别针对性分析'][0]
+  assert ca['事件类别'] == '冷通道温湿度传感器', ca
+  assert ca['0–1级占比'] == {'n': 1, 'pct': 33.3}, ca
+  assert ca['主要园区'][0]['name'] == 'A园区', ca
+  assert ca['原因未归类占比%'] == 33.3 and ca['建议'], ca
+  pa = p['园区针对性分析'][0]
+  assert pa['园区'] == 'A园区' and pa['详情单数'] == 3, pa
+  assert pa['Top 类别'][0]['类别'] == '冷通道温湿度传感器', pa
+  assert pa['与整体差异'] == {'name': '冷通道温湿度传感器', 'pp': 12.5}, pa
+  assert pa['建议'], pa
+  ov = p['整体分析与维护建议']
+  assert ov['结构分析'] == ['主类别 Top3 占比 80%'], ov
+  assert ov['整体建议'] and ov['归类规则维护建议'], ov
+  assert ov['原因未归类样例'][0]['text'] == '不明原因', ov
+  # 年度：键名转本年/去年
+  yp = _yearly_obj(p)
+  yg = yp['专业汇总'][0]
+  assert '本年单量' in yg and '去年单量' in yg, yg
+  assert '单量变化（本年−去年）' in yg and '占比变化（百分点，本年−去年）' in yg, yg
+  # 无上一期：不给上期/变化键（不补 0）
+  stats_np = {'window': {'period': 'monthly'}, 'event_topics': _event_topics_stats(prev=False)}
+  pn = _section_payload(stats_np, details, EVENT_MONTHLY_SPEC, 'event_topics')
+  gn = pn['专业汇总'][0]
+  assert '上期单量' not in gn and '单量变化（本期−上期）' not in gn, gn
+  assert '占比变化（百分点，本期−上期）' not in gn, gn
+  # 详情不可用 → 4 个新键都降级说明
+  pu = _section_payload(stats, {'event_topics': _event_topics_details(False)},
+                        EVENT_MONTHLY_SPEC, 'event_topics')
+  for key in ('按事件类别处置原因与结果', '事件类别针对性分析',
+              '园区针对性分析', '整体分析与维护建议'):
+    u = pu[key]
+    assert u['可用'] is False and u['取数失败单数'] == 2 and '说明' in u, (key, u)
+
+
 def main() -> int:
   """无框架跑法：逐个跑测试函数，打印结果并返回退出码。"""
   tests = [(n, f) for n, f in sorted(globals().items())

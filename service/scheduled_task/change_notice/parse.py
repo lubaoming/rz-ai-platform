@@ -13,7 +13,8 @@
 解析全部纳入（见 `_ENABLED_FORMATS`）；**统计侧只从「交互卡片正文」取数**（2026-12-08 口径，
 见 `workflow._parse_rows`）——纯文本报文不再纳入，但卡片正文可能是任意格式（lf/bracket/ph/
 part/card），故格式层全开、入口只喂 interactive。`ph` 的「位置」是楼宇字母（Y楼/Z楼/W），
-按 `_DC_ALIASES` 映射成数据中心代号；`part` 的园区代号从头部地点里取（`A2分部`→A2）。
+按 `_DC_ALIASES` 映射成数据中心代号；`part`/`card` 的园区代号从头部地点里取（`A2分部`→A2、
+`平湖B1分部M3M4`→M3M4、`平湖D2分部`→D2）。
 **必须保留【】**：`incident_stats.feishu._norm` 会把【】改成 []，这里不能复用。
 噪声（值班名单/天气/@_all 说明）不含变更头，`detect_format` 返回空 → 丢弃。
 """
@@ -43,7 +44,7 @@ _RE_BRACKET_PLAIN = re.compile(r'【\s*变更\s*(开始|完成|结束)\s*】\s*(
 # （也有 `【惠州A3分部】-变更通知-变更进展结束`）。只认带「变更进展」的卡片；
 # `-变更通知-变更开始`（无「进展」）**无任何时间**，不能纳入（否则出 anchor=None 幽灵行）。
 _RE_CARD = re.compile(
-  r'【[^】]{0,40}】\s*[-－—]\s*变更通知\s*[-－—]\s*变更进展\s*(开始|结束)')
+  r'【\s*([^】]{0,40}?)\s*】\s*[-－—]\s*变更通知\s*[-－—]\s*变更进展\s*(开始|结束)')
 # 惠州 `【A2分部】-变更结束通知` / `【惠州A3分部】-变更开始通知`：地点在括号里、动词在括号外。
 # 与 `_RE_CARD` 不重叠（那条要 `-变更通知-变更进展`，本条是 `-变更(开始|结束|完成)通知`）。
 _RE_PART = re.compile(
@@ -153,13 +154,22 @@ _RANGE_CN = re.compile(r'(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日')
 _RANGE_DASH = re.compile(r'(\d{4})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})')
 _TIME_PAIR = re.compile(r'(\d{1,2})\s*[:：]\s*(\d{1,2})')
 
-_DC_TOKEN = re.compile(r'^(?:[AC]\d{1,2}|B\d{1,2}M\d{1,2})$')
-# 从 `part` 头部地点里抠园区代号（`A2分部`→A2、`惠州A3分部`→A3、`B1M2…`→B1M2）
-_DC_ANY = re.compile(r'([AC]\d{1,2}|B\d{1,2}M\d{1,2})')
-_DC_WITH_SPACE = re.compile(r'([A-Za-z]\d{1,2}(?:M\d{1,2})?)\s*数据中心')
+_DC_TOKEN = re.compile(r'^(?:[ACD]\d{1,2}|B\d{1,2}M\d{1,2}(?:M\d{1,2})?|M\d{1,2}M\d{1,2})$')
+# 从地点自由文本里抠数据中心代号（`平湖D2分部`→D2、`平湖B1分部M3M4`→M3M4、`A2分部`→A2、
+# `平湖B1M3M4分部`→B1M3M4 整段）。前后不能紧邻字母/数字：避免把 `B1M3M4` 截成 `B1M3`。
+_DC_CODE = re.compile(
+  r'(?<![A-Za-z0-9])(?:[ACD]\d{1,2}|B\d{1,2}M\d{1,2}(?:M\d{1,2})?|M\d{1,2}M\d{1,2})(?![A-Za-z0-9])')
+_DC_B1_MULTI = re.compile(r'^B\d{1,2}(M\d{1,2}M\d{1,2})$')
 # 平湖 ET15 编号列表按楼宇字母写位置（2、位置：Y楼），映射到数据中心代号
-_DC_ALIASES = {'Y楼': 'A1', 'Z楼': 'A2', 'W楼': 'M3M4',
+_DC_ALIASES = {'Y楼': 'A1', 'Z楼': 'A2', 'W楼': 'M3M4', 'D2楼': 'D2',
                'Y': 'A1', 'Z': 'A2', 'W': 'M3M4'}
+
+
+def _canon_dc(code: str) -> str:
+  """统一数据中心代号：`B1M3M4` → `M3M4`（与既有 `W楼→M3M4` 一致），其余原样。"""
+  code = (code or '').strip().upper()
+  m = _DC_B1_MULTI.match(code)
+  return m.group(1) if m else code
 
 
 def normalize_text(text: str) -> str:
@@ -206,7 +216,7 @@ def detect_format(text: str) -> tuple[str, str, str]:
     return 'bracket', (m.group(2) or '').strip(), _status_of(m.group(1))
   m = _RE_CARD.search(text)
   if m:
-    return 'card', '', _status_of(m.group(1))
+    return 'card', '', _status_of(m.group(2))
   m = _RE_PART.search(text)
   if m:
     # 头部地点（`A2分部` / `惠州A3分部`）留空标题，由正文 `变更名称/标题/内容` 提供，
@@ -488,20 +498,21 @@ def _dc_of(ticket_no: str, dc_raw: str) -> str:
   for part in (ticket_no or '').split('-'):
     token = part.strip().upper()
     if _DC_TOKEN.match(token):
-      return token
-  m = _DC_WITH_SPACE.search(dc_raw or '')
-  if m:
-    return m.group(1).upper()
+      return _canon_dc(token)
   plain = (dc_raw or '').strip()
+  m = _DC_CODE.search(plain.upper())
+  if m:
+    return _canon_dc(m.group(0))
   if plain in _DC_ALIASES:
     return _DC_ALIASES[plain]
   # 平湖「位置」常把楼宇别名夹进更长的地点串（如 `Z楼M2模组冷冻站`）。
   # 只按「X楼」形态做包含匹配；裸字母 Y/Z/W 太宽（任意文本都能命中）不参与。
   upper = plain.upper()
-  for alias in ('Y楼', 'Z楼', 'W楼'):
+  for alias in ('Y楼', 'Z楼', 'W楼', 'D2楼'):
     if alias in upper:
       return _DC_ALIASES[alias]
-  return plain if 0 < len(plain) <= 8 else ''
+  # 仅当地点文本本身就是数据中心编码形态才采用；`平湖D2分部` 这类整串不原样当 dc
+  return _canon_dc(upper) if _DC_TOKEN.match(upper) else ''
 
 
 def change_type(level_raw: str) -> str:
@@ -548,11 +559,12 @@ def parse_message(text: str, create_time: int, park: str = '', sender: str = '')
              or contact_names(fields.get('contact_fallback', '')))
 
   dc = _dc_of(ticket_no, fields.get('dc', ''))
-  if not dc and fmt == 'part':
-    # `part` 正文常不带「地点」字段，园区代号写在头部地点里（`A2分部`→A2、`惠州A3分部`→A3）
-    hm = _RE_PART.search(norm)
-    dm = _DC_ANY.search((hm.group(1) if hm else '').upper())
-    dc = dm.group(1) if dm else ''
+  if not dc and fmt in ('part', 'card'):
+    # 正文常不带「地点」字段，园区代号写在头部地点里（`A2分部`→A2、`惠州A3分部`→A3、
+    # `平湖B1分部M3M4`→M3M4、`平湖D2分部`→D2）
+    hm = (_RE_PART if fmt == 'part' else _RE_CARD).search(norm)
+    dm = _DC_CODE.search((hm.group(1) if hm else '').upper())
+    dc = _canon_dc(dm.group(0)) if dm else ''
 
   return {
     'park': park,

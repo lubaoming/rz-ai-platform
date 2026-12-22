@@ -21,7 +21,8 @@ import pandas as pd
 # 拼接注入到同一命名空间，这条 import 会失败并被忽略 —— 所以是 try/except 而不是普通 import。
 try:
   from service.scheduled_task.report.common import (
-    CHART_MIN_ROWS, _add_compare, _all_ticket_nos, _band_score, _bar_offsets,
+    CHART_MIN_ROWS, EVENT_TOPIC_GROUPS, EVENT_TOPIC_RULES, _add_compare,
+    _all_ticket_nos, _band_score, _bar_offsets,
     _bar_width, _build_scorecard, _counts_by_label, _cur_label, _date_axis,
     _day_str, _delta_attribution,
     _delta_text, _draw_cum_trend, _draw_mix_comp, _draw_mom_contrib,
@@ -34,9 +35,9 @@ try:
     _park_duration_extras, _park_level_extras, _parse_accept, _pct, _pct_text,
     _peak_day_extras, _period_text, _prev_label, _quarter_series, _rate_score,
     _repeat_concentration,
-    _repeat_problems, _scale_score, _severity_colors, _stacked_barh,
+    _repeat_problems, _scale_score, _severity_colors, _stacked_barh, _sunburst,
     _TIME_LADDER, _timeout_tiers, _top_card, _week_rates, _week_series,
-    _window_trend, _num, _year_repeat_block,
+    _window_trend, _num, _year_repeat_block, event_topic_of,
   )
 except ImportError:      # 沙箱：名字已随 common 源码注入，无需 import
   pass
@@ -282,6 +283,171 @@ def _level_dur_bin(minutes: float) -> str:
     if minutes < _LEVEL_DUR_BINS[i + 1]:
       return _LEVEL_DUR_LABELS[i]
   return _LEVEL_DUR_LABELS[-1]
+
+
+def _event_topics(df_cur: pd.DataFrame, df_prev: pd.DataFrame,
+                  park_label: str = '') -> dict:
+  """事件名称按「专业 / 事件类别」两级归类（全量列表数据，0 额外取数）。
+
+  归类走 `event_topic_of`（纯关键词首命中，不用模型）；园区取 `companyName`，单园区
+  无该列回退 `park_label`；部门取 `dc`。上一期同规则重算，无上一期时 `prev_count`
+  与两个变化量一律 `None`（不写 0）。纯函数、沙箱可用。
+  """
+  total = int(len(df_cur))
+  prev_total = int(len(df_prev))
+  has_prev = prev_total > 0
+
+  def _clean(v) -> str:
+    if v is None:
+      return ''
+    try:
+      if pd.isna(v):
+        return ''
+    except (TypeError, ValueError):
+      pass
+    return str(v).strip()
+
+  def _level_label(v) -> str:
+    try:
+      f = float(v)
+    except (TypeError, ValueError):
+      return '未标注'
+    if pd.isna(f):
+      return '未标注'
+    return f'{int(f)}级'
+
+  names = (df_cur['projectName'].tolist() if 'projectName' in df_cur.columns
+           else [None] * total)
+  levels = df_cur['level'].tolist() if 'level' in df_cur.columns else [None] * total
+  parks = (df_cur['companyName'].tolist() if 'companyName' in df_cur.columns
+           else [None] * total)
+  dcs = df_cur['dc'].tolist() if 'dc' in df_cur.columns else [None] * total
+
+  group_counts: dict[str, int] = {}
+  type_counts: dict[str, int] = {}
+  group_levels: dict[str, dict[str, int]] = {}
+  group_parks: dict[str, dict[str, int]] = {}
+  group_dcs: dict[str, dict[str, int]] = {}
+  group_types: dict[str, dict[str, int]] = {}
+  type_levels: dict[str, dict[str, int]] = {}
+  type_names: dict[str, dict[str, int]] = {}
+  other_names: dict[str, int] = {}
+
+  def _bump(d, key):
+    d[key] = d.get(key, 0) + 1
+
+  for i in range(total):
+    nm = _clean(names[i])
+    g, t = event_topic_of(nm)
+    lv = _level_label(levels[i])
+    pk = _clean(parks[i]) or _clean(park_label) or '未标注'
+    dc = _clean(dcs[i]) or '未标注'
+    _bump(group_counts, g)
+    _bump(type_counts, t)
+    _bump(group_levels.setdefault(g, {}), lv)
+    _bump(group_parks.setdefault(g, {}), pk)
+    _bump(group_dcs.setdefault(g, {}), dc)
+    _bump(group_types.setdefault(g, {}), t)
+    _bump(type_levels.setdefault(t, {}), lv)
+    if nm:
+      _bump(type_names.setdefault(t, {}), nm)
+      if t == '其他':
+        _bump(other_names, nm)
+
+  prev_group_counts: dict[str, int] = {}
+  prev_type_counts: dict[str, int] = {}
+  if has_prev:
+    prev_names = (df_prev['projectName'].tolist()
+                  if 'projectName' in df_prev.columns else [None] * prev_total)
+    for raw in prev_names:
+      g, t = event_topic_of(_clean(raw))
+      _bump(prev_group_counts, g)
+      _bump(prev_type_counts, t)
+
+  def _ordered_levels(d) -> dict:
+    def _key(item):
+      k = item[0]
+      if k.endswith('级') and k[:-1].isdigit():
+        return (0, int(k[:-1]))
+      return (1, 0)
+    return {k: int(v) for k, v in sorted(d.items(), key=_key)}
+
+  def _top(d, n=3) -> list:
+    rows = sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+    return [[k, int(v)] for k, v in rows]
+
+  def _compare(cnt, prev_cnt):
+    if prev_cnt is None or not prev_total:
+      return None, None
+    share = _pct(cnt, total)
+    prev_share = _pct(prev_cnt, prev_total)
+    return int(cnt - prev_cnt), round(float(share) - float(prev_share), 1)
+
+  groups = []
+  group_order = list(EVENT_TOPIC_GROUPS)
+  if group_counts.get('未标注'):
+    group_order.append('未标注')
+  for g in group_order:
+    cnt = int(group_counts.get(g, 0))
+    prev_cnt = int(prev_group_counts.get(g, 0)) if has_prev else None
+    delta_count, delta_pp = _compare(cnt, prev_cnt)
+    groups.append({
+      'name': g,
+      'count': cnt,
+      'share': _pct(cnt, total),
+      'prev_count': prev_cnt,
+      'delta_count': delta_count,
+      'delta_pp': delta_pp,
+      'levels': _ordered_levels(group_levels.get(g, {})),
+      'parks': _top(group_parks.get(g, {})),
+      'dcs': _top(group_dcs.get(g, {})),
+      'top_types': _top(group_types.get(g, {})),
+    })
+
+  topic_group = {t: g for t, g, _ in EVENT_TOPIC_RULES}
+  all_types = list(type_counts)
+  if has_prev:
+    for t in prev_type_counts:
+      if t not in type_counts:
+        all_types.append(t)
+  types = []
+  for t in all_types:
+    cnt = int(type_counts.get(t, 0))
+    prev_cnt = int(prev_type_counts.get(t, 0)) if has_prev else None
+    delta_count, delta_pp = _compare(cnt, prev_cnt)
+    if t in topic_group:
+      group = topic_group[t]
+    else:
+      group = t if t in ('其他', '未标注') else '其他'
+    types.append({
+      'name': t,
+      'group': group,
+      'count': cnt,
+      'share': _pct(cnt, total),
+      'prev_count': prev_cnt,
+      'delta_count': delta_count,
+      'delta_pp': delta_pp,
+      'levels': _ordered_levels(type_levels.get(t, {})),
+      'top_names': _top(type_names.get(t, {})),
+    })
+  types.sort(key=lambda r: (-r['count'], -(r['prev_count'] or 0), r['name']))
+
+  other_n = int(type_counts.get('其他', 0))
+  unclassified = int(type_counts.get('未标注', 0))
+  classified = max(total - other_n - unclassified, 0)
+  return {
+    'total': total,
+    'prev_total': prev_total,
+    'classified': classified,
+    'other_n': other_n,
+    'unclassified': unclassified,
+    'cov_pct': _pct(classified, total),
+    'groups': groups,
+    'types': types,
+    'unclassified_top_names': ([['（空事件名称）', unclassified]] if unclassified else []),
+    'other_top_names': _top(other_names),
+  }
+
 
 
 
@@ -697,6 +863,9 @@ def compute_stats(df_cur: pd.DataFrame, df_prev: pd.DataFrame, window: dict) -> 
               if 'ticketNo' in hv.columns else [])
     out['high_level_targets'] = list(dict.fromkeys(hl_nos))
     out['high_level_n'] = len(out['high_level_targets'])
+    # 事件主题归类（专业 / 事件一级）+ 环比；周报不写该键
+    out['event_topics'] = _event_topics(
+      df_cur, df_prev, str((window or {}).get('scope') or ''))
   return out
 
 
@@ -713,6 +882,7 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
   1. **不给图加数据标签**（数值标注、饼图 autopct、点标注）—— 所有数字走正文与表格。
      **年度事件报告是业务指定的例外**：关键柱合计、≥10% 堆叠段、单量趋势关键点、
      指标图极值与环形图例（均由 `enhance/labels` 开关控制，只在 `period == 'yearly'` 打开）；
+     旭日图 `10_event_topics_sunburst` 的**扇区标名**是 2026-12-22 用户指定例外（只写名称、不写数值）；
      其它周期与其它工单类型的输出逐字不变。
   2. **克制用色**（照 DcOps 参考报告）：单序列图整张一个主色；只有"本期 vs 上一期"这类
      多序列对比才上第二/第三个颜色（绿/橙）；堆叠图按类别取色。
@@ -947,6 +1117,63 @@ def draw_charts(df_cur: pd.DataFrame, df_prev: pd.DataFrame, stats: dict, plt, r
     _donut(ax, labels, counts, _IMPACT_LADDER, center=center, ncol=3)
     ax.set_xlim(-1.3, 1.3), ax.set_ylim(-1.3, 1.3)
     _emit(fig, '09_entry_lag_hist', plt, rz_save)
+
+  # 图 9 事件类别 Top10 单量（本期 vs 上一期）：横向分组条，样式同上
+  et = stats.get('event_topics') or {}
+  top_types = (et.get('types') or [])[:10]
+  if top_types:
+    fig, ax = plt.subplots(figsize=(8.2, min(6.0, max(4.8, 0.30 * len(top_types) + 1.6))))
+    names = [str(t.get('name') or '') for t in top_types]
+    ys = list(range(len(names)))
+    height = _bar_width(len(names), 2)
+    cur_off, prev_off = _bar_offsets(len(names), 2)
+    cur_vals = [int(t.get('count') or 0) for t in top_types]
+    prev_vals = [int(t.get('prev_count') or 0) for t in top_types]
+    ax.barh([y + cur_off for y in ys], cur_vals, height=height, label=cur_l, color=_CUR)
+    ax.barh([y + prev_off for y in ys], prev_vals, height=height, label=prev_l, color=_PREV)
+    ax.set_yticks(ys)
+    ax.set_yticklabels(names)
+    ax.invert_yaxis()
+    ax.set_xlabel('工单量')
+    _int_ticks(ax, 'x')
+    _legend_below(ax)
+    _emit(fig, '10_event_topics', plt, rz_save)
+
+  # 图 9a 事件专业与事件类别构成（旭日图：内环＝专业、外环＝全部类别，扇区标名）
+  g_order = list(EVENT_TOPIC_GROUPS)
+  if any(int(g.get('count') or 0) for g in (et.get('groups') or [])
+         if str(g.get('name') or '') == '未标注'):
+    g_order.append('未标注')
+  buckets: dict[str, list] = {}
+  for t in (et.get('types') or []):
+    cnt = int(t.get('count') or 0)
+    if cnt <= 0:
+      continue
+    g = str(t.get('group') or '')
+    if g not in g_order:
+      g = '其他'
+    buckets.setdefault(g, []).append({'name': str(t.get('name') or ''), 'value': cnt})
+  sectors = [{'name': g, 'children': buckets[g]} for g in g_order if buckets.get(g)]
+  if sectors:
+    fig, ax = plt.subplots(figsize=(8.2, 6.0))
+    _sunburst(ax, sectors)
+    _emit(fig, '10_event_topics_sunburst', plt, rz_save)
+
+  # 图 9b 事件类别 Top10 × 级别构成（水平堆叠条；全 0 或无级别数据不出图）
+  lv_cols = ['0级', '1级', '2级', '3级', '4级']
+  if any(int((t.get('levels') or {}).get('未标注') or 0) for t in top_types):
+    lv_cols.append('未标注')
+  lv_matrix = [[int((t.get('levels') or {}).get(lb) or 0) for lb in lv_cols]
+               for t in top_types]
+  if top_types and any(any(r) for r in lv_matrix):
+    lv_known = [c for c in lv_cols if c != '未标注']
+    lv_colors = _level_colors(lv_known)
+    if '未标注' in lv_cols:
+      lv_colors = lv_colors + ['#c3ccd6']
+    fig, ax = plt.subplots(figsize=(8.2, min(6.0, max(4.8, 0.30 * len(top_types) + 1.6))))
+    _stacked_barh(ax, [str(t.get('name') or '') for t in top_types], lv_cols,
+                  lv_matrix, lv_colors, ncol=len(lv_cols))
+    _emit(fig, '10_event_topics_level', plt, rz_save)
 
 
 def main(plt, rz_save, rz_heat=()) -> None:

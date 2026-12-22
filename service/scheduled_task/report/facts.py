@@ -125,6 +125,8 @@ def build_facts(stats: dict, spec, role: str, details: dict | None = None) -> li
   elif role == 'repeat':
     if stats.get('year_repeat'):
       lines += _year_repeat_facts(stats, spec)
+  elif role == 'event_topics':
+    lines += _event_topic_facts(stats, details, spec)
   elif role == 'equipment':
     # 周报基线不出事实（保持周报逐字不变）；月报/年度补设备类型帕累托事实
     if _is_non_weekly(stats, spec):
@@ -777,4 +779,174 @@ def _year_repeat_facts(stats: dict, spec) -> list[str]:
     facts.append(f'全年不同名称（聚类键）共 {yr["class_n"]} 个')
   if facts:
     out.append('重复集中度：' + '；'.join(facts))
+  return out
+
+
+def _et_pairs_text(items, limit: int = 3) -> str:
+  """`[[名称, 数量], ...]` → `名称 数量` 顿号连接（空 → 空串）。"""
+  return '、'.join(f'{n} {c}' for n, c in (items or [])[:limit])
+
+
+def _et_top_text(items, limit: int = 5) -> str:
+  """`[{name,count,share}]` → `名称 数量（占 X%）` 顿号连接。"""
+  return '、'.join(
+    f'{i["name"]} {i["count"]}（占 {_pct_text(i.get("share"))}）'
+    for i in (items or [])[:limit])
+
+
+def _et_samples_text(items, limit: int = 5) -> str:
+  """`[{text,count}]` → `文本（N 次）` 顿号连接。"""
+  return '、'.join(f'「{s.get("text") or "—"}」（{int(s.get("count") or 0)} 次）'
+                   for s in (items or [])[:limit])
+
+
+def _event_topic_facts(stats: dict, details: dict | None, spec) -> list[str]:
+  """事件「事件分类归类与处置汇总」章的数据事实（数字全部平台算好，模型只照抄）。"""
+  et = (stats or {}).get('event_topics') or {}
+  total = int(et.get('total') or 0)
+  if not total:
+    return []
+  unit = getattr(spec, 'count_unit', '起')
+  out: list[str] = []
+  head = (f'事件分类归类（按专业 / 事件类别，全量 {total} {unit}）：'
+          f'覆盖 {int(et.get("classified") or 0)} {unit}（占 {_pct_text(et.get("cov_pct"))}）')
+  if et.get('other_n'):
+    names = _et_pairs_text(et.get('other_top_names'))
+    head += f'，归「其他」{int(et["other_n"])} {unit}' + (f'（{names}）' if names else '')
+  if et.get('unclassified'):
+    head += f'，事件名称为空（未标注）{int(et["unclassified"])} {unit}'
+  if et.get('prev_total') is None:
+    head += '；无上一期数据'
+  else:
+    head += (f'；{_change_word(total - int(et["prev_total"]), unit)}'
+             f'（上一期 {int(et["prev_total"])} {unit}）')
+  out.append(head)
+  groups = [g for g in (et.get('groups') or [])
+            if int(g.get('count') or 0) or g.get('prev_count')]
+  if groups:
+    out.append('各专业（按本期单量降序）')
+    for g in groups:
+      s = f'专业「{g["name"]}」：本期 {int(g["count"])} {unit}（占 {_pct_text(g.get("share"))}）'
+      if g.get('prev_count') is None:
+        s += '，无上一期数据'
+      else:
+        pp = _pct_text(g.get('delta_pp'), signed=True).rstrip('%')
+        s += (f'，上一期 {int(g["prev_count"])} {unit}'
+              f'（{_change_word(g.get("delta_count"), unit)}），占比变化 {pp} 个百分点')
+      lv = sorted((g.get('levels') or {}).items(), key=lambda kv: (-int(kv[1]), kv[0]))[:3]
+      if lv:
+        s += '；主要级别 ' + '、'.join(f'{k} {v}' for k, v in lv)
+      if g.get('parks'):
+        s += '；主要园区 ' + _et_pairs_text(g.get('parks'), 3)
+      if g.get('dcs'):
+        s += '；主要部门 ' + _et_pairs_text(g.get('dcs'), 3)
+      if g.get('top_types'):
+        s += '；Top 事件类别 ' + _et_pairs_text(g.get('top_types'), 3)
+      out.append(s)
+  types = [t for t in (et.get('types') or []) if int(t.get('count') or 0)][:10]
+  if types:
+    out.append('事件类别 Top10（按本期单量降序）')
+    for t in types:
+      s = (f'事件类别「{t["name"]}」（{t.get("group") or "—"}）：'
+           f'本期 {int(t["count"])} {unit}（占 {_pct_text(t.get("share"))}）')
+      if t.get('prev_count') is None:
+        s += '，无上一期数据'
+      else:
+        pp = _pct_text(t.get('delta_pp'), signed=True).rstrip('%')
+        s += (f'，上一期 {int(t["prev_count"])} {unit}'
+              f'（{_change_word(t.get("delta_count"), unit)}），占比变化 {pp} 个百分点')
+      lv = sorted((t.get('levels') or {}).items(), key=lambda kv: (-int(kv[1]), kv[0]))[:4]
+      if lv:
+        s += '；级别分布 ' + '、'.join(f'{k} {v}' for k, v in lv)
+      if t.get('top_names'):
+        s += '；高频事件名称 ' + _et_pairs_text(t.get('top_names'), 3)
+      out.append(s)
+  all_types = [t for t in (et.get('types') or []) if int(t.get('count') or 0)]
+  if all_types:
+    out.append('事件专业与事件类别构成（旭日图数据）：专业 ' + '、'.join(
+      f'{g["name"]} {int(g["count"])}{unit}（占 {_pct_text(g.get("share"))}）'
+      for g in (et.get('groups') or []) if int(g.get('count') or 0) or g.get('prev_count')))
+    out.append(f'事件类别共 {len(all_types)} 类：' + '、'.join(
+      f'{t["name"]}（{t.get("group") or "—"}）{int(t["count"])}{unit}'
+      f'（占 {_pct_text(t.get("share"))}）' for t in all_types))
+    out.append('事件类别 × 级别（Top10）：')
+    for t in types:
+      lv = sorted((t.get('levels') or {}).items(),
+                  key=lambda kv: (-int(kv[1]), kv[0]))
+      if lv:
+        out.append(f'事件类别「{t["name"]}」（{t.get("group") or "—"}）级别分布：'
+                   + '、'.join(f'{k} {v}' for k, v in lv))
+  det = (details or {}).get('event_topics') or {}
+  if not det.get('available'):
+    out.append('本期事件详情不可用，按事件类别的原因/结果对比与针对性分析不可用'
+               f'（取数失败 {int(det.get("failed_n") or 0)} 条）')
+    return out
+  n_det = int(det.get('n_details') or 0)
+  out.append(f'事件详情有效样本 {n_det} 条（另取数失败 {int(det.get("failed_n") or 0)} 条）')
+  topic_text = det.get('topic_text') or []
+  if topic_text:
+    out.append('按事件类别对比原因与处理结果（Top10 事件类别，占比分母为该类别详情单数）')
+    for t in topic_text:
+      s = (f'事件类别「{t["name"]}」（{t.get("group") or "—"}，'
+           f'详情 {int(t.get("n") or 0)} 条 / 全量 {int(t.get("total_count") or 0)} {unit}）')
+      if t.get('causes'):
+        s += '；原因 Top5 ' + _et_top_text(t['causes'])
+      if t.get('results'):
+        s += '；结果 Top5 ' + _et_top_text(t['results'])
+      if t.get('cause_unclassified'):
+        s += (f'；原因未归类/未标注 {int(t["cause_unclassified"])} 条'
+              f'（占 {_pct_text(t.get("cause_unclassified_pct"))}）')
+      if t.get('result_unclassified'):
+        s += (f'；结果未归类/未标注 {int(t["result_unclassified"])} 条'
+              f'（占 {_pct_text(t.get("result_unclassified_pct"))}）')
+      case = t.get('case') or {}
+      if case:
+        s += (f'；典型案例 {case.get("编号") or "—"}「{case.get("事件名称") or "—"}」'
+              f'（{case.get("级别") or "—"}，{case.get("园区") or "—"}）')
+        if case.get('原因摘要'):
+          s += f'，原因摘要：{case["原因摘要"]}'
+        if case.get('结果摘要'):
+          s += f'，结果摘要：{case["结果摘要"]}'
+      out.append(s)
+  if topic_text:
+    adv = [f'事件类别「{t["name"]}」：' + '；'.join(t.get('advice') or [])
+           for t in topic_text if t.get('advice')]
+    if adv:
+      out.append('事件类别针对性建议（平台按本章数据确定性规则触发）：')
+      out.extend(adv)
+  parks = det.get('parks') or []
+  if parks:
+    out.append('园区针对性分析（按详情行归属园区）：')
+    for p in parks[:10]:
+      s = (f'园区「{p.get("name")}」详情 {int(p.get("n") or 0)} 条'
+           f'（占 {_pct_text(p.get("share"))}）')
+      items = (p.get('type_mix') or {}).get('items') or []
+      if items:
+        s += '；Top 类别 ' + _et_top_text(items, 3)
+      hl = p.get('high_level') or {}
+      if hl:
+        s += f'；0–1 级 {int(hl.get("n") or 0)} 条（占 {_pct_text(hl.get("pct"))}）'
+      if p.get('cause_unclassified_pct') is not None:
+        s += f'；原因未归类 {_pct_text(p.get("cause_unclassified_pct"))}'
+      if p.get('result_unclassified_pct') is not None:
+        s += f'；结果未归类 {_pct_text(p.get("result_unclassified_pct"))}'
+      td = p.get('top_diff') or {}
+      if td:
+        s += f'；高于整体最多的类别 {td.get("name")}（高 {td.get("pp")} 个百分点）'
+      if p.get('advice'):
+        s += '；建议：' + '；'.join(p['advice'])
+      out.append(s)
+  overall = det.get('overall') or {}
+  if overall.get('analysis'):
+    out.append('整体分析：' + '；'.join(overall['analysis']))
+  if overall.get('advice'):
+    out.append('整体建议：' + '；'.join(overall['advice']))
+  if overall.get('rule_advice'):
+    out.append('归类规则维护建议：' + '；'.join(overall['rule_advice']))
+  if overall.get('cause_unclassified_samples'):
+    out.append('原因未归类高频样例：'
+               + _et_samples_text(overall['cause_unclassified_samples']))
+  if overall.get('result_unclassified_samples'):
+    out.append('处理结果未归类高频样例：'
+               + _et_samples_text(overall['result_unclassified_samples']))
   return out

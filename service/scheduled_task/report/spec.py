@@ -783,13 +783,21 @@ THRESHOLD_SPEC = ReportSpec(
 # 图表 `section` 必须等于**实际调用 `ctx.charts(no)` 的章号**（渲染按章号取图）。
 # ---------------------------------------------------------------------------
 
+_EVENT_TOPIC_NOTE = (
+  '事件分类按「专业（7 类）/ 事件类别」两级对事件名称做关键词确定性归类（首命中，'
+  '未覆盖归「其他」，名称为空记「未标注」）；原因分析 / 处理结果对全量事件详情按事件类别'
+  '分别用关键词首命中归类对比（「未标注」为字段为空、「未归类」为文本无命中关键词，均如实'
+  '计数）；均为词面启发式规则、不做语义理解，不代表业务定论；类别 / 园区 / 整体的分析与'
+  '维护建议由平台按本章数据确定性规则触发，只作排查方向参考。'
+)
+
 _EVENT_MONTHLY_NOTES: tuple[str, ...] = (
   '「处理时效」统计的是**验收时长**（从事件发生到验收完成），**不是告警的持续时长** —— '
   '事件单不记录告警恢复/结束时间，把验收时长当作告警持续时间来读会被严重高估。',
   '「建单延迟」＝建单时间 − 事件发生时间（同一单从发生到建单的等待）；负值属于补录或脏数据，'
   '已剔除并单独计数；超过 1 天计为建单延迟。',
-  '「事件级别」依据业务《事件等级表》：数字越小等级越高（0 级最高，本月实际出现的级别见'
-  '正文级别表）。级别只表示事件的业务定级，**不构成对处置结果的评价**。',
+  '「事件级别」数字越小等级越高（0 级最高，本月实际出现的级别见正文级别表）。'
+  '级别只表示事件的业务定级，**不构成对处置结果的评价**。',
   '「重复问题」按事件名称聚类，名称先做去首尾空格处理，同名出现 2 次及以上计为重复。',
   '「环比变化归因」把本月相对上月的变化按各维度（园区/级别/专业等）拆分，各维度贡献之和'
   '近似等于总变化量；「结构占比变化」以**百分点**呈现占比迁移，对比基准为上月总量，'
@@ -811,8 +819,8 @@ _EVENT_YEARLY_NOTES: tuple[str, ...] = (
   '事件单不记录告警恢复/结束时间，把验收时长当作告警持续时间来读会被严重高估。',
   '「建单延迟」＝建单时间 − 事件发生时间（同一单从发生到建单的等待）；负值属于补录或脏数据，'
   '已剔除并单独计数；超过 1 天计为建单延迟。',
-  '「事件级别」依据业务《事件等级表》：数字越小等级越高（0 级最高，本年实际出现的级别见'
-  '正文级别表）。级别只表示事件的业务定级，**不构成对处置结果的评价**。',
+  '「事件级别」数字越小等级越高（0 级最高，本年实际出现的级别见正文级别表）。'
+  '级别只表示事件的业务定级，**不构成对处置结果的评价**。',
   '「重复问题」按事件名称聚类，名称先做去首尾空格处理，同名出现 2 次及以上计为重复；'
   '「长期反复」指全年出现 3 次及以上、且分布在 3 个及以上月份的重复问题。',
   '「各月单量走势与各月率值」中，各月比率的分母是当月对应有效单量（不是全年总量），'
@@ -844,13 +852,15 @@ EVENT_MONTHLY_SPEC = ReportSpec(
     '园区与专业分布',
     '处理时效分析',
     '重复性问题聚类',
+    '事件分类归类与处置汇总',
     '高频高发问题根因分析',
     '质量与风险分析',
     '综合评价与改进方向',
     '数据说明',
   ),
   roles=('summary', 'kpi', 'trend', 'mom_decomp', 'mix_shift', 'week_trend', 'level',
-         'park', 'duration', 'repeat', 'root_cause', 'risk_analysis', 'action', 'notes'),
+         'park', 'duration', 'repeat', 'event_topics', 'root_cause', 'risk_analysis',
+         'action', 'notes'),
   kpi=(
     Kpi('total', '工单总量'),
     Kpi('daily_avg', '日均'),
@@ -879,11 +889,23 @@ EVENT_MONTHLY_SPEC = ReportSpec(
     Chart('dc_level', '07_dc_level', '机房 × 事件级别（热力图）', 9),
     Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 9),
     Chart('entry_lag_hist', '09_entry_lag_hist', '建单延迟分布（发生 → 建单）', 9, '62%'),
+    Chart('event_topics', '10_event_topics', '事件类别 Top10 单量（本期 vs 上期）', 11,
+          requires_key='event_topics'),
+    Chart('event_topics_sunburst', '10_event_topics_sunburst',
+          '事件专业与事件类别构成', 11, requires_key='event_topics'),
+    Chart('event_topics_level', '10_event_topics_level',
+          '事件类别 Top10 级别构成', 11, requires_key='event_topics'),
+    Chart('event_topics_cause', '10_event_topics_cause',
+          '事件类别 Top10 原因分析构成', 11, requires_key='event_topics'),
+    Chart('event_topics_result', '10_event_topics_result',
+          '事件类别 Top10 处理结果构成', 11, requires_key='event_topics'),
+    Chart('event_topics_park', '10_event_topics_park',
+          '各园区事件类别构成（全量事件详情）', 11, requires_key='event_topics'),
   ),
   level_label='事件级别', duration_label='验收时长',
   park_specialty_table=True,
   glossary=('P50', 'P90', 'P95', '分位', '环比', '超时率', '周内节奏', '自然周', '验收时长'),
-  data_notes=_EVENT_MONTHLY_NOTES + (_EVENT_DCIM_NOTE,),
+  data_notes=_EVENT_MONTHLY_NOTES + (_EVENT_DCIM_NOTE, _EVENT_TOPIC_NOTE),
   quality_rows=(
     ('timeout_rate', '验收超时率', '验收环节超出时限的工单占比'),
     ('reject_rate', '驳回率', '验收被驳回的工单占比'),
@@ -906,7 +928,8 @@ EVENT_MONTHLY_SPEC = ReportSpec(
     '**误报率 / 自愈率 / 准确率 / 漏报率**：源数据里没有误报、自愈、人工确认等标记，'
     '因此这些指标一律不提供（也不做推测）。',
     '**逐单全量详情解读**：月报的代表单按园区×专业去重抽样最多 20 条（不做逐单全量解读，'
-    '逐单详情见同期周报）；另对全部 0–1 级重点单单独取详情，出处置过程回顾。',
+    '逐单详情见同期周报）；另对全部 0–1 级重点单单独取详情，出处置过程回顾。'
+    '全量详情的原因/处理结果归类为按事件类别的关键词词面启发式（不做语义理解）。',
   ),
 )
 
@@ -927,11 +950,12 @@ EVENT_YEARLY_SPEC = ReportSpec(
     '处理时效分析',
     '风险识别与质量评估',
     '重复告警与长期顽疾分析',
+    '事件分类归类与处置汇总',
     '高频事件根因深度分析',
     '综合评价与改进举措',
   ),
   roles=('guide', 'summary', 'kpi', 'month_trend', 'structure', 'duration',
-         'risk_analysis', 'repeat', 'root_cause', 'action'),
+         'risk_analysis', 'repeat', 'event_topics', 'root_cause', 'action'),
   notes_appendix=True,
   kpi=(
     Kpi('total', '工单总量'),
@@ -957,11 +981,23 @@ EVENT_YEARLY_SPEC = ReportSpec(
     Chart('accept_hist', '06_accept_hist', '验收时长区间分布', 6),
     Chart('accept_box', '08_accept_box', '验收时长分布（按事件级别）', 6),
     Chart('entry_lag_hist', '09_entry_lag_hist', '建单延迟分布（发生 → 建单）', 6, '62%'),
+    Chart('event_topics', '10_event_topics', '事件类别 Top10 单量（本年 vs 去年）', 9,
+          requires_key='event_topics'),
+    Chart('event_topics_sunburst', '10_event_topics_sunburst',
+          '事件专业与事件类别构成', 9, requires_key='event_topics'),
+    Chart('event_topics_level', '10_event_topics_level',
+          '事件类别 Top10 级别构成', 9, requires_key='event_topics'),
+    Chart('event_topics_cause', '10_event_topics_cause',
+          '事件类别 Top10 原因分析构成', 9, requires_key='event_topics'),
+    Chart('event_topics_result', '10_event_topics_result',
+          '事件类别 Top10 处理结果构成', 9, requires_key='event_topics'),
+    Chart('event_topics_park', '10_event_topics_park',
+          '各园区事件类别构成（全量事件详情）', 9, requires_key='event_topics'),
   ),
   level_label='事件级别', duration_label='验收时长',
   park_specialty_table=True,
   glossary=('P50', 'P90', 'P95', '分位', '同比', '超时率', '验收时长', '长期反复'),
-  data_notes=_EVENT_YEARLY_NOTES + (_EVENT_DCIM_NOTE,),
+  data_notes=_EVENT_YEARLY_NOTES + (_EVENT_DCIM_NOTE, _EVENT_TOPIC_NOTE),
   quality_rows=(
     ('timeout_rate', '验收超时率', '验收环节超出时限的工单占比'),
     ('reject_rate', '驳回率', '验收被驳回的工单占比'),
@@ -983,7 +1019,8 @@ EVENT_YEARLY_SPEC = ReportSpec(
     '**误报率 / 自愈率 / 准确率 / 漏报率**：源数据里没有误报、自愈、人工确认等标记，'
     '因此这些指标一律不提供（也不做推测）。',
     '**逐单详情与影响时长**：代表单按园区×专业去重抽样最多 20 条做根因解读；另对全部 '
-    '0–1 级重点单单独取详情，出处置过程表（正文 Top10、附录全量）。',
+    '0–1 级重点单单独取详情，出处置过程表（正文 Top10、附录全量）。'
+    '全量详情的原因/处理结果归类为按事件类别的关键词词面启发式（不做语义理解）。',
   ),
 )
 

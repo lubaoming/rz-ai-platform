@@ -413,6 +413,149 @@ def test_detail_targets_monthly_yearly_sample_weekly_keeps_order():
   assert yearly['detail_targets'] == ['T3', 'T1', 'T5', 'T6'], yearly['detail_targets']
 
 
+def _topic_fixture() -> pd.DataFrame:
+  """8 行事件名称：覆盖多个专业 + 其他兜底 + 空名称未标注。"""
+  df = _fixture()
+  df['projectName'] = ['冷通道温度过高', '冷通道温度过高', '冷通道温度过低',
+                       '蓄电池单体电压偏低', 'UPS输出中断', '无法归类的怪名字', '', '消防主机火警']
+  return df
+
+
+def test_event_topic_classification_samples():
+  """事件名称 →（专业, 事件一级）关键词首命中：覆盖 7 专业 + 顺序不误归类 + 兜底。"""
+  from service.scheduled_task.report.common import event_topic_of
+  samples = [
+    ('柴油发电机组启动失败', ('供配电', '柴油发电机组')),
+    ('柴发市电中断停机', ('供配电', '柴油发电机组')),
+    ('蓄电池单体电压偏低', ('供配电', '蓄电池')),
+    ('电池内阻异常告警', ('供配电', '蓄电池')),
+    ('UPS输出中断', ('供配电', '不间断电源')),
+    ('ups故障切换失败', ('供配电', '不间断电源')),
+    ('STS旁路异常', ('供配电', '不间断电源')),
+    ('变压器温度过高', ('供配电', '变压器')),
+    ('市电中断告警', ('供配电', '市政供电')),
+    ('列头柜A相电流过高', ('供配电', '列头柜')),
+    ('CDU泵故障', ('制冷', '冷板液冷')),
+    ('浸没式液冷异常', ('制冷', '浸没液冷')),
+    ('氟泵一体机故障', ('制冷', '氟泵一体机')),
+    ('氟泵多联机组故障', ('制冷', '氟泵多联（相变冷却）')),
+    ('恒湿机加湿异常', ('制冷', '恒湿机')),
+    ('冷冻水出水温度高', ('制冷', '冷源（水冷系统）')),
+    ('冷却塔风扇故障', ('制冷', '冷源（水冷系统）')),
+    ('精密空调压缩机故障', ('制冷', '末端精密空调')),
+    ('风墙送风温度异常', ('制冷', '末端精密空调')),
+    ('PDU支路电流过低', ('供配电', 'PDU')),
+    ('机柜A路掉电', ('供配电', 'PDU')),
+    ('10KV配电柜故障', ('供配电', '中压配电')),
+    ('低压配电柜跳闸', ('供配电', '低压配电')),
+    ('ATS切换失败', ('供配电', '低压配电')),
+    ('冷通道温度过高', ('温湿度', '冷通道温湿度传感器')),
+    ('B1M2-4F湿度偏低', ('温湿度', '冷通道温湿度传感器')),
+    ('市政供水停水', ('制冷', '市政供水')),
+    ('视频监控平台掉线', ('智能化', '本地监控')),
+    ('DCIM采集异常', ('智能化', '本地监控')),
+    ('消防主机火警', ('消防', '消防')),
+    ('烟感报警', ('消防', '消防')),
+    ('机房漏水', ('建筑物', '建筑环境')),
+    ('门禁故障', ('建筑物', '建筑环境')),
+    ('电梯困人', ('其他', '电梯困人')),
+    ('人员入侵告警', ('其他', '人员入侵')),
+    ('未知事件XYZ', ('其他', '其他')),
+    ('', ('未标注', '未标注')),
+    ('   ', ('未标注', '未标注')),
+  ]
+  for name, want in samples:
+    got = event_topic_of(name)
+    assert got == want, (name, got, want)
+  # 顺序防误归类：蓄电池 / 列头柜 / 冷源 都要抢在更宽的关键词之前
+  assert event_topic_of('蓄电池室温度过高')[1] == '蓄电池'
+  assert event_topic_of('列头柜支路电流过高')[1] == '列头柜'
+  assert event_topic_of('冷源冷冻水温度高')[1] == '冷源（水冷系统）'
+  assert event_topic_of('冷通道温度过高')[1] == '冷通道温湿度传感器'
+
+
+def test_event_topics_stats_structure():
+  """月/年度写 `stats['event_topics']`（专业 7 类 + 事件一级 + 其他/未标注 + 园区回退），周报无该键。"""
+  from service.scheduled_task.report.common import EVENT_TOPIC_GROUPS, EVENT_TOPIC_RULES
+  df = _topic_fixture()
+  weekly = compute_stats(df, pd.DataFrame(), _WINDOW)
+  assert 'event_topics' not in weekly, '周报不写 event_topics 键'
+  monthly = compute_stats(df, pd.DataFrame(), dict(
+    _WINDOW, period='monthly', scope='全国各园区'))
+  et = monthly['event_topics']
+  assert et['total'] == 8 and et['prev_total'] == 0, et
+  assert (et['classified'], et['other_n'], et['unclassified']) == (6, 1, 1), et
+  assert et['cov_pct'] == 75.0, et['cov_pct']
+  assert [g['name'] for g in et['groups']] == list(EVENT_TOPIC_GROUPS) + ['未标注'], et['groups']
+  by_type = {t['name']: t for t in et['types']}
+  top = by_type['冷通道温湿度传感器']
+  assert (top['group'], top['count'], top['share']) == ('温湿度', 3, 37.5), top
+  assert top['prev_count'] is None and top['delta_count'] is None and top['delta_pp'] is None, top
+  assert top['levels'] == {'1级': 1, '2级': 2}, top['levels']
+  assert top['top_names'] == [['冷通道温度过高', 2], ['冷通道温度过低', 1]], top['top_names']
+  assert by_type['蓄电池']['count'] == 1 and by_type['不间断电源']['count'] == 1
+  assert by_type['消防']['group'] == '消防' and by_type['其他']['group'] == '其他'
+  assert by_type['未标注']['count'] == 1 and by_type['未标注']['share'] == 12.5
+  assert et['other_top_names'] == [['无法归类的怪名字', 1]], et['other_top_names']
+  assert et['unclassified_top_names'] == [['（空事件名称）', 1]], et['unclassified_top_names']
+  g_wh = next(g for g in et['groups'] if g['name'] == '温湿度')
+  assert g_wh['count'] == 3 and g_wh['top_types'] == [['冷通道温湿度传感器', 3]], g_wh
+  assert g_wh['parks'][0] == ['A园区', 3], g_wh['parks']     # 三条冷通道单都在 A园区
+  assert g_wh['dcs'] == [['A分部', 3]], g_wh['dcs']
+  # 有上一期 → prev_count / delta 有真值
+  y = compute_stats(df, df, {'period': 'yearly', 'scope': '全国各园区',
+                             'cur': ('2026-01-01', '2026-12-31'),
+                             'prev': ('2025-01-01', '2025-12-31')})
+  yt = next(t for t in y['event_topics']['types'] if t['name'] == '冷通道温湿度传感器')
+  assert yt['prev_count'] == 3 and yt['delta_count'] == 0 and yt['delta_pp'] == 0.0, yt
+  # 单园区无 companyName → 园区回退 window scope
+  nopark = df.drop(columns=['companyName'])
+  single = compute_stats(nopark, pd.DataFrame(), dict(
+    _WINDOW, period='monthly', scope='廊坊园区'))
+  gs = next(g for g in single['event_topics']['groups'] if g['name'] == '温湿度')
+  assert gs['parks'][0] == ['廊坊园区', 3], gs['parks']
+  # 规则表覆盖 7 个专业
+  assert {g for _, g, _ in EVENT_TOPIC_RULES} == set(EVENT_TOPIC_GROUPS) - {'其他'} | {'其他'}
+  assert all(callable(f) for f in (compute_stats,))
+
+
+def test_event_topic_rules_coverage_on_local_data():
+  """本地有 2026 年度真实数据集时核对归「其他」占比 ≤2%（无数据自动跳过）。"""
+  import os
+  from service.scheduled_task.report.common import event_topic_of
+  path = 'data/analysis/rz-agent-sched-local-yearly-2026/event-report-0713a56c/data.csv'
+  if not os.path.exists(path):
+    return
+  df = pd.read_csv(path)
+  if 'projectName' not in df.columns or not len(df):
+    return
+  names = [str(x or '').strip() for x in df['projectName'].tolist()]
+  other = sum(1 for n in names if event_topic_of(n)[1] == '其他')
+  pct = other / len(names) * 100
+  assert pct <= 2.0, f'归「其他」{other}/{len(names)}（{pct:.1f}%）超过 2%'
+
+
+def test_event_topic_charts_outputs():
+  """本地有年度数据集时：draw_charts 产出旭日图与级别构成图（无数据自动跳过）。"""
+  import asyncio
+  import shutil
+  import tempfile
+  from pathlib import Path
+  src = Path('data/analysis/rz-agent-sched-local-yearly-2026/event-report-0713a56c')
+  if not ((src / 'data.csv').is_file() and (src / 'window.json').is_file()):
+    return
+  from service.scheduled_task.report.render import run_compute
+  report_dir = Path(__file__).resolve().parents[1]
+  with tempfile.TemporaryDirectory(prefix='rz-charts-') as tmp:
+    tmp = Path(tmp)
+    for name in ('data.csv', 'prev.csv', 'window.json'):
+      if (src / name).is_file():
+        shutil.copy(src / name, tmp / name)
+    asyncio.run(run_compute(tmp, report_dir / 'event_compute.py'))
+    for fig in ('10_event_topics_sunburst', '10_event_topics_level'):
+      assert (tmp / 'charts' / f'{fig}.png').is_file(), f'缺少 {fig}.png'
+
+
 def main() -> int:
   """无框架跑法：逐个跑测试函数，打印结果并返回退出码。"""
   tests = [(n, f) for n, f in sorted(globals().items())

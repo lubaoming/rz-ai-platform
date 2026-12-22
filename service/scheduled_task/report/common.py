@@ -10,6 +10,7 @@ compute 模块（`event_compute` / `breakdown_compute`）本进程 import 时靠
 """
 
 import ast
+import math
 
 import pandas as pd
 
@@ -1056,6 +1057,116 @@ def _stacked_barh(ax, rows: list, cols: list, matrix: list, colors: list,
   _legend_below(ax, ncol=ncol)
 
 
+# 旭日图配色（专业 → 色相，确定性；未登记专业按 `_SUNBURST_FALLBACK` 轮取）
+_SUNBURST_GROUP_COLORS = {
+  '供配电': '#2d7fb9', '制冷': '#2a9d6e', '智能化': '#7b5ea7',
+  '消防': '#CB2920', '温湿度': '#d98c2a', '建筑物': '#8c6d4b',
+  '其他': '#8a97a6', '未标注': '#c3ccd6',
+}
+_SUNBURST_FALLBACK = ('#2d7fb9', '#2a9d6e', '#7b5ea7', '#CB2920', '#d98c2a',
+                      '#8c6d4b', '#8a97a6')
+# 内环专业名放环内所需的扇区张开阈值（面积占比 / 角度）；小于者走外侧引导线
+_SUNBURST_INNER_FRAC = 0.06
+_SUNBURST_INNER_DEG = 14.0
+# 引导线标签的纵向最小间距与可用半高（数据坐标）
+_SUNBURST_LABEL_GAP = 0.135
+_SUNBURST_YMAX = 1.62
+
+
+def _sunburst(ax, sectors: list) -> None:
+  """旭日图：内环＝专业、外环＝全部事件类别（**扇区标名、不写数值**）。
+
+  `sectors = [{'name': 专业, 'children': [{'name': 类别, 'value': n}]}]`。
+  外环用同色系由深到浅区分同类内的各个类别。内环大扇区把专业名写在环内；
+  小扇区（及外环全部类别）走左右两侧引导线，按 y 方向做最小间距避让防重叠。
+  例外自 2026-12-22 用户指定（该类图允许扇区写名称）。
+  """
+  items = []
+  for idx, sec in enumerate(sectors or []):
+    kids = [k for k in (sec.get('children') or []) if float(k.get('value') or 0) > 0]
+    total = sum(float(k.get('value') or 0) for k in kids)
+    if total <= 0:
+      continue
+    name = str(sec.get('name') or '')
+    color = (_SUNBURST_GROUP_COLORS.get(name)
+             or _SUNBURST_FALLBACK[idx % len(_SUNBURST_FALLBACK)])
+    items.append({'name': name, 'color': color, 'children': kids, 'total': total})
+  if not items:
+    return
+  grand = sum(it['total'] for it in items)
+  inn_wedges, _ = ax.pie(
+      [it['total'] for it in items], radius=0.98, startangle=90, counterclock=False,
+      colors=[it['color'] for it in items],
+      wedgeprops={'width': 0.40, 'edgecolor': 'white', 'linewidth': 1.0})
+  outer_vals, outer_cols, outer_meta = [], [], []
+  for it in items:
+    kids = sorted(it['children'], key=lambda k: -float(k.get('value') or 0))
+    m = len(kids)
+    for k, kid in enumerate(kids):
+      t = 0.10 if m == 1 else 0.10 + 0.48 * k / (m - 1)
+      outer_vals.append(float(kid.get('value') or 0))
+      outer_cols.append(_hex_lerp(it['color'], '#ffffff', t))
+      outer_meta.append((str(kid.get('name') or ''), it['name'], it['color']))
+  out_wedges, _ = ax.pie(
+      outer_vals, radius=1.48, startangle=90, counterclock=False, colors=outer_cols,
+      wedgeprops={'width': 0.46, 'edgecolor': 'white', 'linewidth': 1.0})
+  ax.set_aspect('equal')
+  ax.set_xticks([])
+  ax.set_yticks([])
+  ax.grid(False)
+  labels = []
+
+  def _mid(w):
+    return math.radians((w.theta1 + w.theta2) / 2.0)
+
+  for it, w in zip(items, inn_wedges):
+    span = abs(w.theta2 - w.theta1)
+    frac = it['total'] / grand if grand else 0
+    ang = _mid(w)
+    if span >= _SUNBURST_INNER_DEG or frac >= _SUNBURST_INNER_FRAC:
+      ax.text(0.78 * math.cos(ang), 0.78 * math.sin(ang), it['name'], ha='center',
+              va='center', fontsize=10 if span >= 40 else 8.5, fontweight='bold',
+              color='white', zorder=5)
+    elif not (len(it['children']) == 1
+              and str(it['children'][0].get('name') or '') == it['name']):
+      labels.append({'text': it['name'], 'angle': ang, 'r': 0.99,
+                     'side': 1 if math.cos(ang) >= 0 else -1,
+                     'color': _hex_lerp(it['color'], '#1f2937', 0.25),
+                     'weight': 'bold', 'size': 8.5})
+  for (text, _group, gcolor), w in zip(outer_meta, out_wedges):
+    ang = _mid(w)
+    labels.append({'text': text, 'angle': ang, 'r': 1.50,
+                   'side': 1 if math.cos(ang) >= 0 else -1,
+                   'color': _hex_lerp(gcolor, '#1f2937', 0.35),
+                   'weight': 'normal', 'size': 8})
+  for side in (1, -1):
+    group = [lb for lb in labels if lb['side'] == side]
+    if not group:
+      continue
+    group.sort(key=lambda lb: lb['r'] * math.sin(lb['angle']))
+    ys = [lb['r'] * math.sin(lb['angle']) for lb in group]
+    for i in range(1, len(ys)):
+      if ys[i] - ys[i - 1] < _SUNBURST_LABEL_GAP:
+        ys[i] = ys[i - 1] + _SUNBURST_LABEL_GAP
+    if ys[-1] > _SUNBURST_YMAX:
+      ys[-1] = _SUNBURST_YMAX
+      for i in range(len(ys) - 2, -1, -1):
+        ys[i] = min(ys[i], ys[i + 1] - _SUNBURST_LABEL_GAP)
+    if ys[0] < -_SUNBURST_YMAX:
+      ys[0] = -_SUNBURST_YMAX
+      for i in range(1, len(ys)):
+        ys[i] = max(ys[i], ys[i - 1] + _SUNBURST_LABEL_GAP)
+    for lb, y in zip(group, ys):
+      x0, y0 = lb['r'] * math.cos(lb['angle']), lb['r'] * math.sin(lb['angle'])
+      elbow_x, text_x = side * 1.58, side * 1.68
+      ax.plot([x0, elbow_x, text_x], [y0, y, y], color='#9fb0c2', linewidth=0.8, zorder=1)
+      ax.text(text_x + side * 0.02, y, lb['text'], ha='left' if side > 0 else 'right',
+              va='center', fontsize=lb['size'], color=lb['color'],
+              fontweight=lb['weight'], zorder=6)
+  ax.set_xlim(-1.6, 1.6)
+  ax.set_ylim(-1.72, 1.72)
+
+
 def _matrix_counts(row_vals, col_vals, row_labels: list,
                    col_labels: list) -> list[list[int]]:
   """两个分类序列 → 按给定标签顺序的计数矩阵；不在标签集内的组合忽略（缺省为 0）。"""
@@ -1746,3 +1857,67 @@ def _draw_mix_comp(rows, cols, pct, colors, name, plt, rz_save, ncol=None,
   _composition_barh(ax, rows, cols, pct, colors,
                     ncol=ncol or min(max(len(cols), 2), 4), labels=enhance)
   _emit(fig, name, plt, rz_save)
+
+
+# --- 事件主题归类（参照《润泽科技-廊坊-AX-事件等级表》V4.2 的专业 / 事件一级） ---------------
+# 确定性关键词首命中，不用模型；顺序防误归类（如蓄电池在 UPS/低压前、市政供电在中压前、
+# 冷源在精密空调前）。名称空 → ('未标注','未标注')，全不命中 → ('其他','其他')。
+EVENT_TOPIC_GROUPS = ('供配电', '制冷', '智能化', '消防', '温湿度', '建筑物', '其他')
+
+EVENT_TOPIC_RULES = (
+    ('柴油发电机组', '供配电', ('柴油', '柴发', '发电机组', '发电机', 'emcp', '油罐', '油箱', '漏油')),
+    ('蓄电池', '供配电', ('蓄电池', '电池组', '电池内阻', '电池电压', '电池温度', '电池环境温度',
+                         '电池开关柜', '电池通讯', '电池巡检', '电池放电', '电池供电', '电池断路器',
+                         '电池采集', '电池故障', '内阻', '均差值', '充放电', '节温度', '氢气', 'ubsc')),
+    ('不间断电源', '供配电', ('ups', '不间断电源', 'sts', '旁路', '逆变器', 'mcu', '辅助电源',
+                             '功率模块', 'upm')),
+    ('变压器', '供配电', ('变压器',)),
+    ('市政供电', '供配电', ('市电', '市政供电', '外部供电', '停电', '线路', '变电站')),
+    ('列头柜', '供配电', ('列头柜',)),
+    ('冷板液冷', '制冷', ('cdu', '冷板')),
+    ('浸没液冷', '制冷', ('浸没',)),
+    ('氟泵一体机', '制冷', ('一体机',)),
+    ('氟泵多联（相变冷却）', '制冷', ('氟泵', '多联', '相变')),
+    ('恒湿机', '制冷', ('恒湿', '加湿器', '除湿')),
+    ('冷源（水冷系统）', '制冷', ('冷源', '冷机', '冷水机组', '冷却塔', '冷塔', '制冷单元',
+                                 '冷冻', '冷站', '冷却泵', '一次泵', '二次泵', '定压补水',
+                                 '冷却补水', '补水泵', '水泵', '水表', '液位', '板换', '蓄冷',
+                                 '冷却回水', '冷却水', '一次侧', '二次侧', '回水', '出水温度',
+                                 '冷却', '泵', '总供水', '总管', '阀门', '流量')),
+    ('末端精密空调', '制冷', ('精密空调', '空调', '风墙', '送风', '回风', '风冷', 'crac', 'crah')),
+    ('PDU', '供配电', ('pdu', '机柜电流', '机柜功率', '机柜支路', '机柜单路掉电', '机柜双路掉电',
+                       '机柜掉电', '服务器电源丢失', '机柜超过半数', '机柜a路', '机柜b路',
+                       '机柜a相', '机柜b相', '机柜c相', '电流归零', '电流过低', '支路电流',
+                       '满载百分比', '负载过高', '电源输出')),
+    ('中压配电', '供配电', ('中压', '高压', '10kv配电', '10kv高压')),
+    ('低压配电', '供配电', ('低压', '配电柜', '直流屏', '开关断开', '主进开关', '熔丝', '断路器',
+                            '空开', '跳闸', '分闸', '一次测量', '相电压', '线电压', '进线柜',
+                            '出线柜', '受电柜', '馈线柜', 'ats', '过流')),
+    ('冷通道温湿度传感器', '温湿度', ('冷通道', '热通道', '温湿度', '温度过高', '温度过低',
+                                     '温度高', '温度低', '湿度过高', '湿度过低', '湿度高', '湿度低',
+                                     '单点高温', '多点高温', '单点温度', '多点温度', '温度点',
+                                     '湿度点', '温升过快', '进风口', '环境温度', '环境湿度',
+                                     '高温', '低温', '温度', '湿度')),
+    ('市政供水', '制冷', ('市政供水', '市政', '无负压', '停水', '自来水')),
+    ('本地监控', '智能化', ('嵌入式', '视频监控', '监控', 'dcim', '平台掉线', '动环', '采集',
+                           '通讯状态', '通讯中断', 'ba掉线', 'ba系统', '磁盘阵列')),
+    ('消防', '消防', ('消防', '烟感', '火警', '喷淋')),
+    ('建筑环境', '建筑物', ('漏水', '溢水', '渗水', '积水', '浸水', '水浸', '建筑', '门禁',
+                           '门磁', '墙体', '地板')),
+    ('电梯困人', '其他', ('电梯',)),
+    ('人员入侵', '其他', ('入侵',)),
+)
+
+
+def event_topic_of(name):
+  """事件名称 → (专业, 事件一级)，确定性关键词首命中。
+
+  名称空 → ('未标注','未标注')；全不命中 → ('其他','其他')（不隐藏，报告展示覆盖率）。
+  """
+  s = str(name or '').strip().lower()
+  if not s:
+    return ('未标注', '未标注')
+  for topic, group, keywords in EVENT_TOPIC_RULES:
+    if any(k in s for k in keywords):
+      return (group, topic)
+  return ('其他', '其他')

@@ -691,6 +691,123 @@ def test_year_repeat_facts_and_weekly_unchanged():
   assert build_facts(weekly, EVENT_SPEC, 'repeat') == []
 
 
+def test_event_topic_facts_groups_types_and_details():
+  """事件分类归类章：专业 / 事件类别 / 按类别对比原因与结果 / 三块建议事实（年度措辞转换）。"""
+  groups = [
+    {'name': '供配电', 'count': 60, 'share': 60.0, 'prev_count': 50,
+     'delta_count': 10, 'delta_pp': 12.5,
+     'levels': {'2级': 40, '3级': 20}, 'parks': [['A园区', 30]],
+     'dcs': [['A1分部', 20]], 'top_types': [['蓄电池', 30]]},
+    {'name': '制冷', 'count': 35, 'share': 35.0, 'prev_count': None,
+     'delta_count': None, 'delta_pp': None,
+     'levels': {'3级': 35}, 'parks': [], 'dcs': [], 'top_types': []},
+  ]
+  types = [
+    {'name': '蓄电池', 'group': '供配电', 'count': 30, 'share': 30.0,
+     'prev_count': 25, 'delta_count': 5, 'delta_pp': 3.5,
+     'levels': {'2级': 20, '3级': 10}, 'top_names': [['蓄电池电压低', 12]]},
+  ]
+  stats = {'event_topics': {
+    'total': 100, 'prev_total': 80, 'classified': 95, 'other_n': 4,
+    'unclassified': 1, 'cov_pct': 95.0, 'groups': groups, 'types': types,
+    'unclassified_top_names': [], 'other_top_names': [['无标题', 3]],
+  }}
+  details = {'event_topics': {
+    'available': True, 'n_details': 90, 'failed_n': 2,
+    'cause': {'items': [{'name': '环境/温湿度', 'count': 40, 'share': 50.0}],
+              '总数': 90, '未标注': 4, '可归类': 80, '未归类': 6,
+              '未归类占比': 7.0, '未归类样例': [{'text': '不明原因', 'count': 2}]},
+    'result': {'items': [{'name': '已恢复/解除', 'count': 60, 'share': 75.0}],
+               '总数': 90, '未标注': 2, '可归类': 78, '未归类': 10,
+               '未归类占比': 11.4, '未归类样例': []},
+    'scope_top': {'items': [{'name': 'A1机房', 'count': 20, 'share': 40.0}],
+                  'n_with_scope': 50, 'n_tokens': 50},
+    'desc': {'filled': 85, 'total': 90, 'fill_pct': 94.4, 'avg_len': 32.5},
+    'topic_text': [{
+      'name': '冷通道温湿度传感器', 'group': '温湿度', 'n': 30, 'total_count': 35,
+      'causes': [{'name': '环境/温湿度', 'count': 25, 'share': 83.3}],
+      'results': [{'name': '已恢复/解除', 'count': 20, 'share': 66.7}],
+      'causes_rest': 2, 'results_rest': 1,
+      'cause_unclassified': 3, 'cause_unclassified_pct': 10.0,
+      'result_unclassified': 4, 'result_unclassified_pct': 13.3,
+      'high_level': {'n': 2, 'pct': 6.7},
+      'parks': [{'name': '廊坊园区', 'count': 18, 'share': 60.0}],
+      'advice': ['主因「环境/温湿度」占 83.3%，建议核查空调与温湿度阈值联动'],
+      'case': {'编号': 'T-1', '事件名称': '冷通道温度过高', '级别': '2级',
+               '园区': '廊坊园区', '原因摘要': '环境温度过高', '结果摘要': '已恢复'},
+    }],
+    'parks': [{
+      'name': '廊坊园区', 'n': 50, 'share': 55.6,
+      'type_mix': {'items': [{'name': '冷通道温湿度传感器', 'count': 25, 'share': 50.0}],
+                   'rest_n': 25},
+      'causes': [{'name': '环境/温湿度', 'count': 30, 'share': 60.0}],
+      'results': [{'name': '已恢复/解除', 'count': 25, 'share': 50.0}],
+      'high_level': {'n': 5, 'pct': 10.0},
+      'cause_unclassified_pct': 8.0, 'result_unclassified_pct': 0.0,
+      'top_diff': {'name': '冷通道温湿度传感器', 'pp': 12.5},
+      'advice': ['主导类别「冷通道温湿度传感器」占 50%，建议空调专项排查'],
+    }],
+    'overall': {
+      'analysis': ['主类别 Top3 占比 80%', '0–1 级 5 条（占 5.6%）'],
+      'advice': ['整体重心：优先治理温湿度类事件'],
+      'rule_advice': ['事件名称归「其他」4 条（占 4%），建议补充类别规则'],
+      'cause_unclassified_samples': [{'text': '原因不明', 'count': 2}],
+      'result_unclassified_samples': [{'text': '待观察', 'count': 1}],
+    },
+  }}
+  text = _assert_numbered(build_facts(stats, EVENT_YEARLY_SPEC, 'event_topics', details))
+  assert '事件分类归类（按专业 / 事件类别，全量 100 起）' in text, text
+  assert '覆盖 95 起（占 95%）' in text, text
+  assert '归「其他」4 起（无标题 3）' in text, text
+  assert '事件名称为空（未标注）1 起' in text, text
+  assert '事件等级表' not in text and '事件一级' not in text, text
+  mtext = _assert_numbered(build_facts(
+      stats, EVENT_MONTHLY_SPEC, 'event_topics', details))
+  assert '增加 20 起（上一期 80 起）' in mtext and '本期' in mtext, mtext
+  assert '本年' in text and '去年' in text and '上一期' not in text, text
+  assert ('专业「供配电」：本年 60 起（占 60%），去年 50 起（增加 10 起），'
+          '占比变化 +12.5 个百分点；主要级别 2级 40、3级 20；主要园区 A园区 30；'
+          '主要部门 A1分部 20；Top 事件类别 蓄电池 30') in text, text
+  assert '专业「制冷」：本年 35 起（占 35%），无去年数据；主要级别 3级 35' in text, text
+  assert ('事件类别「蓄电池」（供配电）：本年 30 起（占 30%），去年 25 起（增加 5 起），'
+          '占比变化 +3.5 个百分点；级别分布 2级 20、3级 10；高频事件名称 蓄电池电压低 12'
+          ) in text, text
+  assert '事件专业与事件类别构成（旭日图数据）：专业 供配电 60起（占 60%）' in text, text
+  assert '事件类别共 1 类：蓄电池（供配电）30起（占 30%）' in text, text
+  assert '事件类别 × 级别（Top10）：' in text, text
+  assert '事件类别「蓄电池」（供配电）级别分布：2级 20、3级 10' in text, text
+  assert '事件详情有效样本 90 条（另取数失败 2 条）' in text, text
+  assert '按事件类别对比原因与处理结果（Top10 事件类别，占比分母为该类别详情单数）' in text, text
+  assert ('事件类别「冷通道温湿度传感器」（温湿度，详情 30 条 / 全量 35 起）；'
+          '原因 Top5 环境/温湿度 25（占 83.3%）；结果 Top5 已恢复/解除 20（占 66.7%）；'
+          '原因未归类/未标注 3 条（占 10%）；结果未归类/未标注 4 条（占 13.3%）；'
+          '典型案例 T-1「冷通道温度过高」（2级，廊坊园区），'
+          '原因摘要：环境温度过高，结果摘要：已恢复') in text, text
+  assert ('事件类别针对性建议（平台按本章数据确定性规则触发）：\n'
+          '事件类别「冷通道温湿度传感器」：主因「环境/温湿度」占 83.3%') in text, text
+  assert ('园区针对性分析（按详情行归属园区）：\n'
+          '园区「廊坊园区」详情 50 条（占 55.6%）；Top 类别 冷通道温湿度传感器 25（占 50%）；'
+          '0–1 级 5 条（占 10%）；原因未归类 8%；结果未归类 0%；'
+          '高于整体最多的类别 冷通道温湿度传感器（高 12.5 个百分点）；'
+          '建议：主导类别「冷通道温湿度传感器」占 50%') in text, text
+  assert '整体分析：主类别 Top3 占比 80%；0–1 级 5 条（占 5.6%）' in text, text
+  assert '整体建议：整体重心：优先治理温湿度类事件' in text, text
+  assert '归类规则维护建议：事件名称归「其他」4 条（占 4%），建议补充类别规则' in text, text
+  assert '原因未归类高频样例：「原因不明」（2 次）' in text, text
+  assert '处理结果未归类高频样例：「待观察」（1 次）' in text, text
+
+  # 详情不可用：只出一句说明，仍保留主题归类事实
+  un = _assert_numbered(build_facts(
+      stats, EVENT_MONTHLY_SPEC, 'event_topics',
+      {'event_topics': {'available': False, 'failed_n': 3}}))
+  assert ('本期事件详情不可用，按事件类别的原因/结果对比与针对性分析不可用'
+          '（取数失败 3 条）') in un, un
+  assert '原因分析归类' not in un and '影响范围片段' not in un, un
+  # 无主题统计 → 零事实
+  assert build_facts({'window': {'period': 'yearly'}}, EVENT_YEARLY_SPEC,
+                     'event_topics', details) == []
+
+
 def main() -> int:
   """无框架跑法：逐个跑测试函数，打印结果并返回退出码。"""
   tests = [(n, f) for n, f in sorted(globals().items())

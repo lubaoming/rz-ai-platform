@@ -740,17 +740,48 @@ def test_yearly_spec_text_has_no_period_words():
     assert not hits, (ticket, hits)
 
 
+def test_event_monthly_spec_has_event_topics_chapter():
+  """事件月报新增「事件分类归类与处置汇总」章：15 章、repeat 之后、新图按 event_topics 门控。"""
+  sp = EVENT_MONTHLY_SPEC
+  assert len(sp.sections) == 15, sp.sections
+  assert sp.sections[10] == '事件分类归类与处置汇总', sp.sections[10]
+  assert sp.roles[9] == 'repeat' and sp.roles[10] == 'event_topics', sp.roles
+  chart = next(c for c in sp.charts if c.key == 'event_topics')
+  assert chart.section == 11 and chart.requires_key == 'event_topics', chart
+  assert '事件类别' in chart.title, chart.title
+  notes = '\n'.join(sp.data_notes)
+  assert '事件等级表' not in notes and '事件一级' not in notes, notes
+  assert '事件类别' in notes, notes
+  assert '事件等级表' not in '\n'.join(sp.unavailable), sp.unavailable
+  assert '按事件类别的关键词词面启发式' in sp.unavailable[2], sp.unavailable[2]
+  # 本章 6 张图都归第 11 章、按 event_topics 门控，标题不出现「事件一级」
+  et_charts = [c for c in sp.charts if c.key.startswith('event_topics')]
+  assert {c.key for c in et_charts} == {
+    'event_topics', 'event_topics_sunburst', 'event_topics_level',
+    'event_topics_cause', 'event_topics_result', 'event_topics_park'}, et_charts
+  for c in et_charts:
+    assert c.section == 11 and c.requires_key == 'event_topics', c
+    assert '事件一级' not in c.title, c.title
+  # 其余四类月/年度无此章
+  for ticket in ('breakdown', 'question', 'threshold'):
+    for period in ('monthly', 'yearly'):
+      other = get_report_spec(f'{ticket}__nationwide__{period}')
+      assert 'event_topics' not in other.roles, (ticket, period)
+      assert all(c.key != 'event_topics' for c in other.charts), (ticket, period)
+
+
 def test_event_yearly_spec_restructured():
-  """年度事件报告结构（2026-12-18 重构）：10 章 + 附录，导读/结构合并/风险前置。"""
+  """年度事件报告结构：11 章 + 附录，导读/结构合并/风险前置/事件分类归类。"""
   from service.scheduled_task.report.narrate import _BRIEFS
   sp = EVENT_YEARLY_SPEC
   assert sp.roles == ('guide', 'summary', 'kpi', 'month_trend', 'structure', 'duration',
-                      'risk_analysis', 'repeat', 'root_cause', 'action'), sp.roles
-  assert len(sp.sections) == 10, sp.sections
+                      'risk_analysis', 'repeat', 'event_topics', 'root_cause', 'action'), sp.roles
+  assert len(sp.sections) == 11, sp.sections
   assert 'notes' not in sp.roles and sp.notes_appendix is True
   assert '0–1 级' in sp.unavailable[2], sp.unavailable[2]
   assert sp.sections[4] == '工单多维结构分布' and sp.sections[6] == '风险识别与质量评估'
-  assert 'structure' in _BRIEFS and 'guide' not in _BRIEFS
+  assert sp.sections[8] == '事件分类归类与处置汇总', sp.sections[8]
+  assert 'structure' in _BRIEFS and 'guide' not in _BRIEFS and 'event_topics' in _BRIEFS
   assert {c.key: c.title for c in sp.charts}['dc_level'] == '部门事件级别热力图'
   # 章节重映射：评分卡归 kpi 章、趋势 4、结构 5（含热力图）、时效 6
   sec = {c.key: c.section for c in sp.charts}
@@ -759,12 +790,26 @@ def test_event_yearly_spec_restructured():
     'mix_shift', 'level', 'level_duration', 'park', 'park_specialty', 'dc_level'}, sec
   assert {k for k, v in sec.items() if v == 6} == {
     'accept_hist', 'accept_box', 'entry_lag_hist'}, sec
+  # 本章 6 张图都归第 9 章、按 event_topics 门控，标题不出现「事件一级」
+  et_charts = [c for c in sp.charts if c.key.startswith('event_topics')]
+  assert {c.key for c in et_charts} == {
+    'event_topics', 'event_topics_sunburst', 'event_topics_level',
+    'event_topics_cause', 'event_topics_result', 'event_topics_park'}, et_charts
+  for c in et_charts:
+    assert c.section == 9 and c.requires_key == 'event_topics', c
+    assert '事件一级' not in c.title, c.title
+  yearly_notes = '\n'.join(sp.data_notes)
+  assert '事件等级表' not in yearly_notes and '事件一级' not in yearly_notes, yearly_notes
+  assert '按事件类别的关键词词面启发式' in sp.unavailable[2], sp.unavailable[2]
   # 其余周期 spec 不受影响
   for key in ('breakdown', 'question', 'threshold'):
     y = get_report_spec(f'{key}__nationwide__yearly')
     assert y.notes_appendix is False and 'guide' not in y.roles, key
   assert EVENT_MONTHLY_SPEC.notes_appendix is False
   assert 'mix_shift' in EVENT_MONTHLY_SPEC.roles, EVENT_MONTHLY_SPEC.roles
+  # 周报事件 spec 不带新章与新图
+  assert 'event_topics' not in EVENT_SPEC.roles, EVENT_SPEC.roles
+  assert all(c.key != 'event_topics' for c in EVENT_SPEC.charts), EVENT_SPEC.charts
 
   stats = {'total': 3, 'window': {'period': 'yearly', 'scope': '全国各园区',
                                   'cur': ['2026-01-01', '2026-12-31'],
@@ -775,13 +820,13 @@ def test_event_yearly_spec_restructured():
     {'风险项': '验收超时率', '本期表现': '30%', '口径': '口径', '等级': '中',
      '判据': '判据', '建议排查方向': '方向'}]}}
   html = build_html(stats, details, {}, sp, set())
-  # 目录 10 条编号 + 附录（末条无编号）
+  # 目录 11 条编号 + 附录（末条无编号）
   assert html.count('href="#sec-1"') == 1
-  assert html.count('href="#sec-') == 11, html.count('href="#sec-')
+  assert html.count('href="#sec-') == 12, html.count('href="#sec-')
   assert 'href="#sec-notes-appendix"' in html
-  assert html.index('href="#sec-10"') < html.index('href="#sec-notes-appendix"')
+  assert html.index('href="#sec-11"') < html.index('href="#sec-notes-appendix"')
   # 附录排在全部章节之后
-  assert html.index('id="sec-notes-appendix"') > html.index('id="sec-10"')
+  assert html.index('id="sec-notes-appendix"') > html.index('id="sec-11"')
   # 第 1 章导读两小节 + 不调 LLM 也要有内容
   ch1 = html[html.index('id="sec-1"'):html.index('id="sec-2"')]
   assert '1.1 报告范围与统计周期' in ch1 and '1.2 关键术语快速释义' in ch1, ch1
@@ -800,9 +845,9 @@ def test_event_yearly_spec_restructured():
   ch6 = html[html.index('id="sec-6"'):html.index('id="sec-7"')]
   assert '机房 × 事件级别' not in ch6, '热力图应移出处理时效章'
   assert '单个园区' in ch5, '无园区数据时给单园区说明'
-  # 第 7 章「第 10 章的改进项据此展开」按 roles 动态生成
+  # 第 7 章「第 11 章的改进项据此展开」按 roles 动态生成
   ch7 = html[html.index('id="sec-7"'):html.index('id="sec-8"')]
-  assert '第 10 章的改进项据此展开' in ch7, ch7[:400]
+  assert '第 11 章的改进项据此展开' in ch7, ch7[:400]
   # 附录不再重复术语说明
   app = html[html.index('id="sec-notes-appendix"'):]
   assert '术语说明' not in app

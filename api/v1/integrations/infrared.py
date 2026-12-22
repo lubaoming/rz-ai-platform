@@ -59,9 +59,8 @@ async def _save_uploads(job_id: str, files: list[UploadFile]) -> list[tuple[str,
 async def create_infrared_job(files: list[UploadFile] = File(default=[])):
   if not settings.INFRARED_QUALITY_ENABLED:
     raise IntegrationError('disabled', '红外质量检测未开启')
-  max_files = settings.INTEGRATION_API_INFRARED_MAX_FILES
-  if not files or len(files) > max_files:
-    raise IntegrationError('invalid_param', f'文件数量需为 1~{max_files} 张')
+  if not files:
+    raise IntegrationError('invalid_param', '至少上传 1 张图片')
   job_id = integration_jobs.new_job_id()
   saved = await _save_uploads(job_id, files)
   await integration_jobs.create_job(job_id, saved)

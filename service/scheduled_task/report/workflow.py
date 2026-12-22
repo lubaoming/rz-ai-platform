@@ -29,11 +29,11 @@ from models.scheduled_task import RunStatus
 from service.scheduled_task import repository as repo
 from service.scheduled_task.report.common import _delta_text
 from service.scheduled_task.report import (
-  alarm_decision, alarm_link, highlights, impact, overdue, risks)
+  alarm_decision, alarm_link, event_topics, highlights, impact, overdue, risks)
 from service.scheduled_task.report.narrate import narrate, summarize_details
 from service.scheduled_task.report.quality import assess_details
 from service.scheduled_task.report.render import (
-  build_html, draw_level_duration, render_pdf, run_compute,
+  build_html, draw_event_topic_charts, draw_level_duration, render_pdf, run_compute,
 )
 from service.scheduled_task.report.spec import NATIONWIDE_SCOPE_LABEL
 from service.scheduled_task.report_templates import (
@@ -326,6 +326,44 @@ async def run_report_workflow(task, spec, now=None, stats_hook=None) -> None:
           details['high_level'] = impact.analyze_high_level(hv_rows, spec)
         except Exception:  # noqa: BLE001 —— 重点单取数失败不能拖垮整份报告
           logger.warning('重点单详情取数失败，跳过重点单处置过程', exc_info=True)
+
+    # 事件月报/年度：全量详情文本聚合（按事件类别的原因/处理结果对比、园区与整体分析建议）。
+    # 独立取数、结果只挂 `details['event_topics']`，**不写进
+    # `details['rows']`**（代表单/重点单/影响时长/质检口径全部不变）。整段 fail-open。
+    if period in ('monthly', 'yearly') and spec.ticket == 'event':
+      try:
+        all_nos = list(dict.fromkeys(
+          str(r.get('ticketNo') or '').strip() for r in cur_recs
+          if str(r.get('ticketNo') or '').strip()))
+        if all_nos:
+          t_all = time.time()
+          all_det = await _with_retry(
+            '全量详情取数', lambda: fetch_row_details(
+              thread_id, dataset_id, all_nos, user_id=user_id, max_rows=len(all_nos)))
+          all_rows = (all_det or {}).get('rows') or []
+          all_failed = sum(1 for r in all_rows if r.get('error'))
+          logger.info('全量详情取数：请求 %d 条，成功 %d 条，失败 %d 条，耗时 %.1fs（period=%s）',
+                      len(all_nos), len(all_rows) - all_failed, all_failed,
+                      time.time() - t_all, period)
+          ep = {str(r.get('ticketNo') or '').strip(): str(r.get('companyName') or '').strip()
+                for r in cur_recs if str(r.get('ticketNo') or '').strip()}
+          if any(ep.values()):
+            for row in all_rows:
+              park = ep.get(str(row.get('ticketNo') or '').strip(), '')
+              if park:
+                row['park'] = park
+          details['event_topics'] = event_topics.analyze(all_rows, stats=stats, spec=spec)
+        else:
+          details['event_topics'] = event_topics.analyze([], stats=stats, spec=spec)
+      except Exception:  # noqa: BLE001 —— 全量详情聚合失败不拖垮整份报告
+        logger.warning('全量详情文本聚合失败，跳过事件分类归类详情', exc_info=True)
+        details['event_topics'] = event_topics.analyze([], stats=stats, spec=spec)
+
+    if (details.get('event_topics') or {}).get('available'):
+      try:
+        await draw_event_topic_charts(ds_dir, details['event_topics'])
+      except Exception as exc:  # noqa: BLE001 —— 出图失败不拖垮报告
+        logger.warning('事件类别原因/结果/园区图二次绘制失败：%s', exc)
 
     # 长文本归纳（第 10 章逐单表）：只对 spec 声明了 `detail_condense_fields` 的报告调用
     # （目前仅阈值单）—— 其余类型这一句直接返回 {}，不产生网络调用。

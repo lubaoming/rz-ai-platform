@@ -944,7 +944,6 @@ class Settings(BaseSettings):
   # ==================== 对外集成接口（/api/v1/integrations/） ====================
   INTEGRATION_API_ENABLED: bool = False
   INTEGRATION_API_KEYS: str = ''                # 逗号分隔；空 = 全部拒绝（fail-closed）
-  INTEGRATION_API_INFRARED_MAX_FILES: int = 50
   INTEGRATION_API_INFRARED_MAX_IMAGE_MB: int = 20
   INTEGRATION_API_INFRARED_QUEUE_TIMEOUT: int = 600      # 等单飞租约的最长秒数
   INTEGRATION_API_INFRARED_STALE_SECONDS: int = 1800     # 读侧判断任务中断

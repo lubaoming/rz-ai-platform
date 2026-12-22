@@ -587,6 +587,37 @@ def test_part_and_card_formats():
   assert_equal(card['status'], '已完成', '卡片结束 → 已完成')
 
 
+def test_dc_pinghu_m3m4_d2():
+  """平湖 M3M4 / D2 分部数据中心识别：工单号段、地点文本、part/card 头部地点。"""
+  # 工单号里的数据中心段：D2 原样、B1M3M4 归一为 M3M4
+  assert_equal(parse._dc_of('RZKJ-PH-D2-GPD-SJ-20261220-1', ''), 'D2', '工单号 D2 段')
+  assert_equal(parse._dc_of('RZKJ-PH-B1M3M4-GPD-SJ-20261010-1', ''), 'M3M4',
+               '工单号 B1M3M4 → M3M4')
+  # 地点文本（无工单号）：各种写法都取到正确数据中心，B1M3M4 不被截成 B1M3
+  for raw, code in (('平湖D2分部', 'D2'), ('平湖M3M4分部', 'M3M4'),
+                    ('平湖B1分部M3M4', 'M3M4'), ('平湖B1M3M4分部', 'M3M4')):
+    assert_equal(parse._dc_of('', raw), code, f'{raw} → {code}')
+  # 回归：既有映射与空串不变
+  for raw, code in (('Y楼', 'A1'), ('Z楼', 'A2'), ('W楼', 'M3M4'), ('D2楼', 'D2'),
+                    ('A1数据中心', 'A1'), ('', '')):
+    assert_equal(parse._dc_of('', raw), code, f'{raw} → {code}')
+
+  # card 形态：头部地点兜底（无工单号、无「变更地点」字段）
+  bar = parse.parse_message(
+    '【平湖D2分部】-变更通知-变更进展开始\n**变更名称**：D2-某变更\n'
+    '**计划开始时间**：2026-12-22 09:00\n', _T0, park='平湖')
+  assert bar is not None and bar['fmt'] == 'card', 'card 格式识别'
+  assert_equal(bar['dc'], 'D2', 'card 头部地点 平湖D2分部 → D2')
+  bm = parse.parse_message(
+    '【平湖M3M4分部】-变更通知-变更进展开始\n**变更名称**：M3M4-某变更\n'
+    '**计划开始时间**：2026-12-22 09:00\n', _T0, park='平湖')
+  assert_equal(bm['dc'], 'M3M4', 'card 头部地点 平湖M3M4分部 → M3M4')
+
+  # part 形态：头部地点 `平湖B1M3M4分部` → M3M4（不截成 B1M3）
+  pv = parse.parse_message('【平湖B1M3M4分部】-变更开始通知\n变更名称：Z\n', _T0, park='平湖')
+  assert_equal(pv['dc'], 'M3M4', 'part 头部地点 平湖B1M3M4分部 → M3M4')
+
+
 def test_plain_format():
   """plain（`【变更开始】<标题在括号外>`，惠州）：复用 bracket 解析，按工单号 + 计划窗口配对。"""
   start = parse.parse_message(_PLAIN_START, _T0, park='惠州')
@@ -1361,6 +1392,7 @@ def main():
   test_role_labels()
   test_repair_format()
   test_part_and_card_formats()
+  test_dc_pinghu_m3m4_d2()
   test_plain_format()
   test_only_interactive_counted()
   test_card_body_rebuild()

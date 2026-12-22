@@ -207,22 +207,54 @@ def test_save_uploads_validation_and_cleanup():
       settings.INTEGRATION_API_INFRARED_MAX_IMAGE_MB = orig_mb
 
 
-def test_infrared_requires_enabled_and_valid_count():
+def test_infrared_requires_enabled_and_nonempty():
   orig_enabled = settings.INFRARED_QUALITY_ENABLED
-  orig_max = settings.INTEGRATION_API_INFRARED_MAX_FILES
   try:
     settings.INFRARED_QUALITY_ENABLED = False
     resp = asyncio.run(infrared.create_infrared_job(files=[]))
     assert resp.status_code == 404 and _body(resp)['error']['code'] == 'disabled'
     settings.INFRARED_QUALITY_ENABLED = True
-    settings.INTEGRATION_API_INFRARED_MAX_FILES = 2
-    for files in ([], [1, 2, 3]):
-      resp = asyncio.run(infrared.create_infrared_job(files=files))
-      assert resp.status_code == 400
-      assert _body(resp)['error']['code'] == 'invalid_param'
+    resp = asyncio.run(infrared.create_infrared_job(files=[]))
+    assert resp.status_code == 400
+    assert _body(resp)['error'] == {
+      'code': 'invalid_param', 'message': '至少上传 1 张图片'}
   finally:
     settings.INFRARED_QUALITY_ENABLED = orig_enabled
-    settings.INTEGRATION_API_INFRARED_MAX_FILES = orig_max
+
+
+def test_infrared_accepts_many_files():
+  """不限上传张数：51 张照单接收（读入目录为临时目录，不落库不推理）。"""
+  orig_enabled = settings.INFRARED_QUALITY_ENABLED
+  orig_dir = settings.INFRARED_QUALITY_IMAGE_DIR
+  orig_create = integration_jobs.create_job
+  orig_schedule = integration_jobs.schedule
+  captured = {}
+
+  async def fake_create(job_id, files):
+    captured['job_id'] = job_id
+    captured['count'] = len(files)
+
+  with tempfile.TemporaryDirectory() as tmp:
+    settings.INFRARED_QUALITY_ENABLED = True
+    settings.INFRARED_QUALITY_IMAGE_DIR = tmp
+    integration_jobs.create_job = fake_create
+    integration_jobs.schedule = lambda job_id: None
+    try:
+      files = [
+        UploadFile(file=io.BytesIO(b'x'), filename=f'{i}.jpg',
+                   headers=Headers({'content-type': 'image/jpeg'}))
+        for i in range(51)
+      ]
+      resp = asyncio.run(infrared.create_infrared_job(files=files))
+      assert resp.status_code == 202
+      data = _body(resp)['data']
+      assert data['status'] == 'queued' and data['file_count'] == 51
+      assert captured == {'job_id': data['job_id'], 'count': 51}
+    finally:
+      settings.INFRARED_QUALITY_ENABLED = orig_enabled
+      settings.INFRARED_QUALITY_IMAGE_DIR = orig_dir
+      integration_jobs.create_job = orig_create
+      integration_jobs.schedule = orig_schedule
 
 
 def test_report_artifact_rewrite():

@@ -1478,6 +1478,388 @@ def _quality_block(quality: dict) -> str:
   return out
 
 
+def _et_delta(value) -> str:
+  """单量变化：无上一期（None）显式显示「—」——`_delta_text(None)` 会显示成「0」。"""
+  return '—' if value is None else _delta_text(value)
+
+
+def _et_pp(value) -> str:
+  """占比变化（百分点）：无上一期显示「—」，带正负号（+1.2 / -0.8 / 0）。"""
+  if value is None:
+    return '—'
+  v = float(value)
+  if abs(v) < 1e-9:
+    return '0'
+  text = str(int(v)) if v.is_integer() else f'{v:.1f}'
+  return f'+{text}' if v > 0 else text
+
+
+def _et_pairs(items, limit: int = 3) -> str:
+  """`[[名称, 数量], ...]` → `名称 数量` 顿号连接（空 → 「—」）。"""
+  shown = (items or [])[:limit]
+  return '、'.join(f'{n} {c}' for n, c in shown) or '—'
+
+
+def _et_levels(levels: dict, limit: int = 2) -> str:
+  """级别分布取单量前 N 个 → `3级 600` 顿号连接（空 → 「—」）。"""
+  rows = sorted((levels or {}).items(), key=lambda kv: (-int(kv[1]), kv[0]))[:limit]
+  return '、'.join(f'{k} {v}' for k, v in rows) or '—'
+
+
+def _et_chart_no(ctx: _Ctx, key: str) -> int:
+  """该图本次确实会渲染时返回图号，否则 0（图注随之不出）。"""
+  n = ctx.fig_no.get(key)
+  if not n or ctx.stats.get('charts_suppressed'):
+    return 0
+  chart = next((c for c in ctx.spec.charts if c.key == key), None)
+  if chart is None or chart.file not in ctx.existing:
+    return 0
+  return n
+
+
+def _event_topic_captions(ctx: _Ctx) -> dict:
+  """本章各图的确定性图注（0 LLM；单章预览无 narr 也能看到）。"""
+  et = ctx.stats.get('event_topics') or {}
+  det = (ctx.details or {}).get('event_topics') or {}
+  total = int(et.get('total') or 0)
+  types = [t for t in (et.get('types') or []) if int(t.get('count') or 0)]
+  groups = [g for g in (et.get('groups') or [])
+            if int(g.get('count') or 0) or g.get('prev_count')]
+  out = {'sunburst': '', 'topics': '', 'level': '', 'cause': '', 'result': '', 'park': ''}
+
+  def cap(ckey: str, okey: str, text: str) -> None:
+    n = _et_chart_no(ctx, ckey)
+    if n and text:
+      out[okey] = f'<p class="note">图 {n} {_e(_yt(ctx, text))}。</p>'
+
+  if total:
+    parts = []
+    g_top = sorted(groups, key=lambda g: (-int(g.get('count') or 0), g['name']))[:3]
+    if g_top:
+      parts.append('专业分布前三位为' + '、'.join(
+        f'{g["name"]}（{_pct_text(g.get("share"))}）' for g in g_top))
+    t_top = sorted(types, key=lambda t: (-int(t.get('count') or 0), t['name']))[:3]
+    if t_top:
+      parts.append(f'事件类别共 {len(types)} 类，前三位为' + '、'.join(
+        f'{t["name"]}（{_pct_text(t.get("share"))}）' for t in t_top))
+    other_n = int(et.get('other_n') or 0)
+    if other_n:
+      parts.append(f'归「其他」{other_n} 条')
+    unclassified = int(et.get('unclassified') or 0)
+    if unclassified:
+      parts.append(f'名称为空（未标注）{unclassified} 条')
+    cap('event_topics_sunburst', 'sunburst', '；'.join(parts))
+
+  top10 = types[:10]
+  if top10:
+    parts = ['本期单量前三位为' + '、'.join(
+      f'{t["name"]}（{_pct_text(t.get("share"))}）' for t in top10[:3])]
+    with_prev = [t for t in top10 if t.get('delta_count') is not None]
+    if with_prev:
+      up = max(with_prev, key=lambda t: (t['delta_count'], t['name']))
+      down = min(with_prev, key=lambda t: (t['delta_count'], t['name']))
+      if up['delta_count'] > 0:
+        parts.append(f'增量最大为{up["name"]}（{_et_delta(up["delta_count"])}）')
+      if down['delta_count'] < 0:
+        parts.append(f'减量最大为{down["name"]}（{_et_delta(down["delta_count"])}）')
+    cap('event_topics', 'topics', '；'.join(parts))
+
+  topic_text = det.get('topic_text') or []
+  if topic_text:
+    parts = []
+    hl = [t for t in topic_text if (t.get('high_level') or {}).get('n')]
+    if hl:
+      top_hl = max(hl, key=lambda t: (t['high_level']['pct'], t['n']))
+      parts.append(f'0–1 级占比最高的是{top_hl["name"]}'
+                   f'（{_pct_text(top_hl["high_level"]["pct"])}，'
+                   f'{top_hl["high_level"]["n"]} 单）')
+    by_name = {t['name']: t for t in types}
+    best = None
+    for t in topic_text:
+      lv = (by_name.get(t['name']) or {}).get('levels') or {}
+      s = sum(int(v) for v in lv.values())
+      if s <= 0:
+        continue
+      k, v = max(lv.items(), key=lambda kv: (int(kv[1]), kv[0]))
+      pct = _pct(int(v), s)
+      if best is None or pct > best[0]:
+        best = (pct, t['name'], k)
+    if best:
+      parts.append(f'级别最集中的是{best[1]}（{best[2]}占 {_pct_text(best[0])}）')
+    cap('event_topics_level', 'level', '；'.join(parts))
+
+    total_n = sum(int(t.get('n') or 0) for t in topic_text) or 0
+    for ckey, okey, field, unc_field, label in (
+        ('event_topics_cause', 'cause', 'causes', 'cause_unclassified', '原因'),
+        ('event_topics_result', 'result', 'results', 'result_unclassified', '结果')):
+      agg = {}
+      for t in topic_text:
+        for i in t.get(field) or []:
+          agg[i['name']] = agg.get(i['name'], 0) + int(i.get('count') or 0)
+      parts = []
+      if agg:
+        common_name, common_count = sorted(
+          agg.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        parts.append(f'跨类别最常见的{label}为{common_name}（合计 {common_count} 单）')
+        diff = []
+        for t in topic_text:
+          top = (t.get(field) or [{}])[0].get('name') if t.get(field) else None
+          if top and top != common_name:
+            diff.append((t['name'], top, t.get('n', 0)))
+        if diff:
+          diff.sort(key=lambda x: (-x[2], x[0]))
+          parts.append('差异较大的类别：' + '、'.join(
+            f'{n}（{c}）' for n, c, _ in diff[:3]))
+      if total_n:
+        unc = sum(int(t.get(unc_field) or 0) for t in topic_text)
+        parts.append(f'{label}未归类/未标注合计占 {_pct_text(_pct(unc, total_n))}')
+      cap(ckey, okey, '；'.join(parts))
+
+  parks = det.get('parks') or []
+  if parks:
+    parts = []
+    top_p = parks[0]
+    items = (top_p.get('type_mix') or {}).get('items') or []
+    s = f'详情单数最多的是{top_p["name"]}（{top_p["n"]} 单'
+    if items:
+      s += f'，Top 类别{items[0]["name"]}占 {_pct_text(items[0].get("share"))}'
+    parts.append(s + '）')
+    if len(parks) > 1:
+      parts.append(f'最少的是{parks[-1]["name"]}（{parks[-1]["n"]} 单）')
+    diffs = [p for p in parks if p.get('top_diff')]
+    if diffs:
+      best_p = max(diffs, key=lambda p: (p['top_diff']['pp'], p['name']))
+      parts.append(f'{best_p["name"]}的{best_p["top_diff"]["name"]}占比高于整体 '
+                   f'{_pp_text(best_p["top_diff"]["pp"]).lstrip("+")} 个百分点')
+    cap('event_topics_park', 'park', '；'.join(parts))
+  return out
+
+
+def _r_event_topics(ctx: _Ctx, no: int) -> str:
+  """「事件分类归类与处置汇总」（事件月报/年度，role `event_topics`）。
+
+  `stats['event_topics']` = 全量列表数据的主题归类（专业 7 类 / 事件类别，0 额外取数）；
+  `details['event_topics']` = 全量事件详情按事件类别的「原因 / 处理结果」对比 + 类别 / 园区 /
+  整体分析与维护建议（整体聚合统计仍在 `analyze` 返回里，只是不再展示）。两段都确定性、
+  0 LLM；详情取数失败只降级第 4/5 小节、不让整章消失。
+  """
+  et = ctx.stats.get('event_topics') or {}
+  total = int(et.get('total') or 0)
+  if not total:
+    return _yt(ctx, '<p class="note">本期无事件分类归类数据。</p>') + ctx.end(no)
+  groups = [g for g in (et.get('groups') or [])
+            if int(g.get('count') or 0) or g.get('prev_count')]
+  types = et.get('types') or []
+  top_types = [t for t in types if int(t.get('count') or 0)][:10]
+  caps = _event_topic_captions(ctx)
+
+  out = f'<h3>{no}.1 事件分类构成（专业 / 事件类别）</h3>'
+  out += ctx.chart(no, 'event_topics_sunburst') + caps['sunburst']
+  headers = [_yt(ctx, h) for h in (
+    '专业', '本期单量', '占比', '上期单量', '单量变化', '占比变化（百分点）',
+    '主要级别', '主要园区', '主要部门', 'Top 事件类别')]
+  rows = [[
+    g['name'], g['count'], _pct_text(g['share']),
+    '—' if g.get('prev_count') is None else g['prev_count'],
+    _et_delta(g.get('delta_count')), _et_pp(g.get('delta_pp')),
+    _et_levels(g.get('levels')), _et_pairs(g.get('parks')),
+    _et_pairs(g.get('dcs')), _et_pairs(g.get('top_types')),
+  ] for g in groups]
+  out += _table(headers, rows,
+                col_widths=['7%', '7%', '6%', '7%', '7%', '8%', '13%', '13%', '12%', '20%'],
+                table_style='table-layout:fixed;font-size:8.5pt')
+  cov_note = _yt(
+    ctx,
+    f'按「专业 / 事件类别」两级对事件名称做关键词确定性归类（首命中，未覆盖归「其他」）：'
+    f'归类覆盖 {int(et.get("classified") or 0)}/{total}（{_pct_text(et.get("cov_pct"))}）；'
+    f'归「其他」{int(et.get("other_n") or 0)} 条')
+  other_names = _et_pairs(et.get('other_top_names'))
+  if int(et.get('other_n') or 0) and other_names != '—':
+    cov_note += f'（{other_names}）'
+  unclassified = int(et.get('unclassified') or 0)
+  cov_note += f'；名称为空（未标注）{unclassified} 条。' if unclassified else '。'
+  out += f'<p class="note">{_e(cov_note)}</p>'
+
+  out += f'<h3>{no}.2 事件类别 Top10（全量单量）</h3>'
+  out += ctx.chart(no, 'event_topics') + caps['topics']
+  headers2 = [_yt(ctx, h) for h in (
+    '事件类别（专业）', '本期单量', '占比', '上期单量', '单量变化', '高频事件名称 Top3')]
+  rows2 = [[
+    f'{t["name"]}（{t.get("group") or "—"}）', t['count'], _pct_text(t['share']),
+    '—' if t.get('prev_count') is None else t['prev_count'],
+    _et_delta(t.get('delta_count')), _et_pairs(t.get('top_names')),
+  ] for t in top_types]
+  out += _table(headers2, rows2,
+                col_widths=['18%', '9%', '8%', '9%', '10%', '46%'],
+                table_style='table-layout:fixed;font-size:8.5pt')
+
+  cross_types = top_types[:10]
+  level_keys = []
+  for t in cross_types:
+    for k in (t.get('levels') or {}):
+      if k not in level_keys:
+        level_keys.append(k)
+  level_keys.sort(key=lambda k: (0, int(k[:-1]))
+                  if k.endswith('级') and k[:-1].isdigit() else (1, 0))
+  if cross_types and level_keys:
+    out += f'<h3>{no}.3 事件类别 Top10 × 级别</h3>'
+    out += ctx.chart(no, 'event_topics_level') + caps['level']
+    cross_rows = [[t['name']] + [int((t.get('levels') or {}).get(k, 0)) for k in level_keys]
+                  for t in cross_types]
+    out += _table(['事件类别'] + level_keys, cross_rows)
+
+  out += f'<h3>{no}.4 事件类别原因与处理结果对比（全量事件详情）</h3>'
+  det = (ctx.details or {}).get('event_topics') or {}
+  if not det.get('available'):
+    failed = int(det.get('failed_n') or 0)
+    extra = f'（取数失败 {failed} 条）' if failed else ''
+    out += _yt(ctx, f'<p class="note">本期未取得有效的事件详情{extra}，'
+                    '按事件类别的原因与处理结果对比暂缺。</p>')
+    return out + ctx.end(no)
+  n_det = int(det.get('n_details') or 0)
+  failed = int(det.get('failed_n') or 0)
+  out += _yt(ctx, f'<p class="note">基于 {n_det} 条有效事件详情（另取数失败 {failed} 条）：'
+                  '原因分析与处理结果按事件类别分别用关键词首命中归为单标签对比，'
+                  '占比分母为该类别详情单数，「未归类」含字段为空与文本无命中关键词，'
+                  '均为词面启发式、不做语义理解。</p>')
+  out += ctx.chart(no, 'event_topics_cause') + caps['cause']
+  out += ctx.chart(no, 'event_topics_result') + caps['result']
+  topic_text = det.get('topic_text') or []
+  if not topic_text:
+    out += '<p class="note">本期详情样本中无足够事件类别数据。</p>'
+    return out + ctx.end(no)
+
+  def _agg_lines(t: dict, field: str, unc_field: str, unc_pct_field: str):
+    lines = [f'{i["name"]} {i["count"]}（{_pct_text(i["share"])}）'
+             for i in (t.get(field) or [])]
+    unc = int(t.get(unc_field) or 0)
+    if unc:
+      lines.append(f'未归类 {unc}（{_pct_text(t.get(unc_pct_field))}）')
+    return lines or '—'
+
+  rows4 = []
+  for t in topic_text:
+    case = t.get('case') or {}
+    case_lines = []
+    if case:
+      case_lines.append(case.get('事件名称') or '—')
+      meta = ' · '.join(x for x in (
+        case.get('级别'), case.get('园区'), case.get('编号')) if x and x != '—')
+      if meta:
+        case_lines.append(meta)
+      if case.get('原因摘要'):
+        case_lines.append('原因：' + case['原因摘要'])
+      if case.get('结果摘要'):
+        case_lines.append('结果：' + case['结果摘要'])
+    rows4.append([
+      f'{t["name"]}（{t.get("group") or "—"}）',
+      t.get('n', 0),
+      _agg_lines(t, 'causes', 'cause_unclassified', 'cause_unclassified_pct'),
+      _agg_lines(t, 'results', 'result_unclassified', 'result_unclassified_pct'),
+      case_lines or '—',
+    ])
+  out += _table(['事件类别（专业）', '详情单数', '原因 Top5', '结果 Top5', '典型案例'],
+                rows4, col_widths=['13%', '6%', '23%', '23%', '35%'],
+                table_style='table-layout:fixed;font-size:8.5pt')
+  out += _yt(ctx, '<p class="note">「详情单数」为该事件类别在详情样本中的单数'
+                  '（全量单量见本章前表）；占比分母为该类别详情单数；「未归类」含字段为空与'
+                  '文本无命中关键词；典型案例取事件描述、原因分析与处理结果最完整的一条'
+                  '（摘要截断）。</p>')
+
+  parks = det.get('parks') or []
+  overall = det.get('overall') or {}
+  out += f'<h3>{no}.5 分析与维护建议</h3>'
+  out += _yt(ctx, '<p class="note">建议由平台按本章数据确定性规则触发（主因/主结果/级别/'
+                  '园区集中度/未归类占比），只作排查方向参考。</p>')
+  if topic_text:
+    out += f'<h3 class="hl-sub">{no}.5.1 事件类别针对性分析</h3>'
+    rows51 = []
+    for t in topic_text:
+      hl = t.get('high_level') or {}
+      hl_txt = ('—' if hl.get('pct') is None else (
+        f'{_pct_text(hl.get("pct"))}（{hl.get("n")} 单）' if hl.get('n')
+        else _pct_text(hl.get('pct'))))
+      tp = t.get('parks') or []
+      park_txt = f'{tp[0]["name"]}（{_pct_text(tp[0].get("share"))}）' if tp else '—'
+      unc_txt = (f'原因 {_pct_text(t.get("cause_unclassified_pct"))}／'
+                 f'结果 {_pct_text(t.get("result_unclassified_pct"))}')
+      rows51.append([
+        f'{t["name"]}（{t.get("group") or "—"}）',
+        t.get('n', 0),
+        hl_txt,
+        park_txt,
+        unc_txt,
+        '；'.join(t.get('advice') or []) or '—',
+      ])
+    out += _table(['事件类别（专业）', '详情单数', '0–1 级占比', '主要园区（占比）',
+                   '未归类占比', '针对性建议'],
+                  rows51, col_widths=['12%', '6%', '10%', '17%', '12%', '43%'],
+                  table_style='table-layout:fixed;font-size:8.5pt')
+  if parks:
+    out += f'<h3 class="hl-sub">{no}.5.2 园区针对性分析与建议</h3>'
+    out += ctx.chart(no, 'event_topics_park') + caps['park']
+    rows52 = []
+    for p in parks[:10]:
+      hl = p.get('high_level') or {}
+      hl_txt = ('—' if hl.get('pct') is None else (
+        f'{_pct_text(hl.get("pct"))}（{hl.get("n")} 单）' if hl.get('n')
+        else _pct_text(hl.get('pct'))))
+      items = (p.get('type_mix') or {}).get('items') or []
+      top_txt = (f'{items[0]["name"]}（{_pct_text(items[0].get("share"))}）'
+                 if items else '—')
+      unc_txt = (f'原因 {_pct_text(p.get("cause_unclassified_pct"))}／'
+                 f'结果 {_pct_text(p.get("result_unclassified_pct"))}')
+      rows52.append([
+        p['name'], p['n'], top_txt, hl_txt, unc_txt,
+        '；'.join(p.get('advice') or []) or '—',
+      ])
+    out += _table(['园区', '详情单数', 'Top 类别（占比）', '0–1 级占比',
+                   '未归类占比', '针对性建议'],
+                  rows52, col_widths=['12%', '6%', '14%', '10%', '12%', '46%'],
+                  table_style='table-layout:fixed;font-size:8.5pt')
+    out += _yt(ctx, '<p class="note">园区按事件详情行归属（列表 companyName 映射），'
+                    '未取到详情的单不计入本小节；列出详情单数前 10 个园区。</p>')
+  if overall:
+    out += f'<h3 class="hl-sub">{no}.5.3 整体分析与维护建议</h3>'
+    analysis = overall.get('analysis') or []
+    if analysis:
+      out += '<p class="sum-head">整体结构分析</p>'
+      out += _bullets([_yt(ctx, s) for s in analysis])
+    cause = det.get('cause') or {}
+    result = det.get('result') or {}
+    rule_advice = list(overall.get('rule_advice') or [])[:3]
+    while len(rule_advice) < 3:
+      rule_advice.append('')
+
+    def _samples(agg: dict) -> str:
+      items = agg.get('未归类样例') or []
+      return '、'.join(f'{s["text"]}（{s["count"]}）' for s in items[:5]) or '—'
+
+    other_n = int(et.get('other_n') or 0)
+    rows53 = [
+      ['「其他」事件名称',
+       f'{other_n}（{_pct_text(_pct(other_n, total))}）',
+       other_names,
+       _yt(ctx, rule_advice[0]) or '—'],
+      ['原因未归类',
+       f'{int(cause.get("未归类") or 0)}（{_pct_text(cause.get("未归类占比"))}）',
+       _samples(cause),
+       _yt(ctx, rule_advice[1]) or '—'],
+      ['处理结果未归类',
+       f'{int(result.get("未归类") or 0)}（{_pct_text(result.get("未归类占比"))}）',
+       _samples(result),
+       _yt(ctx, rule_advice[2]) or '—'],
+    ]
+    out += _table(['归类缺口', '数量（占比）', '高频文本样例', '建议'],
+                  rows53, col_widths=['15%', '12%', '28%', '45%'],
+                  table_style='table-layout:fixed;font-size:8.5pt')
+    advice = overall.get('advice') or []
+    if advice:
+      out += '<p class="sum-head">整体建议</p>'
+      out += _bullets([_yt(ctx, s) for s in advice])
+  return out + ctx.end(no)
+
+
 def _r_root_cause(ctx: _Ctx, no: int) -> str:
   """第 10 章：详情列**由 spec.detail_columns 声明**（两类字段名不同）。
 
@@ -2598,6 +2980,7 @@ _SECTION_RENDERERS: dict[str, object] = {
   'park': _r_park, 'specialty': _r_specialty, 'equipment_specialty': _r_equipment_specialty,
   'equipment': _r_equipment, 'dept': _r_dept,
   'duration': _r_duration, 'repeat': _r_repeat,
+  'event_topics': _r_event_topics,
   'root_cause': _r_root_cause, 'change_type': _r_change_type, 'flow': _r_flow,
   'schedule': _r_schedule,
   # 变更/问题/阈值根因与事件/故障同构：同一份「详情列」契约，直接复用根因渲染器
@@ -2754,6 +3137,94 @@ async def draw_level_duration(ds_dir: Path, by_level: dict) -> None:
           + "              ncol=len(_ld['bins']))\n"
           + "_emit(_fig, '02b_level_duration', _plt, rz_save)\n")
   await run_in_sandbox(code, ds_dir, label='影响时长出图')
+
+
+# 事件类别原因/结果/园区堆叠图的前 5 段固定配色（与 `_EVENT_TOPIC` 图色一致）
+_ET_CAUSE_COLORS = ('#2d7fb9', '#2a9d6e', '#d98c2a', '#7b5ea7', '#8c6d4b')
+_ET_REST_COLOR = '#c3ccd6'
+_ET_UNCLASSIFIED_COLOR = '#8a97a6'
+
+
+def _et_compare_matrix(items: list, field: str, rest_field: str,
+                       unc_field: str) -> tuple[list, list, list, list]:
+  """按类别对比的堆叠矩阵：跨行出现最多的 5 个名称 + 「其余」 + 「未归类」。
+
+  每行合计恒等于该类别详情单数（`causes[:5] + rest + unclassified = n`）。
+  """
+  totals: dict[str, int] = {}
+  for it in items:
+    for c in (it.get(field) or []):
+      totals[c['name']] = totals.get(c['name'], 0) + int(c.get('count') or 0)
+  names = [k for k, _ in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+  rows = [str(it.get('name') or '') for it in items]
+  cols = names + ['其余', '未归类']
+  matrix = []
+  for it in items:
+    m = {c['name']: int(c.get('count') or 0) for c in (it.get(field) or [])}
+    vals = [m.get(nm, 0) for nm in names]
+    other = int(it.get(rest_field) or 0) + sum(v for k, v in m.items() if k not in names)
+    matrix.append(vals + [other, int(it.get(unc_field) or 0)])
+  colors = list(_ET_CAUSE_COLORS[:len(names)]) + [_ET_REST_COLOR, _ET_UNCLASSIFIED_COLOR]
+  return rows, cols, matrix, colors
+
+
+def _et_park_matrix(parks: list) -> tuple[list, list, list, list]:
+  """各园区事件类别构成（Top10 园区）：跨园区出现最多的 5 个类别 + 「其余」。"""
+  entries = parks[:10]
+  totals: dict[str, int] = {}
+  for e in entries:
+    for t in ((e.get('type_mix') or {}).get('items') or []):
+      totals[t['name']] = totals.get(t['name'], 0) + int(t.get('count') or 0)
+  names = [k for k, _ in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+  rows = [str(e.get('name') or '') for e in entries]
+  cols = names + ['其余']
+  matrix = []
+  for e in entries:
+    tm = e.get('type_mix') or {}
+    m = {t['name']: int(t.get('count') or 0) for t in (tm.get('items') or [])}
+    vals = [m.get(nm, 0) for nm in names]
+    other = int(tm.get('rest_n') or 0) + sum(v for k, v in m.items() if k not in names)
+    matrix.append(vals + [other])
+  colors = list(_ET_CAUSE_COLORS[:len(names)]) + [_ET_REST_COLOR]
+  return rows, cols, matrix, colors
+
+
+async def draw_event_topic_charts(ds_dir: Path, details_et: dict) -> None:
+  """详情取到后二次绘制 3 张堆叠图：原因 / 结果 / 园区类别构成。
+
+  详情在 `run_compute` 之后才取到，故只能在这里补画（文件名与 `spec.charts` 一致）。
+  失败由调用方捕获 —— 出图失败不拖垮报告。
+  """
+  common_file = Path(__file__).with_name('common.py')
+  common_src = common_file.read_text(encoding='utf-8') if common_file.is_file() else ''
+  jobs = []
+  items = details_et.get('topic_text') or []
+  if items:
+    for key, field, rest, unc, fsize, label in (
+        ('10_event_topics_cause', 'causes', 'causes_rest', 'cause_unclassified',
+         min(6.0, max(4.8, 0.30 * len(items) + 1.6)), '事件类别原因出图'),
+        ('10_event_topics_result', 'results', 'results_rest', 'result_unclassified',
+         min(6.0, max(4.8, 0.30 * len(items) + 1.6)), '事件类别结果出图')):
+      rows, cols, matrix, colors = _et_compare_matrix(items, field, rest, unc)
+      jobs.append((key, rows, cols, matrix, colors, fsize, label, 7))
+  parks = details_et.get('parks') or []
+  if parks:
+    rows, cols, matrix, colors = _et_park_matrix(parks)
+    fsize = min(6.0, max(4.8, 0.35 * len(rows) + 1.6))
+    jobs.append(('10_event_topics_park', rows, cols, matrix, colors,
+                 fsize, '事件类别园区出图', len(cols)))
+  for key, rows, cols, matrix, colors, fsize, label, ncol in jobs:
+    payload = json.dumps({'rows': rows, 'cols': cols, 'matrix': matrix,
+                          'colors': colors}, ensure_ascii=False)
+    code = (common_src
+            + '\nimport json as _json\n'
+            + '_plt = rz_setup()\n'
+            + f'_d = _json.loads({payload!r})\n'
+            + f"_fig, _ax = _plt.subplots(figsize=(8.2, {fsize:.2f}))\n"
+            + "_stacked_barh(_ax, _d['rows'], _d['cols'], _d['matrix'], _d['colors'],\n"
+            + f'              ncol={ncol})\n'
+            + f"_emit(_fig, {key!r}, _plt, rz_save)\n")
+    await run_in_sandbox(code, ds_dir, label=label)
 
 
 async def render_pdf(ds_dir: Path, pdf_name: str, *, css_extra: str = '') -> Path:

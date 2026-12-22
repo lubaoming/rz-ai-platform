@@ -517,6 +517,19 @@ _BRIEFS: dict[str, str] = {
             '当时的告警值与越限档位；**不得换算单位、不做四则运算**。'
             '未关联到告警时如实写「未关联到 DCIM 告警」即可，'
             '不要自行补充覆盖范围或推测原因。',
+  'event_topics': '事件分类归类与处置汇总：按「专业（7 类）/ 事件类别」两级对全量事件名称'
+                  '做归类统计，再对全量事件详情**按事件类别对比**原因分析与处理结果。'
+                  '要说清：事件专业与事件类别的构成（旭日图：内环专业、外环全部事件类别）、'
+                  '单量最多的事件类别与专业、它们集中在哪些园区/部门/级别，'
+                  '以及环比变化（**只能引用给好的「单量变化（本期−上期）」「占比变化（百分点，'
+                  '本期−上期）」，不要自己相减**）；'
+                  '**按事件类别对比**原因 Top5 与处理结果 Top5（同类事件的主因/主结果是什么、'
+                  '不同类别之间有何差异、未归类占比多少），典型案例只点名一两条、**不要逐单复述**；'
+                  '最后是平台给出的三块分析与维护建议（事件类别针对性分析 / 园区针对性分析 / '
+                  '整体分析与维护建议）：**只引用平台给的建议句与结构分析句，不要另编剧造建议**。'
+                  '每张图（旭日图、类别 Top10、类别×级别、原因对比、结果对比、园区类别构成）'
+                  '都要给图表解析，按现象→判断→关注方向组织。'
+                  '关键词归类是词面启发式规则、不做语义理解；未标注 / 未归类如实说明。',
   'root_cause': '高频问题的根因分析：依据给定的详情（原因/处置原文、设备品牌型号等）。'
                 '要把根因归类（负载/设备/采集/流程/备件）并归纳共性原因；'
                 '取不到详情的如实说明数据不足。'
@@ -876,6 +889,123 @@ def _alarm_link_view(details: dict) -> dict | None:
   return {'已关联类别': link.get('linked_n'), '各类目': rows}
 
 
+def _event_topics_view(stats: dict, details: dict) -> dict:
+  """事件分类归类与处置汇总 → 喂模型的载荷（类别构成 + 按类别对比原因/结果 + 三块建议）。
+
+  环比键名写死量纲（与 `_compare_rows` 同思路），年度经 `_yearly_obj` 自动转
+  「本年 / 去年」；无上一期数据时不给上期键、不给 0。
+  详情只下发 Top10 类别的原因/结果 Top5、未归类计数与典型案例名称，不下发逐单原文。
+  """
+  def _cmp(row, name_key, src_key=None):
+    item = {name_key: row.get(src_key or name_key), '本期单量': row.get('count'),
+            '本期占比%': row.get('share')}
+    if row.get('prev_count') is not None:
+      item['上期单量'] = row.get('prev_count')
+    if row.get('delta_count') is not None:
+      item['单量变化（本期−上期）'] = row.get('delta_count')
+    if row.get('delta_pp') is not None:
+      item['占比变化（百分点，本期−上期）'] = row.get('delta_pp')
+    return item
+
+  def _top_rows(items):
+    return [{'类别': x.get('name'), '单数': x.get('count'), '占比%': x.get('share')}
+            for x in (items or [])]
+
+  et = stats.get('event_topics') or {}
+  types = [t for t in (et.get('types') or []) if (t.get('count') or 0) > 0]
+  all_groups = et.get('groups') or []
+  groups = []
+  for g in all_groups:
+    row = _cmp(g, '专业', 'name')
+    row['级别分布'] = g.get('levels')
+    row['主要园区'] = g.get('parks')
+    row['主要部门'] = g.get('dcs')
+    row['主要事件类别'] = g.get('top_types')
+    groups.append(row)
+  top_types = []
+  for t in types[:10]:
+    row = _cmp(t, '事件类别', 'name')
+    row['专业'] = t.get('group')
+    row['级别分布'] = t.get('levels')
+    row['高频事件名称 Top3'] = t.get('top_names')
+    top_types.append(row)
+  out = {
+    '分类口径': '事件名称按「专业（7 类）/ 事件类别」两级关键词首命中确定性归类'
+                '（未覆盖归「其他」，名称为空记「未标注」）；详情文本按关键词首命中单标签归类，'
+                '均为词面启发式、不做语义理解',
+    '总量': et.get('total'), '上一期总量': et.get('prev_total'),
+    '可归类单数': et.get('classified'), '归「其他」单数': et.get('other_n'),
+    '未标注单数': et.get('unclassified'), '覆盖率%': et.get('cov_pct'),
+    '专业汇总': groups,
+    '事件类别 Top10': top_types,
+    '事件专业与类别构成': {
+      '专业': [{'专业': g.get('name'), '单量': g.get('count'),
+              '占比%': g.get('share')} for g in all_groups if (g.get('count') or 0) > 0],
+      '事件类别': [{'事件类别': t.get('name'), '专业': t.get('group'),
+                '单量': t.get('count'), '占比%': t.get('share')} for t in types],
+    },
+    '事件类别 × 级别（Top10）': [
+      {'事件类别': t.get('name'), '专业': t.get('group'),
+       '级别分布': t.get('levels')} for t in types[:10]],
+    '归「其他」的高频事件名称': et.get('other_top_names'),
+    '未标注事件名称': et.get('unclassified_top_names'),
+  }
+  det = (details or {}).get('event_topics') or {}
+  if not det.get('available'):
+    miss = {'可用': False, '取数失败单数': det.get('failed_n'),
+            '说明': '本期未取得事件详情，按事件类别的原因/结果对比与针对性分析不可用'}
+    for key in ('按事件类别处置原因与结果', '事件类别针对性分析',
+                '园区针对性分析', '整体分析与维护建议'):
+      out[key] = dict(miss)
+    return out
+
+  topic_text = det.get('topic_text') or []
+  out['按事件类别处置原因与结果'] = {
+    '有效详情单数': det.get('n_details'), '取数失败单数': det.get('failed_n'),
+    '对比口径': '原因分析与处理结果按事件类别分别用关键词首命中归为单标签对比，'
+              '占比分母为该类别详情单数，「未归类」含字段为空与文本无命中关键词，'
+              '均为词面启发式、不做语义理解',
+    '类别对比': [{
+      '事件类别': t.get('name'), '专业': t.get('group'), '详情单数': t.get('n'),
+      '全量单数': t.get('total_count'),
+      '原因 Top5': _top_rows(t.get('causes')),
+      '结果 Top5': _top_rows(t.get('results')),
+      '原因未归类/未标注': {'单数': t.get('cause_unclassified'),
+                     '占比%': t.get('cause_unclassified_pct')},
+      '结果未归类/未标注': {'单数': t.get('result_unclassified'),
+                     '占比%': t.get('result_unclassified_pct')},
+      '典型案例': t.get('case') or {},
+    } for t in topic_text],
+  }
+  out['事件类别针对性分析'] = [{
+    '事件类别': t.get('name'), '专业': t.get('group'),
+    '详情单数': t.get('n'), '全量单数': t.get('total_count'),
+    '0–1级占比': t.get('high_level'), '主要园区': t.get('parks'),
+    '原因未归类占比%': t.get('cause_unclassified_pct'),
+    '结果未归类占比%': t.get('result_unclassified_pct'),
+    '建议': t.get('advice') or [],
+  } for t in topic_text]
+  out['园区针对性分析'] = [{
+    '园区': p.get('name'), '详情单数': p.get('n'), '占比%': p.get('share'),
+    'Top 类别': _top_rows((p.get('type_mix') or {}).get('items')),
+    '0–1级占比': p.get('high_level'),
+    '原因未归类占比%': p.get('cause_unclassified_pct'),
+    '结果未归类占比%': p.get('result_unclassified_pct'),
+    '与整体差异': p.get('top_diff'),
+    '建议': p.get('advice') or [],
+  } for p in (det.get('parks') or [])[:10]]
+  overall = det.get('overall') or {}
+  out['整体分析与维护建议'] = {
+    '结构分析': overall.get('analysis') or [],
+    '整体建议': overall.get('advice') or [],
+    '归类规则维护建议': overall.get('rule_advice') or [],
+    '归「其他」的高频事件名称': et.get('other_top_names'),
+    '原因未归类样例': overall.get('cause_unclassified_samples') or [],
+    '处理结果未归类样例': overall.get('result_unclassified_samples') or [],
+  }
+  return out
+
+
 def _trim_extras(stats: dict) -> dict:
   """喂给「执行摘要 + 行动计划」的**可归因切片**（最慢部门/最长验收单/超时分档/环比归因…）。
 
@@ -1172,6 +1302,8 @@ def _section_payload(stats: dict, details: dict, spec, role: str) -> dict:
     alarm_block = _alarm_link_view(details)
     if alarm_block:
       d['关联告警'] = alarm_block
+  elif role == 'event_topics':
+    d = _event_topics_view(stats, details)
   elif role == 'root_cause':
     d = {'高频问题详情': _trim_details_for(stats, details, spec, weekly)}
     # 事件周报的「整体归纳」素材（月报不取全量详情 → 这些块自然为空、不出现）
