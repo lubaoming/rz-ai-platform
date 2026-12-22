@@ -75,6 +75,8 @@ _BIRTH_KEYS = ('birthday', '出生日期', 'birthDate')
 _PARK_ORDER = {item['name']: index for index, item in enumerate(PARKS)}
 # 职级在部门人员列表的 level。professionLevel 与职级不是一回事，不读。
 _LEVEL_KEYS = ('level', '职级', '人员等级')
+# 1.2 新增、1.3 变动、1.4 离退先不出报告。计算函数和快照仍保留，改回 True 即可恢复。
+_SHOW_STAFF_MOVE_SECTIONS = False
 
 
 def _personnel_weekly_weekday() -> int:
@@ -1130,6 +1132,35 @@ def list_excerpt(rows: list[dict], prev_roster: list[dict] | None, *,
   return f'本期{place}新增 {joined_n} 名员工，员工变动 {change}。'
 
 
+def headcount_excerpt(n: int) -> str:
+  """列表摘要。人数与总览「人员总数」相同，含全部在册人员。"""
+  return f'本次统计人数{n}人'
+
+
+_ARTIFACT_DIR_RE = re.compile(r'/chat/agent/artifacts/([^/]+)/([^/]+)/')
+
+
+def headcount_from_artifacts(artifact_urls: list[str] | None) -> int | None:
+  """从这次运行留下的 data.csv 读人数。文件不在就返回空，不猜。"""
+  from core.sandbox.datasets import thread_dir
+
+  for url in artifact_urls or []:
+    matched = _ARTIFACT_DIR_RE.search(url or '')
+    if not matched:
+      continue
+    csv_path = thread_dir(matched.group(1)) / matched.group(2) / 'data.csv'
+    if not csv_path.is_file():
+      continue
+    try:
+      with csv_path.open(encoding='utf-8') as handle:
+        rows = sum(1 for _ in handle) - 1
+    except OSError:
+      continue
+    if rows >= 0:
+      return rows
+  return None
+
+
 def _move_block(title: str, headers: list[str], body: list[list] | None, *,
                 anchor: str, appendix_title: str, overflow: list | None,
                 summary: str = '') -> str:
@@ -1155,6 +1186,12 @@ def overview_html(rows: list[dict], cert_rate: str, prev_roster: list[dict] | No
   ))
   table = _overview_place_table(rows, ranked, with_park=with_park)
   year_table = _table(['入职年限', '人数', '占比'], tenure_year_table_rows(rows))
+  html = (
+    f'<div class="kpi-grid">{cards}</div>{table}'
+    f'<h3>1.1 员工入职年份</h3>{year_table}'
+  )
+  if not _SHOW_STAFF_MOVE_SECTIONS:
+    return html
   moves = staff_move_tables(rows, prev_roster, with_park=with_park, as_of=as_of)
   person_headers = ['专业', '部门', '姓名', '年龄']
   move_headers = ['姓名', '原部门', '现部门', '原专业', '现专业']
@@ -1170,8 +1207,7 @@ def overview_html(rows: list[dict], cert_rate: str, prev_roster: list[dict] | No
     left_summary = _compare_summary(
       '离退', moves.get('left_people') or [], with_park=with_park, baseline_label=baseline_label)
   return (
-    f'<div class="kpi-grid">{cards}</div>{table}'
-    f'<h3>1.1 员工入职年份</h3>{year_table}'
+    html
     + _join_block(rows, with_park=with_park, window=joined_window, period=period, overflow=overflow)
     + _move_block('1.3 员工变动统计', move_headers, moves['moved'],
                   anchor='sec-appendix-moved', appendix_title='员工变动表', overflow=overflow,
@@ -1568,10 +1604,11 @@ async def run_personnel_task(task, now=None) -> None:
           period_key=period_key, period_label=period_label)
       url = f'{_ARTIFACT_PREFIX}{thread_id}/{dataset_id}/{pdf_name}'
       artifacts = [url]
-      place = '全国园区' if park == 'nationwide' else scopes[0]['name']
+      # 列表摘要里的新增/变动先不出。list_excerpt 仍保留，恢复章节时一并接回。
+      # 第二行给列表摘要用：teaser 会跳过以《开头的抬头。
       final_text = (
         f'《人员信息报告》已生成（{scope_label}，{period_label}）。\n'
-        f'{list_excerpt(all_rows, prev_roster, place=place, window=joined_window)}\n'
+        f'{headcount_excerpt(len(all_rows))}\n'
         f'<file url="{url}" name="{pdf_name}"/>'
       )
   except Exception as exc:

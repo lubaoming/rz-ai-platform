@@ -58,6 +58,25 @@ async def preset_tasks(*, include_disabled: bool = True) -> dict[str, dict]:
   return out
 
 
+def _run_teaser(r, key: str) -> str:
+  """列表摘要。人员报告成功时写本次统计人数；旧记录没有这句时从产物回读。"""
+  text = teaser(r.final_reply)
+  if not str(key).startswith('personnel__'):
+    return text
+  status = r.status.value if hasattr(r.status, 'value') else r.status
+  if status != 'success':
+    return text
+  if text.startswith('本次统计人数'):
+    return text
+  from service.scheduled_task.report.personnel import (
+    headcount_excerpt, headcount_from_artifacts,
+  )
+  counted = headcount_from_artifacts(r.artifact_urls)
+  if counted is None:
+    return text
+  return headcount_excerpt(counted)
+
+
 def serialize_run(r, *, key: str, preset_name: str, meta: dict) -> dict:
   """运行记录 → 列表项（只回元信息，不回 final_reply）。"""
   return {
@@ -70,7 +89,7 @@ def serialize_run(r, *, key: str, preset_name: str, meta: dict) -> dict:
     'period_key': r.period_key,
     'period_label': r.period_label or meta.get('period_label', ''),
     'period_type_label': meta.get('period_label', ''),
-    'teaser': teaser(r.final_reply),
+    'teaser': _run_teaser(r, key),
     'report_navigation': r.report_navigation,
   }
 
