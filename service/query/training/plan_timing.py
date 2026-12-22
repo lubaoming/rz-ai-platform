@@ -64,21 +64,58 @@ async def fetch_plans(category, years, *, request=get):
     return {'fetched_at': datetime.now(TZ).isoformat(), 'items': records}
 
 
+# 年度计划接口不含课程 ID。按部门记录已核对的跨周对应关系。
+# 廊坊 B1M1 第40周的 BA控制系统操作培训与第51周的 BA操作培训共用课程。
+COURSE_PROJECTS = {
+    ('2678121446835799037', '5810'): '建筑自动化（BA）控制系统',
+}
+
+
+def single_course_id(row):
+    records = [record for page in row.get('statistics_pages') or []
+               for record in page.get('courseRecordList') or []]
+    ids = {str((record.get('course') or {}).get('id') or '').strip() for record in records}
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def name_matches(name, plans):
+    title = normalized(name)
+    matches = [r for r in plans if normalized(r.get('projectName')) and
+               normalized(r['projectName']) in title]
+    # 只保留最长的包含项，独立主题的歧义留给人工核对。
+    return [r for r in matches if not any(normalized(r['projectName']) != normalized(o['projectName']) and
+            normalized(r['projectName']) in normalized(o['projectName']) for o in matches)]
+
+
 def audit(snapshot, annual):
     start, end = datetime.fromisoformat(snapshot['start']), datetime.fromisoformat(snapshot['end_exclusive'])
     candidates = {r['activity']['id']: r for r in reporting_week(snapshot)['activities']}
     first = [r['activity'] for r in candidates.values() if release_label(r['activity']['name']) == '首考']
+    plans = annual.get('items', [])
+    by_name = {p['id']: name_matches(p['name'], plans) for p in first}
+    course_ids = {p['id']: single_course_id(candidates[p['id']]) for p in first}
+    # 仅从同部门、本期首考的原始名称匹配提取证据，禁止推断结果反向传播。
+    topics = {}
+    for aid, cid in course_ids.items():
+        if not cid:
+            continue
+        titles = topics.setdefault(cid, set())
+        known = COURSE_PROJECTS.get((str(snapshot.get('category_id')), cid))
+        if known:
+            titles.add(normalized(known))
+        titles.update(normalized(r['projectName']) for r in by_name[aid])
     output = []
     for p in sorted(first, key=lambda p: (p['startTime'], p['id'])):
         week = monday(started_at(p))
         item = dict(activity_id=p['id'], training_name=p['name'], published_at=p['startTime'], created_at=p.get('createdAt'),
                     published_week=label(week), creator=p.get('createUserName') or '未提供', project='', plan_ids=[], planned_weeks=[], status='待确认', reason='')
-        plans = annual.get('items', [])
-        matches = [r for r in plans if normalized(r.get('projectName')) and
-                   normalized(r['projectName']) in normalized(p['name'])]
-        # A longer topic can contain a shorter label. Suppress only strict substring labels, not unrelated candidates.
-        matches = [r for r in matches if not any(normalized(r['projectName']) != normalized(o['projectName']) and
-                   normalized(r['projectName']) in normalized(o['projectName']) for o in matches)]
+        matches = by_name[p['id']]
+        cid = course_ids[p['id']]
+        if not matches and cid and len(topics[cid]) == 1:
+            topic = next(iter(topics[cid]))
+            matches = [r for r in plans if normalized(r.get('projectName')) == topic]
+            if matches:
+                item.update(match_method='course_id', course_id=cid)
         if annual.get('error') or not plans:
             item['reason'] = '年度计划数据不可用，不能判断发布时间是否符合'
         elif not matches:
