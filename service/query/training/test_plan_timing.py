@@ -17,6 +17,40 @@ def plan(name='供应商管理流程', date='2026-11-23 00:00:00'):
 
 
 class PlanTimingTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def course(aid, name, *ids):
+        row = training(aid, name)
+        row['statistics_pages'] = [{'courseRecordList': [{'course': {'id': cid}} for cid in ids]}]
+        return row
+
+    def test_verified_course_scoped_and_week_still_checked(self):
+        row = self.course('a', 'B1M1-BA操作培训', 5810)
+        s = snapshot([row])
+        annual = {'items': [plan('建筑自动化（BA）控制系统'), plan('液冷BA操作培训')]}
+        self.assertEqual(audit(s, annual)['unconfirmed'], 1)
+        s['category_id'] = '2678121446835799037'
+        item = audit(s, annual)['details'][0]
+        self.assertEqual((item['project'], item['course_id'], item['status']),
+                         ('建筑自动化（BA）控制系统', '5810', '符合'))
+        annual['items'][0]['yearPlanTableTimeVos'][0]['startTime'] = '2026-11-16 00:00:00'
+        self.assertEqual(audit(s, annual)['mismatched'], 1)
+        annual['items'].pop(0)
+        self.assertEqual(audit(s, annual)['unconfirmed'], 1)
+
+    def test_course_inference_is_order_independent_and_rejects_conflicts(self):
+        rows = [self.course('a', '简称', 23), self.course('b', '消防安全培训', '23')]
+        annual = {'items': [plan('消防安全培训'), plan('设备管理培训')]}
+        self.assertEqual(audit(snapshot(rows), annual)['matched'], 2)
+        rows.append(self.course('c', '设备管理培训', 23))
+        result = audit(snapshot(rows), annual)
+        self.assertEqual((result['matched'], result['unconfirmed']), (2, 1))
+
+    def test_multiple_courses_and_retakes_not_used_for_inference(self):
+        rows = [self.course('a', '简称', 23, 24), self.course('b', '消防安全培训', 23),
+                self.course('c', '消防安全培训（重考1）', 24), self.course('d', '简称', 24)]
+        result = audit(snapshot(rows), {'items': [plan('消防安全培训')]})
+        self.assertEqual((result['total'], result['matched'], result['unconfirmed']), (3, 1, 2))
+
     def test_customer_service_year_position_and_session_number(self):
         for name in ('客户服务部-客户服务培训四', '数据中心运维A1分部-2026客户服务培训四',
                      '平湖客服部-2026客户服务培训四'):
