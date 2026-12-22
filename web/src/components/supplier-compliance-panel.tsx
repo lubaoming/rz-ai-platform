@@ -72,7 +72,7 @@ export function SupplierCompliancePanel() {
   }, []);
 
   const running = Boolean(data?.running);
-  // 未绑定综合管理平台账号的用户换不到附件地址，附件列直接不给链接
+  // 没有综合管理平台权限（登录不上 mgmt）的用户换不到附件地址，附件列直接不给链接
   const canViewFiles = Boolean(data?.can_view_files);
   useEffect(() => {
     if (!running) return;
@@ -101,14 +101,14 @@ export function SupplierCompliancePanel() {
     wasRunning.current = running;
   }, [running, loadIssues]);
 
-  // 附件地址由后端按当前登录用户的平台身份实时换取（平台地址 3 天过期，不能直接存下来）
+  // 附件地址由后端按当前登录用户的身份在点开时实时换取，不落库
   const onOpenFile = async (ticketId: string, fileId: string) => {
     setNotice('');
     try {
       const url = await getSupplierComplianceFileUrl(ticketId, fileId);
       window.open(url, '_blank', 'noopener');
     } catch {
-      setNotice('无法获取附件，请确认已绑定综合管理平台账号');
+      setNotice('无法查看附件');
     }
   };
 
@@ -257,9 +257,7 @@ export function SupplierCompliancePanel() {
                 )}
                 <div className="ml-auto flex shrink-0 items-center gap-3">
                   {!canViewFiles && (
-                    <span className="text-xs text-foreground">
-                      无综合管理平台权限，附件不可查看
-                    </span>
+                    <span className="text-xs text-foreground">无权限查看附件</span>
                   )}
                   <span className="text-xs tabular-nums text-muted-foreground">
                     共 {shown.length} 条
@@ -312,8 +310,8 @@ export function SupplierCompliancePanel() {
                                   {f.name || '查看附件'}
                                 </button>
                               ) : (
-                                // 无综合管理平台权限：只给文件名，不给点不开的链接
-                                <span key={f.id || f.name} title="无综合管理平台权限，无法查看附件"
+                                // 无权限：只给文件名，不给点不开的链接
+                                <span key={f.id || f.name} title="无权限查看"
                                   className="max-w-[200px] truncate text-xs text-muted-foreground">
                                   {f.name || '附件'}
                                 </span>
