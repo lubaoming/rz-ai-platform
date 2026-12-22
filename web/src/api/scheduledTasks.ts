@@ -1124,7 +1124,7 @@ export interface SupplierComplianceOverview {
   running: boolean;
   runs: SupplierComplianceRun[];
   latest: SupplierComplianceRun | null;
-  /** 当前用户能否查看附件（需绑定综合管理平台账号；否则页面不给链接） */
+  /** 当前用户能否查看附件：没有综合管理平台权限（登录不上 mgmt）时页面不给链接 */
   can_view_files: boolean;
 }
 

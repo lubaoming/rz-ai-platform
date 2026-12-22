@@ -11,6 +11,7 @@ import asyncio
 import logging
 
 from service.query.mgmt import client as mgmt_client
+from service.query.mgmt.http import MgmtError, company_registry, get_pen_company_kingdee_id
 from service.scheduled_task.incident_stats import rules as incident_rules
 from service.supplier_compliance.period import in_period, period_range_ms
 
@@ -118,6 +119,22 @@ async def list_supplier_tickets(dept_id: str, period: str, company_id: str = '',
     if stamps and min(stamps) < start_ms - _EARLY_STOP_MS:
       break
     page += 1
+
+  if not out and company_id:
+    # 空结果要分清「真的没有单」和「账号没有这个园区的权限」：后者返回同样是空，
+    # 报成「本季度无供应商服务单」会误导人。权限依据用平台的「账号可见公司清单」
+    # （company_registry，与接口鉴权同源），不是一个默认公司：账号可能可见多个园区。
+    target = await get_pen_company_kingdee_id(str(company_id), auth_user_id=user_id)
+    if target:
+      visible: set[str] = set()
+      for comp in await company_registry(user_id):
+        visible.add(str(comp.get('kingdee') or ''))
+        visible.add(str(comp.get('companyId') or ''))
+      visible.discard('')
+      if visible and target not in visible:
+        logger.warning('供应商工单查询为空且园区公司不在账号可见范围 dept=%s 园区公司=%s',
+                       dept_id, target)
+        raise MgmtError('无该园区权限')
   return _dedupe_tickets(out)
 
 
@@ -130,7 +147,7 @@ async def get_ticket_detail(ticket_id: str, user_id: str | None = None) -> dict:
 async def find_file_url(ticket_id: str, file_id: str, user_id: str | None = None) -> str:
   """按附件 id 取当前可用的下载地址（平台给的是 3 天过期的预签名地址，不能长期存）。
 
-  用当前查看者身份拉一次详情再匹配，拉不到（无权限/工单已删/附件已换）返回空串。
+  用查看者身份拉一次详情再按附件 id 匹配；匹配不到返回空串（附件已换或已删）。
   """
   detail = await get_ticket_detail(ticket_id, user_id)
   content = (detail or {}).get('ticketContent') or {}

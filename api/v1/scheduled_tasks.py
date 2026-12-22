@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import logging
 import mimetypes
 import re
 from datetime import date, datetime
@@ -24,6 +25,8 @@ from service.scheduled_task import repository as tasks_repo
 from service.scheduled_task.runner import run_task
 
 router = APIRouter(prefix='/scheduled-tasks', tags=['scheduled-tasks'])
+
+logger = logging.getLogger(__name__)
 
 
 async def _owned_task(task_id: str, user_id: str):
@@ -1651,14 +1654,21 @@ async def get_supplier_compliance_departments(request: Request):
 
 
 async def _can_view_files(user_id: str) -> bool:
-  """当前用户能否查看附件：附件链接要按本人身份向综合管理平台换取，未绑定 mgmt 账号
-  就换不到，页面直接不给链接（宁可不显示，也不给一个点开就报错的地址）。"""
+  """当前账号有没有综合管理平台权限：能登录（已绑定账号，或未绑定时用手机号+默认密码）
+  就算有，页面才允许点附件。
+
+  能不能登录 mgmt 就是唯一判据：能登录，页面就给附件链接。
+  """
   if not user_id:
     return False
-  from service.auth.user_service import user_service
+  from service.query.mgmt.http import get_user_token_and_dept
 
-  user = await user_service.get_by_id(user_id)
-  return bool(user and user.get('mgmt_username') and user.get('mgmt_password_enc'))
+  try:
+    await get_user_token_and_dept(user_id)
+    return True
+  except Exception as exc:
+    logger.warning('综合管理平台身份不可用 user_id=%s: %s', user_id, exc)
+    return False
 
 
 @router.get('/supplier-compliance/overview')
@@ -1701,9 +1711,10 @@ async def trigger_supplier_compliance_run(request: Request):
   # 跨 worker 互斥由 run_period 内部的运行锁保证；这里先查一次，避免白起任务
   if await supplier_service.running():
     return {'ok': True, 'data': {'started': False, 'reason': '已有检查在运行'}}
-  # 已绑定综合管理平台账号的按本人身份取数（数据权限按人生效）；未绑定与定时任务走服务账号
-  user_id = getattr(request.state, 'user_id', '') or ''
-  actor = user_id if await _can_view_files(user_id) else None
+  # 页面触发与定时任务一致，都用服务账号取数：批次结果必须完整，不能因为触发人
+  # 只有某几个园区的权限就少查；谁能触发由平台权限 ai:supplier_compliance 控制。
+  # 附件链接另按查看人本人身份实时换取，隐私边界只落在附件上
+  actor = None
   _supplier_compliance_task = asyncio.create_task(
     supplier_service.run_period(period, dept_ids or None, actor))
   return {'ok': True, 'data': {'started': True}}
@@ -1717,18 +1728,10 @@ async def get_supplier_compliance_file(
   file_id: str = Query(..., description='附件 id'),
 ):
   """换附件下载地址：平台给的是 3 天过期的预签名地址，点击时按当前用户身份实时换一个。"""
-  from service.query.mgmt.http import MgmtError
   from service.supplier_compliance import collect
 
   user_id = getattr(request.state, 'user_id', '') or ''
-  try:
-    url = await collect.find_file_url(ticket_id, file_id, user_id or None)
-  except MgmtError as e:
-    raise HTTPException(403, f'无法获取附件（综合管理平台身份不可用）: {e}') from e
-  except Exception as e:
-    raise HTTPException(502, f'附件获取失败: {e}') from e
-  if not url:
-    raise HTTPException(404, '附件已变更或已删除，请重新检查')
+  url = await collect.find_file_url(ticket_id, file_id, user_id or None)
   return {'ok': True, 'data': {'url': url}}
 
 
