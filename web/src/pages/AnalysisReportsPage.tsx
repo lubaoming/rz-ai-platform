@@ -363,13 +363,16 @@ export default function AnalysisReportsPage() {
                     const hasArtifact = Boolean(r.artifact_urls?.length);
                     const title = [r.ticket_name || r.preset_name || '分析报告',
                       r.space_label, periodIssue(r)].filter(Boolean).join(' · ');
+                    const excerpt = r.status === 'failed'
+                      ? (r.error || '生成失败')
+                      : (r.teaser || '—');
                     return (
                       <button
                         type="button"
                         key={r.run_id}
                         disabled={!hasArtifact}
                         onClick={() => void openRun(r)}
-                        title={r.status === 'failed' ? (r.error || '生成失败') : `${title}｜${r.teaser}`}
+                        title={r.status === 'failed' ? excerpt : `${title}｜${excerpt}`}
                         className={cn(
                           'flex w-full items-center gap-3 px-3 py-1.5 text-left transition-colors',
                           hasArtifact ? 'hover:bg-muted/50' : 'cursor-default opacity-70',
@@ -394,9 +397,7 @@ export default function AnalysisReportsPage() {
                           r.status === 'failed'
                             ? 'text-destructive/80' : 'text-muted-foreground',
                         )}>
-                          {r.status === 'failed'
-                            ? (r.error || '生成失败')
-                            : (r.teaser || '—')}
+                          {excerpt}
                         </span>
                         <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                           {fmtShort(r.triggered_at)}
