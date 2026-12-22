@@ -121,7 +121,7 @@ async def _run_locked(period: str | None, dept_ids: list[str] | None,
         except Exception as exc:
           logger.exception('供应商合规检查楼宇失败 %s %s: %s', period, dept_name, exc)
           # 失败楼宇单独记录原因：不能静默当成「0 个问题」，页面要能看出这栋没跑成
-          await store.set_run_building_error(run_id, dept_id, f'{type(exc).__name__}: {exc}')
+          await store.set_run_building_error(run_id, dept_id, str(exc))
           return 0
         finally:
           await store.bump_progress(run_id)
