@@ -43,7 +43,8 @@ export function DocUpdatePanel() {
 
   const load = useCallback(async () => {
     try {
-      setData(await getDocUpdateOverview(period, full));
+      // 第二参是「只要摘要」：卡片要摘要，看板要全量，传反了看板就没有 items
+      setData(await getDocUpdateOverview(period, !full));
       if (full) setLoadedFull(true);
     } catch {
       // 面板是附加信息，取不到不打断合规页
@@ -65,7 +66,7 @@ export function DocUpdatePanel() {
     let alive = true;
     const tick = async () => {
       try {
-        const next = await getDocUpdateOverview(period, full);
+        const next = await getDocUpdateOverview(period, !full);
         if (alive) setData(next);
       } catch {
         // 网络抖动继续轮询
